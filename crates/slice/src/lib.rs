@@ -2656,6 +2656,31 @@ fn split_overhang_wall_paths(
             path.height_mm,
             &mut split_out,
         );
+        if split_out.len() >= 2
+            && let (Some(first), Some(last)) = (split_out.first(), split_out.last())
+            && first.role == last.role
+            && (first.speed_mm_s - last.speed_mm_s).abs() <= 1e-6
+            && (first.flow_ratio - last.flow_ratio).abs() <= 1e-6
+            && last
+                .points
+                .last()
+                .zip(first.points.first())
+                .is_some_and(|(a, b)| a.distance_mm(*b) <= 1e-3)
+        {
+            let first = split_out.remove(0);
+            if let Some(last) = split_out.last_mut() {
+                last.points.extend(first.points.iter().skip(1).copied());
+                if !last.point_widths_mm.is_empty() && !first.point_widths_mm.is_empty() {
+                    last.point_widths_mm
+                        .extend(first.point_widths_mm.iter().skip(1).copied());
+                }
+            }
+        }
+        if let Some(first_sup) = split_out.iter().position(|p| p.role == supported_role)
+            && first_sup > 0
+        {
+            split_out.rotate_left(first_sup);
+        }
         out.extend(split_out);
     }
 
@@ -7389,6 +7414,85 @@ mod tests {
         assert_eq!(
             log.last().copied(),
             Some((plate.layers.len(), plate.layers.len()))
+        );
+    }
+
+    #[test]
+    fn split_overhang_wall_anchors_on_supported_segment_and_merges_wraparound() {
+        let mut cfg = PrintConfig::default();
+        cfg.process.outer_wall_width_mm = 0.45;
+        cfg.process.overhang_threshold_deg = 45.0;
+        cfg.process.overhang_speed_mm_s = 25.0;
+        cfg.process.overhang_1_4_speed_mm_s = Some(60.0);
+        cfg.process.overhang_2_4_speed_mm_s = Some(40.0);
+        cfg.process.overhang_4_4_speed_mm_s = Some(18.0);
+
+        // Previous layer ends at X = 10.0 (Y in [0, 10]); an outer wall perimeter centerline
+        // sits 0.5 * width (0.225 mm) inside supported edges [0.225..9.775], while the
+        // overhanging +X edge extends to X = 11.2 and starts at vertex (11.2, 5.0).
+        let below = vec![ExPolygon {
+            outer: Polygon::new(vec![
+                Point2::from_mm(0.0, 0.0).unwrap(),
+                Point2::from_mm(10.0, 0.0).unwrap(),
+                Point2::from_mm(10.0, 10.0).unwrap(),
+                Point2::from_mm(0.0, 10.0).unwrap(),
+            ]),
+            holes: Vec::new(),
+        }];
+        let walls = vec![ExtrusionPath {
+            role: ExtrusionRole::OuterWall,
+            width_mm: 0.45,
+            point_widths_mm: Vec::new(),
+            height_mm: 0.20,
+            speed_mm_s: 120.0,
+            flow_ratio: 1.0,
+            points: vec![
+                Point2::from_mm(11.2, 5.0).unwrap(),
+                Point2::from_mm(11.2, 9.775).unwrap(),
+                Point2::from_mm(0.225, 9.775).unwrap(),
+                Point2::from_mm(0.225, 0.225).unwrap(),
+                Point2::from_mm(11.2, 0.225).unwrap(),
+            ],
+            closed: true,
+            object_id: None,
+            fan_percent: None,
+        }];
+
+        let split = split_overhang_wall_paths(&walls, &below, 0.20, &cfg).unwrap();
+        assert!(split.len() >= 2, "expected supported + overhang segments");
+        assert_eq!(
+            split.first().unwrap().role,
+            ExtrusionRole::OuterWall,
+            "expected split wall chain to start on supported OuterWall, got {:?}",
+            split.iter().map(|p| p.role).collect::<Vec<_>>()
+        );
+        assert!(
+            split.iter().any(|p| p.role == ExtrusionRole::OverhangWall),
+            "expected OverhangWall segment on overhanging +X edge"
+        );
+        for pair in split.windows(2) {
+            let a_end = pair[0].points.last().unwrap();
+            let b_start = pair[1].points.first().unwrap();
+            assert!(
+                a_end.distance_mm(*b_start) <= 1e-3,
+                "expected contiguous head-to-tail chaining between {:?} and {:?}",
+                pair[0].role,
+                pair[1].role
+            );
+            assert!(
+                !(pair[0].role == pair[1].role
+                    && (pair[0].speed_mm_s - pair[1].speed_mm_s).abs() <= 1e-6
+                    && (pair[0].flow_ratio - pair[1].flow_ratio).abs() <= 1e-6),
+                "unexpected unmerged identical adjacent split segments"
+            );
+        }
+        let first = split.first().unwrap();
+        let last = split.last().unwrap();
+        assert!(
+            !(first.role == last.role
+                && (first.speed_mm_s - last.speed_mm_s).abs() <= 1e-6
+                && (first.flow_ratio - last.flow_ratio).abs() <= 1e-6),
+            "unexpected unmerged wrap-around identical segments across seam"
         );
     }
 }

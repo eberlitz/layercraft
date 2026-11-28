@@ -2728,6 +2728,19 @@ pub fn orient_path_for_seam(
     prev_layer_seams: &[(f64, f64)],
     config: &PrintConfig,
 ) -> (Vec<Point2>, Vec<f64>) {
+    if !path.closed
+        && matches!(
+            path.role,
+            ExtrusionRole::OuterWall | ExtrusionRole::InnerWall | ExtrusionRole::OverhangWall
+        )
+    {
+        let ws = if path.has_variable_width() {
+            path.point_widths_mm.clone()
+        } else {
+            Vec::new()
+        };
+        return (path.points.clone(), ws);
+    }
     let is_wall = matches!(
         path.role,
         ExtrusionRole::OuterWall | ExtrusionRole::InnerWall

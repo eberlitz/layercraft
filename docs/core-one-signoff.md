@@ -53,7 +53,7 @@ Confirm printer LAN connectivity (`PrusaLink` or `Prusa Connect Local`) before s
 - **Presets:** `LayerCraft CORE One+ HF 0.4mm` + `LayerCraft PETG (0.4mm HF Nozzle)` + `LayerCraft 0.20mm Balanced (0.4mm HF)`
 - **Inspect on hardware:**
   - [x] 18 mm clear span under bridge deck shows minimal sag and clean pier-to-pier threads (total height `11.03 mm` vs `11.00 mm` nominal; mid-span deck thickness `3.57 mm` vs `3.00 mm` nominal; zero collapsed loops or archway stringing)
-  - [ ] Overhang speed ramp & elevated `OverhangWall` cooling prevent curling on 45°–60° slopes
+  - [x] Overhang speed ramp & elevated `OverhangWall` cooling prevent curling on 45°–60° slopes (verified on `print6_overhang_cancel.bgcode` using `overhang_ramp_45_55_60.stl` in PETG HF: smooth 45°/55° undersides and zero upward curling to the acute 60° tip under progressive overhang slowdown + `M106 S204`, followed by split-wall supported-start anchoring polish)
   - [x] PETG `z_hop` (0.4 mm) avoids boogers/scarring across travel moves (final-layer wipe-retract added post-run before `end_gcode` to remove the finishing corner wisp)
 
 ### 3. Tree Supports & Interface Breakaway (`PETG HF`)
@@ -84,7 +84,7 @@ Confirm printer LAN connectivity (`PrusaLink` or `Prusa Connect Local`) before s
 - **TPU 95A Test (`LayerCraft TPU 95A (0.4mm HF Nozzle)`):**
   - [ ] `5.0 mm³/s` max volumetric flow prevents extruder skipping/buckling on HF hotend
 - **Multi-Object Cancel Test:** Two parts on plate (`machine.label_objects = true`)
-  - [ ] Cancelling one object mid-print on the Prusa CORE One+ LCD (`M486` object labels) leaves sibling part finishing cleanly
+  - [x] Cancelling one object mid-print on the Prusa CORE One+ LCD (`M486` object labels) leaves sibling part finishing cleanly (verified on `print6_overhang_cancel.bgcode`, `31m 35s`, `PETG 4g`: cancelled `obj_1_cancel_victim_cube` at ~50% height via CORE One+ LCD; sibling `obj_2_overhang_ramp_45_55_60` finished cleanly to `16.0 mm` with zero stray travel/ooze)
 
 ---
 
@@ -97,4 +97,4 @@ Confirm printer LAN connectivity (`PrusaLink` or `Prusa Connect Local`) before s
 | 3 | C-Bracket (`PETG HF`, Tree Supports) | `12m 29s` | `20m 45s` | `+8m 16s (startup)` | `PETG 3g`, chamber `35°C`; continuous interface canopy & corner seeding `6705742`; clean breakaway & crisp 90° corners |
 | 4 | TaperedWedge (`PETG HF`, Arachne) | `5m 34s` | `13m 37s` | `+8m 3s (startup)` | `35.78 mm` len (nom `36.00`), `0.49 mm` tip; `PETG 1g`, chamber `37°C`; gap-free `4→3→2→1` transitions after `aae97eb` |
 | 5 | Cylinder (`PETG HF`, Scarf + Ironing + Arcs) | v1 `17m 10s` / v2 `17m 23s` / v4 `16m 47s` / 4-puck `17m 24s` | v1 `25m 18s` / v4 `25m 20s` / 4-puck `26m 4s` | `+8m 8s`..`+8m 40s` (startup) | v1: `20.04 mm` H, `20.18 mm` scarf ridge; v2 (`10524a4`): `19.99 × 20.01 mm` Ø flush scarf seam; v4 (`546d25e`, `PETG 3g`): zero Phase C ribbon/wisps at `245°C`; 4-puck matrix (`PETG 3g`): locked in mirror-smooth `20 mm/s`, `10%` flow, `0.15 mm` spacing, `0.35 mm` inset |
-| 6 | Multi-Part / ASA / TPU Check | `__m __s` | `__m __s` | `___%` | |
+| 6 | Overhang Ramp + Cancel Cube (`PETG HF`, `M486`) | `28m 26s` (2-part) | `31m 35s` (Obj 1 cancelled) | incl. startup | `PETG 4g`; cancelled `obj_1_cancel_victim_cube` mid-print via `M486`; `obj_2_overhang_ramp_45_55_60` finished clean to `16.0 mm` with `0` curling across 45°/55°/60°; ASA & TPU spool-swap checks remain open |
