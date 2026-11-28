@@ -525,6 +525,7 @@ fn draw_preview_summary_hud(
                             ExtrusionRole::SupportInterface,
                             ExtrusionRole::Skirt,
                             ExtrusionRole::Brim,
+                            ExtrusionRole::Raft,
                         ];
                         let any_positive = all_roles.iter().any(|r| {
                             stats

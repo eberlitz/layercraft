@@ -1173,6 +1173,7 @@ fn is_post_seam_reorderable(path: &ExtrusionPath) -> bool {
                 | ExtrusionRole::InternalBridge
                 | ExtrusionRole::Support
                 | ExtrusionRole::SupportInterface
+                | ExtrusionRole::Raft
         )
 }
 
@@ -5766,5 +5767,72 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn raft_brim_and_draft_shield_emit_clean_gcode() {
+        let mut cfg = PrintConfig::default();
+        cfg.process.raft_layers = 2;
+        cfg.process.raft_expansion_mm = 3.0;
+        cfg.process.raft_contact_z_distance_mm = 0.2;
+        cfg.process.draft_shield = layercraft_config::DraftShieldMode::Enabled;
+
+        let cube = make_box(15.0, 15.0, 4.0);
+        let plate = slice_single_mesh(&cube, &cfg).unwrap();
+        let out = emit_gcode(&plate, &cfg).unwrap();
+        assert!(out.gcode.contains(";TYPE:Raft"));
+        assert!(out.gcode.contains(";TYPE:Skirt"));
+
+        let (rep, _) = evaluate_gcode(
+            &out.gcode,
+            cfg.filament.diameter_mm,
+            cfg.machine.bed_width_mm,
+            cfg.machine.bed_depth_mm,
+        )
+        .unwrap();
+        assert!(rep.safety.is_clean(), "{:?}", rep.safety);
+        assert!(
+            rep.feature_volumes_mm3.get("Raft").copied().unwrap_or(0.0) > 0.0,
+            "expected positive Raft extrusion volume"
+        );
+        assert!(
+            rep.feature_volumes_mm3.get("Skirt").copied().unwrap_or(0.0) > 0.0,
+            "expected positive Skirt/DraftShield extrusion volume"
+        );
+
+        let bg = bgcode::encode_bgcode(&out, &cfg, &bgcode::BgcodeOptions::default())
+            .expect("bgcode encode with raft");
+        let parsed = bgcode::decode_bgcode(&bg).unwrap();
+        assert_eq!(
+            parsed
+                .slicer_metadata
+                .get("raft_layers")
+                .map(String::as_str),
+            Some("2")
+        );
+
+        let mut brim_cfg = PrintConfig::default();
+        brim_cfg.process.brim_type = layercraft_config::BrimType::OuterAndInner;
+        brim_cfg.process.brim_width_mm = 3.0;
+        brim_cfg.process.brim_object_gap_mm = 0.15;
+        let w_bot = make_box(20.0, 5.5, 4.0);
+        let mut w_top = make_box(20.0, 5.5, 4.0);
+        w_top.translate(0.0, 14.5, 0.0).unwrap();
+        let mut w_left = make_box(5.5, 10.0, 4.0);
+        w_left.translate(0.0, 5.0, 0.0).unwrap();
+        let mut w_right = make_box(5.5, 10.0, 4.0);
+        w_right.translate(14.5, 5.0, 0.0).unwrap();
+        let frame = TriangleMesh::merge(&[w_bot, w_top, w_left, w_right]).unwrap();
+        let tube_plate = slice_single_mesh(&frame, &brim_cfg).unwrap();
+        let tube_gcode = emit_gcode(&tube_plate, &brim_cfg).unwrap();
+        assert!(tube_gcode.gcode.contains(";TYPE:Brim"));
+        let (tube_rep, _) = evaluate_gcode(
+            &tube_gcode.gcode,
+            brim_cfg.filament.diameter_mm,
+            brim_cfg.machine.bed_width_mm,
+            brim_cfg.machine.bed_depth_mm,
+        )
+        .unwrap();
+        assert!(tube_rep.safety.is_clean(), "{:?}", tube_rep.safety);
     }
 }

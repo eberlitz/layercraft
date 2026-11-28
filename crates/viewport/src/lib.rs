@@ -396,6 +396,7 @@ pub fn role_color(role: ExtrusionRole) -> [f32; 4] {
         ExtrusionRole::SupportInterface => [0.12, 0.56, 0.44, 1.0],
         ExtrusionRole::Skirt => [0.35, 0.84, 0.74, 1.0],
         ExtrusionRole::Brim => [0.40, 0.65, 0.96, 1.0],
+        ExtrusionRole::Raft => [0.82, 0.62, 0.38, 1.0],
     }
 }
 
@@ -1187,6 +1188,7 @@ pub fn role_z_bias_mm(role: ExtrusionRole) -> f32 {
         | ExtrusionRole::OverhangWall
         | ExtrusionRole::Skirt
         | ExtrusionRole::Brim => 0.000,
+        ExtrusionRole::Raft => -0.003,
         ExtrusionRole::InnerWall => -0.004,
         ExtrusionRole::SupportInterface => -0.005,
         ExtrusionRole::GapFill => -0.006,
@@ -1690,6 +1692,7 @@ pub fn build_toolpath_instances_with_config(
                     ExtrusionRole::SparseInfill
                         | ExtrusionRole::Support
                         | ExtrusionRole::SupportInterface
+                        | ExtrusionRole::Raft
                 ) {
                     let angle_norm = best_dir
                         .1

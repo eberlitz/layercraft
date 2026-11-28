@@ -8,8 +8,9 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::{
-    ConfigError, GcodeFlavor, InfillPattern, IroningType, PrintConfig, SeamPosition, SupportStyle,
-    SurfacePattern, ThumbnailFormat, ThumbnailSize, WallGenerator, WallOrder,
+    BrimType, ConfigError, DraftShieldMode, GcodeFlavor, InfillPattern, IroningType, PrintConfig,
+    SeamPosition, SupportStyle, SurfacePattern, ThumbnailFormat, ThumbnailSize, WallGenerator,
+    WallOrder,
 };
 
 /// Maximum inheritance chain length allowed when resolving profiles.
@@ -2390,6 +2391,40 @@ fn apply_process_settings_pass1(
         ctx.mark_applied(k);
     }
 
+    if let Some((k, v)) = ctx.get_primary(s, &["skirt_distance"])
+        && !is_nil_value(v)
+    {
+        cfg.process.skirt_distance_mm = parse_f64_val(k, v)?;
+        ctx.mark_applied(k);
+    }
+
+    if let Some((k, v)) = ctx.get_primary(s, &["skirt_height"])
+        && !is_nil_value(v)
+    {
+        cfg.process.skirt_height_layers = parse_u16_val(k, v)?;
+        ctx.mark_applied(k);
+    }
+
+    if let Some((k, v)) = ctx.get_primary(s, &["draft_shield"])
+        && !is_nil_value(v)
+    {
+        let ds = parse_string_val(k, v)?;
+        cfg.process.draft_shield = match ds.trim().to_ascii_lowercase().as_str() {
+            "disabled" | "off" | "none" | "0" | "false" => DraftShieldMode::Disabled,
+            "limited" => DraftShieldMode::Limited,
+            "enabled" | "full" | "1" | "true" => DraftShieldMode::Enabled,
+            other => {
+                ctx.warn(
+                    &process.name,
+                    k,
+                    format!("draft shield mode `{other}` approximated as disabled"),
+                );
+                DraftShieldMode::Disabled
+            }
+        };
+        ctx.mark_applied(k);
+    }
+
     if let Some((k, v)) = ctx.get_primary(s, &["brim_width"])
         && !is_nil_value(v)
     {
@@ -2402,19 +2437,81 @@ fn apply_process_settings_pass1(
         let bt = parse_string_val(k, v)?;
         match bt.trim().to_ascii_lowercase().as_str() {
             "no_brim" | "none" => {
+                cfg.process.brim_type = BrimType::NoBrim;
                 cfg.process.brim_width_mm = 0.0;
             }
-            "outer_only" | "auto" => {}
+            "outer_only" | "auto" | "outer" => {
+                cfg.process.brim_type = BrimType::OuterOnly;
+            }
+            "inner_only" | "inner" => {
+                cfg.process.brim_type = BrimType::InnerOnly;
+            }
+            "outer_and_inner" | "both" => {
+                cfg.process.brim_type = BrimType::OuterAndInner;
+            }
+            "mouse_ears" | "painted" | "ears" => {
+                cfg.process.brim_type = BrimType::MouseEars;
+            }
             other => {
-                if cfg.process.brim_width_mm > 0.0 {
-                    ctx.warn(
-                        &process.name,
-                        k,
-                        format!("brim type `{other}` approximated using outer brim"),
-                    );
-                }
+                cfg.process.brim_type = BrimType::OuterOnly;
+                ctx.warn(
+                    &process.name,
+                    k,
+                    format!("brim type `{other}` approximated using outer brim"),
+                );
             }
         }
+        ctx.mark_applied(k);
+    }
+
+    if let Some((k, v)) = ctx.get_primary(s, &["brim_object_gap"])
+        && !is_nil_value(v)
+    {
+        cfg.process.brim_object_gap_mm = parse_f64_val(k, v)?;
+        ctx.mark_applied(k);
+    }
+
+    if let Some((k, v)) = ctx.get_primary(s, &["brim_ear_diameter", "brim_ears_diameter"])
+        && !is_nil_value(v)
+    {
+        cfg.process.brim_ear_diameter_mm = parse_f64_val(k, v)?;
+        ctx.mark_applied(k);
+    }
+
+    if let Some((k, v)) = ctx.get_primary(s, &["brim_ears_max_angle", "brim_ear_max_angle"])
+        && !is_nil_value(v)
+    {
+        cfg.process.brim_ear_max_angle_deg = parse_f64_val(k, v)?;
+        ctx.mark_applied(k);
+    }
+
+    ctx.mark_recognized_if_present(s, &["brim_ears_detection_length"]);
+
+    if let Some((k, v)) = ctx.get_primary(s, &["raft_layers"])
+        && !is_nil_value(v)
+    {
+        cfg.process.raft_layers = parse_u16_val(k, v)?;
+        ctx.mark_applied(k);
+    }
+
+    if let Some((k, v)) = ctx.get_primary(s, &["raft_expansion"])
+        && !is_nil_value(v)
+    {
+        cfg.process.raft_expansion_mm = parse_f64_val(k, v)?;
+        ctx.mark_applied(k);
+    }
+
+    if let Some((k, v)) = ctx.get_primary(s, &["raft_contact_distance", "raft_contact_z_distance"])
+        && !is_nil_value(v)
+    {
+        cfg.process.raft_contact_z_distance_mm = parse_f64_val(k, v)?;
+        ctx.mark_applied(k);
+    }
+
+    if let Some((k, v)) = ctx.get_primary(s, &["raft_first_layer_density"])
+        && !is_nil_value(v)
+    {
+        cfg.process.raft_first_layer_density = parse_density_fraction(k, v)?;
         ctx.mark_applied(k);
     }
 
@@ -3587,14 +3684,62 @@ fn populate_process_profile_settings(
     insert_str(settings, "skirt_loops", p.skirt_loops.to_string());
     insert_str(
         settings,
+        "skirt_distance",
+        fmt_profile_f64(p.skirt_distance_mm),
+    );
+    insert_str(settings, "skirt_height", p.skirt_height_layers.to_string());
+    insert_str(
+        settings,
+        "draft_shield",
+        match p.draft_shield {
+            DraftShieldMode::Disabled => "disabled",
+            DraftShieldMode::Limited => "limited",
+            DraftShieldMode::Enabled => "enabled",
+        },
+    );
+    insert_str(
+        settings,
         "brim_type",
-        if p.brim_width_mm > 0.0 {
-            "outer_only"
-        } else {
-            "no_brim"
+        match p.effective_brim_type() {
+            BrimType::NoBrim => "no_brim",
+            BrimType::OuterOnly => "outer_only",
+            BrimType::InnerOnly => "inner_only",
+            BrimType::OuterAndInner => "outer_and_inner",
+            BrimType::MouseEars => "mouse_ears",
         },
     );
     insert_str(settings, "brim_width", fmt_profile_f64(p.brim_width_mm));
+    insert_str(
+        settings,
+        "brim_object_gap",
+        fmt_profile_f64(p.brim_object_gap_mm),
+    );
+    insert_str(
+        settings,
+        "brim_ear_diameter",
+        fmt_profile_f64(p.brim_ear_diameter_mm),
+    );
+    insert_str(
+        settings,
+        "brim_ears_max_angle",
+        fmt_profile_f64(p.brim_ear_max_angle_deg),
+    );
+    insert_str(settings, "raft_layers", p.raft_layers.to_string());
+    insert_str(
+        settings,
+        "raft_expansion",
+        fmt_profile_f64(p.raft_expansion_mm),
+    );
+    insert_str(
+        settings,
+        "raft_contact_distance",
+        fmt_profile_f64(p.raft_contact_z_distance_mm),
+    );
+    insert_str(
+        settings,
+        "raft_first_layer_density",
+        fmt_profile_pct(p.raft_first_layer_density),
+    );
     insert_bool_flag(settings, "enable_support", p.support.enabled);
     insert_str(
         settings,
@@ -5591,5 +5736,116 @@ mod tests {
         assert_eq!(fresh.import_user_profiles_json(&conflict).unwrap(), 1);
         assert!(fresh.is_builtin(ProfileKind::Machine, "LayerCraft CORE One+ HF 0.4mm"));
         assert!(fresh.get(ProfileKind::Filament, "My Web PLA").is_some());
+    }
+
+    #[test]
+    fn extended_bed_adhesion_profile_keys_map_and_roundtrip_without_warnings() {
+        for (brim_type, extra) in [
+            (
+                BrimType::InnerOnly,
+                serde_json::json!({
+                    "brim_type": "inner_only",
+                    "brim_width": "3.5",
+                    "brim_object_gap": "0.25",
+                    "skirt_loops": "2",
+                    "skirt_distance": "6.0",
+                    "skirt_height": "4",
+                    "draft_shield": "limited",
+                    "raft_layers": "0"
+                }),
+            ),
+            (
+                BrimType::OuterAndInner,
+                serde_json::json!({
+                    "brim_type": "outer_and_inner",
+                    "brim_width": "4.0",
+                    "brim_object_gap": "0.15",
+                    "skirt_loops": "1",
+                    "skirt_distance": "5.0",
+                    "skirt_height": "1",
+                    "draft_shield": "enabled",
+                    "raft_layers": "3",
+                    "raft_expansion": "4.5",
+                    "raft_contact_distance": "0.18",
+                    "raft_first_layer_density": "75%"
+                }),
+            ),
+            (
+                BrimType::MouseEars,
+                serde_json::json!({
+                    "brim_type": "mouse_ears",
+                    "brim_width": "0",
+                    "brim_object_gap": "0.12",
+                    "brim_ear_diameter": "12.0",
+                    "brim_ears_max_angle": "135",
+                    "brim_ears_detection_length": "1",
+                    "draft_shield": "disabled"
+                }),
+            ),
+        ] {
+            let mut lib = ProfileLibrary::with_builtin_presets();
+            let mut doc = ProfileDocument {
+                name: "Adhesion Test".to_owned(),
+                kind: ProfileKind::Process,
+                instantiation: true,
+                from: Some("User".to_owned()),
+                inherits: Vec::new(),
+                settings: BTreeMap::new(),
+            };
+            if let Some(obj) = extra.as_object() {
+                for (k, v) in obj {
+                    doc.settings.insert(k.clone(), v.clone());
+                }
+            }
+            lib.upsert_user_profile(doc).unwrap();
+            let applied = lib
+                .build_print_config(&PrintConfig::default(), None, None, Some("Adhesion Test"))
+                .unwrap();
+            assert!(applied.warnings.is_empty(), "{:?}", applied.warnings);
+            assert!(
+                applied.unmapped_keys.is_empty(),
+                "{:?}",
+                applied.unmapped_keys
+            );
+            assert_eq!(applied.config.process.brim_type, brim_type);
+            assert_eq!(applied.config.process.effective_brim_type(), brim_type);
+
+            let rt_doc = profile_document_from_config(
+                ProfileKind::Process,
+                "Adhesion Roundtrip",
+                &applied.config,
+            )
+            .unwrap();
+            lib.upsert_user_profile(rt_doc).unwrap();
+            let rt_applied = lib
+                .build_print_config(
+                    &PrintConfig::default(),
+                    None,
+                    None,
+                    Some("Adhesion Roundtrip"),
+                )
+                .unwrap();
+            assert!(rt_applied.warnings.is_empty(), "{:?}", rt_applied.warnings);
+            assert!(
+                rt_applied.unmapped_keys.is_empty(),
+                "{:?}",
+                rt_applied.unmapped_keys
+            );
+            assert_eq!(rt_applied.config.process.brim_type, brim_type);
+            assert_eq!(
+                rt_applied.config.process.draft_shield,
+                applied.config.process.draft_shield
+            );
+            assert_eq!(
+                rt_applied.config.process.raft_layers,
+                applied.config.process.raft_layers
+            );
+            assert!(
+                (rt_applied.config.process.brim_object_gap_mm
+                    - applied.config.process.brim_object_gap_mm)
+                    .abs()
+                    < 1e-6
+            );
+        }
     }
 }

@@ -132,6 +132,7 @@ fn role_rgb(role: ExtrusionRole, z_frac: f64) -> [u8; 3] {
         ExtrusionRole::Support | ExtrusionRole::SupportInterface => [0x6E, 0x76, 0x81],
         ExtrusionRole::Ironing => [0xE2, 0xE8, 0xF0],
         ExtrusionRole::Skirt | ExtrusionRole::Brim => [0x0F, 0x76, 0x6E],
+        ExtrusionRole::Raft => [0xC8, 0x9B, 0x62],
     };
     let shade = 0.78 + 0.22 * z_frac.clamp(0.0, 1.0);
     [

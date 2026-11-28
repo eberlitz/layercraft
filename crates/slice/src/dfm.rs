@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use layercraft_clip::intersection;
-use layercraft_config::{PrintConfig, WallGenerator};
+use layercraft_config::{BrimType, PrintConfig, WallGenerator};
 use layercraft_geom::{ExPolygon, NM_PER_MM, Point3, TriangleMesh};
 use layercraft_mesh::inspect_mesh;
 use schemars::JsonSchema;
@@ -181,16 +181,30 @@ fn is_supported_by_paths(reg: &ExPolygon, support_layers: &[&SlicedLayer]) -> bo
         for p in &sl.paths {
             if !matches!(
                 p.role,
-                ExtrusionRole::Support | ExtrusionRole::SupportInterface
+                ExtrusionRole::Support | ExtrusionRole::SupportInterface | ExtrusionRole::Raft
             ) {
                 continue;
+            }
+            if p.role == ExtrusionRole::Raft && p.points.len() >= 2 {
+                for pair in p.points.windows(2) {
+                    if let (Some(&pa), Some(&pb)) = (pair.first(), pair.get(1))
+                        && pa.x.min(pb.x) <= max_x
+                        && pa.x.max(pb.x) >= min_x
+                        && pa.y.min(pb.y) <= max_y
+                        && pa.y.max(pb.y) >= min_y
+                    {
+                        return true;
+                    }
+                }
             }
             for pt in &p.points {
                 if pt.x >= min_x
                     && pt.x <= max_x
                     && pt.y >= min_y
                     && pt.y <= max_y
-                    && (reg.contains_point(*pt) || p.role == ExtrusionRole::SupportInterface)
+                    && (reg.contains_point(*pt)
+                        || p.role == ExtrusionRole::SupportInterface
+                        || p.role == ExtrusionRole::Raft)
                 {
                     return true;
                 }
@@ -307,8 +321,14 @@ pub fn analyze_printability(
             }
         }
 
-        let support_z_window =
-            config.process.support.top_z_distance_mm + config.process.layer_height_mm + 0.25;
+        let raft_gap = if config.process.raft_layers > 0 {
+            config.process.raft_contact_z_distance_mm
+        } else {
+            0.0
+        };
+        let support_z_window = config.process.support.top_z_distance_mm.max(raft_gap)
+            + config.process.layer_height_mm
+            + 0.25;
 
         for (idx, layer) in plate.layers.iter().enumerate() {
             let layer_bottom_z = layer.z_top_mm - layer.height_mm;
@@ -509,9 +529,13 @@ pub fn analyze_printability(
         });
     }
 
-    if (bed_contact_area_mm2 < 25.0 || height_to_base_ratio > 3.5)
-        && config.process.brim_width_mm < 2.0
-    {
+    let has_bed_adhesion = config.process.raft_layers > 0
+        || matches!(config.process.effective_brim_type(), BrimType::MouseEars)
+        || (matches!(
+            config.process.effective_brim_type(),
+            BrimType::OuterOnly | BrimType::OuterAndInner
+        ) && config.process.brim_width_mm >= 2.0);
+    if (bed_contact_area_mm2 < 25.0 || height_to_base_ratio > 3.5) && !has_bed_adhesion {
         issues.push(PrintabilityIssue {
             severity: IssueSeverity::Warning,
             category: IssueCategory::BedAdhesion,
@@ -519,7 +543,7 @@ pub fn analyze_printability(
                 "Low bed stability (contact {bed_contact_area_mm2:.1} mm2, height/base ratio {height_to_base_ratio:.1})."
             ),
             affected_layers: vec![0],
-            suggestion: "Add a brim (`process.brim_width_mm = 5.0`) to prevent warping or tipping.".to_owned(),
+            suggestion: "Add a brim (`process.brim_width_mm = 5.0`), mouse ears, or a raft to prevent warping or tipping.".to_owned(),
         });
     }
 

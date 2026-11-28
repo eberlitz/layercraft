@@ -276,6 +276,66 @@ impl ExPolygon {
     }
 }
 
+fn cross_nm2(o: Point2, a: Point2, b: Point2) -> i128 {
+    (a.x as i128 - o.x as i128) * (b.y as i128 - o.y as i128)
+        - (a.y as i128 - o.y as i128) * (b.x as i128 - o.x as i128)
+}
+
+/// Compute the exact 2D convex hull (CCW orientation, collinear boundary vertices pruned).
+///
+/// Returns `None` if fewer than 3 non-collinear vertices are provided.
+pub fn convex_hull_2d(points: &[Point2]) -> Option<Polygon> {
+    if points.len() < 3 {
+        return None;
+    }
+    let mut pts = points.to_vec();
+    pts.sort_by(|a, b| a.x.cmp(&b.x).then_with(|| a.y.cmp(&b.y)));
+    pts.dedup();
+    if pts.len() < 3 {
+        return None;
+    }
+
+    let mut lower: Vec<Point2> = Vec::with_capacity(pts.len());
+    for &p in &pts {
+        while lower.len() >= 2 {
+            let len = lower.len();
+            if let (Some(&a), Some(&b)) = (lower.get(len - 2), lower.get(len - 1))
+                && cross_nm2(a, b, p) <= 0
+            {
+                lower.pop();
+            } else {
+                break;
+            }
+        }
+        lower.push(p);
+    }
+
+    let mut upper: Vec<Point2> = Vec::with_capacity(pts.len());
+    for &p in pts.iter().rev() {
+        while upper.len() >= 2 {
+            let len = upper.len();
+            if let (Some(&a), Some(&b)) = (upper.get(len - 2), upper.get(len - 1))
+                && cross_nm2(a, b, p) <= 0
+            {
+                upper.pop();
+            } else {
+                break;
+            }
+        }
+        upper.push(p);
+    }
+
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    let poly = Polygon::new(lower);
+    if poly.points.len() >= 3 && poly.twice_signed_area_nm2() > 0 {
+        Some(poly)
+    } else {
+        None
+    }
+}
+
 /// A 3D point in millimeters (`f64`).
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct Point3 {
@@ -697,5 +757,48 @@ mod tests {
         assert!(m.scale(-1.0, 1.0, 1.0).is_err());
         assert!(m.scale(f64::NAN, 1.0, 1.0).is_err());
         assert!(m.rotate_euler_deg(f64::INFINITY, 0.0, 0.0).is_err());
+    }
+
+    #[test]
+    fn convex_hull_2d_handles_concavity_duplicates_and_collinear_cases() {
+        assert!(convex_hull_2d(&[]).is_none());
+        let p0 = Point2::from_mm(0.0, 0.0).unwrap();
+        let p1 = Point2::from_mm(5.0, 0.0).unwrap();
+        let p2 = Point2::from_mm(10.0, 0.0).unwrap();
+        assert!(convex_hull_2d(&[p0, p1]).is_none());
+        assert!(convex_hull_2d(&[p0, p1, p2]).is_none());
+        assert!(convex_hull_2d(&[p0, p0, p1, p1]).is_none());
+
+        // Square with interior points and boundary midpoint + duplicates.
+        let pts = vec![
+            Point2::from_mm(0.0, 0.0).unwrap(),
+            Point2::from_mm(10.0, 0.0).unwrap(),
+            Point2::from_mm(5.0, 0.0).unwrap(),
+            Point2::from_mm(10.0, 10.0).unwrap(),
+            Point2::from_mm(0.0, 10.0).unwrap(),
+            Point2::from_mm(3.0, 4.0).unwrap(),
+            Point2::from_mm(7.0, 6.0).unwrap(),
+            Point2::from_mm(0.0, 0.0).unwrap(),
+        ];
+        let hull = convex_hull_2d(&pts).expect("non-collinear hull");
+        assert!(hull.is_ccw());
+        assert_eq!(hull.points.len(), 4);
+        assert!((hull.area_mm2() - 100.0).abs() < 1e-6);
+
+        // Concave L-shape wraps the notch into a 10x10 pentagon/quadrilateral? Wait:
+        // L-shape vertices: (0,0), (10,0), (10,3), (3,3), (3,10), (0,10) -> 5-vertex convex hull.
+        let l_pts = vec![
+            Point2::from_mm(0.0, 0.0).unwrap(),
+            Point2::from_mm(10.0, 0.0).unwrap(),
+            Point2::from_mm(10.0, 3.0).unwrap(),
+            Point2::from_mm(3.0, 3.0).unwrap(),
+            Point2::from_mm(3.0, 10.0).unwrap(),
+            Point2::from_mm(0.0, 10.0).unwrap(),
+        ];
+        let l_hull = convex_hull_2d(&l_pts).expect("L-shape convex hull");
+        assert!(l_hull.is_ccw());
+        assert_eq!(l_hull.points.len(), 5);
+        // Area of 10x10 minus upper-right triangle (7x7 / 2 = 24.5) = 75.5 mm^2.
+        assert!((l_hull.area_mm2() - 75.5).abs() < 1e-6);
     }
 }

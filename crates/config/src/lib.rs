@@ -728,7 +728,18 @@ pub struct ProcessConfig {
     pub arc_tolerance_mm: f64,
     pub support: SupportConfig,
     pub skirt_loops: u16,
+    pub skirt_distance_mm: f64,
+    pub skirt_height_layers: u16,
+    pub draft_shield: DraftShieldMode,
+    pub brim_type: BrimType,
     pub brim_width_mm: f64,
+    pub brim_object_gap_mm: f64,
+    pub brim_ear_diameter_mm: f64,
+    pub brim_ear_max_angle_deg: f64,
+    pub raft_layers: u16,
+    pub raft_expansion_mm: f64,
+    pub raft_contact_z_distance_mm: f64,
+    pub raft_first_layer_density: f64,
     pub print_sequence: PrintSequence,
     pub extruder_clearance_radius_mm: f64,
     pub extruder_clearance_height_mm: f64,
@@ -740,6 +751,71 @@ pub struct ProcessConfig {
     pub overhang_2_4_speed_mm_s: Option<f64>,
     pub overhang_4_4_speed_mm_s: Option<f64>,
     pub z_events: Vec<LayerZEvent>,
+}
+
+/// Bed-adhesion brim generation style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BrimType {
+    #[serde(alias = "none")]
+    NoBrim,
+    #[default]
+    #[serde(alias = "auto", alias = "outer")]
+    OuterOnly,
+    #[serde(alias = "inner")]
+    InnerOnly,
+    #[serde(alias = "both")]
+    OuterAndInner,
+    #[serde(alias = "painted", alias = "ears")]
+    MouseEars,
+}
+
+impl BrimType {
+    /// All supported brim styles.
+    pub const ALL: [Self; 5] = [
+        Self::NoBrim,
+        Self::OuterOnly,
+        Self::InnerOnly,
+        Self::OuterAndInner,
+        Self::MouseEars,
+    ];
+
+    /// Human-readable display label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NoBrim => "None",
+            Self::OuterOnly => "Outer only",
+            Self::InnerOnly => "Inner only",
+            Self::OuterAndInner => "Outer & inner",
+            Self::MouseEars => "Mouse ears",
+        }
+    }
+}
+
+/// Tall-skirt draft-shield mode around the print footprint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftShieldMode {
+    #[default]
+    #[serde(alias = "off", alias = "none", alias = "false", alias = "0")]
+    Disabled,
+    Limited,
+    #[serde(alias = "full", alias = "true", alias = "1")]
+    Enabled,
+}
+
+impl DraftShieldMode {
+    /// All supported draft shield modes.
+    pub const ALL: [Self; 3] = [Self::Disabled, Self::Limited, Self::Enabled];
+
+    /// Human-readable display label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Disabled => "Disabled",
+            Self::Limited => "Limited",
+            Self::Enabled => "Enabled",
+        }
+    }
 }
 
 /// Top-surface ironing scope.
@@ -968,7 +1044,18 @@ impl Default for ProcessConfig {
             arc_tolerance_mm: 0.025,
             support: SupportConfig::default(),
             skirt_loops: 0,
+            skirt_distance_mm: 4.0,
+            skirt_height_layers: 1,
+            draft_shield: DraftShieldMode::Disabled,
+            brim_type: BrimType::OuterOnly,
             brim_width_mm: 0.0,
+            brim_object_gap_mm: 0.1,
+            brim_ear_diameter_mm: 10.0,
+            brim_ear_max_angle_deg: 125.0,
+            raft_layers: 0,
+            raft_expansion_mm: 3.0,
+            raft_contact_z_distance_mm: 0.2,
+            raft_first_layer_density: 0.80,
             print_sequence: PrintSequence::ByLayer,
             extruder_clearance_radius_mm: 35.0,
             extruder_clearance_height_mm: 25.0,
@@ -1019,6 +1106,65 @@ impl ProcessConfig {
             SurfacePattern::Rectilinear
         } else {
             self.bottom_surface_pattern
+        }
+    }
+
+    /// Effective brim mode accounting for zero-width brims while keeping mouse ears active.
+    pub fn effective_brim_type(&self) -> BrimType {
+        match self.brim_type {
+            BrimType::NoBrim => BrimType::NoBrim,
+            BrimType::MouseEars => BrimType::MouseEars,
+            BrimType::OuterOnly | BrimType::InnerOnly | BrimType::OuterAndInner => {
+                if self.brim_width_mm > 0.0 {
+                    self.brim_type
+                } else {
+                    BrimType::NoBrim
+                }
+            }
+        }
+    }
+
+    /// Effective skirt loop count, guaranteeing at least 1 loop when draft shield is active.
+    pub fn effective_skirt_loops(&self) -> u16 {
+        match self.draft_shield {
+            DraftShieldMode::Disabled => self.skirt_loops,
+            DraftShieldMode::Limited | DraftShieldMode::Enabled => self.skirt_loops.max(1),
+        }
+    }
+
+    /// Number of vertical layers covered by skirt / draft shield loops.
+    pub fn effective_skirt_layers(&self, total_layers: usize) -> usize {
+        if total_layers == 0 {
+            return 0;
+        }
+        match self.draft_shield {
+            DraftShieldMode::Disabled => {
+                if self.skirt_loops == 0 {
+                    0
+                } else {
+                    (self.skirt_height_layers.max(1) as usize).min(total_layers)
+                }
+            }
+            DraftShieldMode::Limited => {
+                let h = if self.skirt_height_layers <= 1 {
+                    10
+                } else {
+                    self.skirt_height_layers as usize
+                };
+                h.min(total_layers)
+            }
+            DraftShieldMode::Enabled => total_layers,
+        }
+    }
+
+    /// Total Z height added below the part (mm) when a raft is enabled.
+    pub fn raft_total_z_shift_mm(&self) -> f64 {
+        if self.raft_layers == 0 {
+            0.0
+        } else {
+            self.first_layer_height_mm
+                + (f64::from(self.raft_layers - 1)) * self.layer_height_mm
+                + self.raft_contact_z_distance_mm
         }
     }
 }
@@ -1370,7 +1516,81 @@ impl PrintConfig {
                 reason: "must be within 1..=6",
             });
         }
-        check_non_neg("process.brim_width_mm", self.process.brim_width_mm)?;
+        if self.process.skirt_loops > 50 {
+            return Err(ConfigError::Invalid {
+                field: "process.skirt_loops",
+                reason: "must be <= 50",
+            });
+        }
+        if self.process.skirt_height_layers > 10_000 {
+            return Err(ConfigError::Invalid {
+                field: "process.skirt_height_layers",
+                reason: "must be <= 10000",
+            });
+        }
+        if self.process.raft_layers > 10 {
+            return Err(ConfigError::Invalid {
+                field: "process.raft_layers",
+                reason: "must be <= 10",
+            });
+        }
+        for (field, val, min, max) in [
+            (
+                "process.skirt_distance_mm",
+                self.process.skirt_distance_mm,
+                0.0,
+                50.0,
+            ),
+            (
+                "process.brim_width_mm",
+                self.process.brim_width_mm,
+                0.0,
+                100.0,
+            ),
+            (
+                "process.brim_object_gap_mm",
+                self.process.brim_object_gap_mm,
+                0.0,
+                5.0,
+            ),
+            (
+                "process.brim_ear_diameter_mm",
+                self.process.brim_ear_diameter_mm,
+                2.0,
+                50.0,
+            ),
+            (
+                "process.brim_ear_max_angle_deg",
+                self.process.brim_ear_max_angle_deg,
+                10.0,
+                175.0,
+            ),
+            (
+                "process.raft_expansion_mm",
+                self.process.raft_expansion_mm,
+                0.0,
+                30.0,
+            ),
+            (
+                "process.raft_contact_z_distance_mm",
+                self.process.raft_contact_z_distance_mm,
+                0.0,
+                1.0,
+            ),
+            (
+                "process.raft_first_layer_density",
+                self.process.raft_first_layer_density,
+                0.20,
+                1.0,
+            ),
+        ] {
+            if !val.is_finite() || !(min..=max).contains(&val) {
+                return Err(ConfigError::Invalid {
+                    field,
+                    reason: "out of valid range",
+                });
+            }
+        }
         if !self.process.elephant_foot_compensation_mm.is_finite()
             || !(0.0..=5.0).contains(&self.process.elephant_foot_compensation_mm)
         {
@@ -2111,5 +2331,81 @@ mod tests {
         let mut bad_custom = cfg;
         bad_custom.process.z_events[1].custom_gcode = Some("   ".to_owned());
         assert!(bad_custom.validate().is_err());
+    }
+
+    #[test]
+    fn extended_bed_adhesion_config_validation_and_helpers() {
+        let mut cfg = PrintConfig::default();
+        assert_eq!(cfg.process.brim_type, BrimType::OuterOnly);
+        assert_eq!(cfg.process.effective_brim_type(), BrimType::NoBrim);
+        assert_eq!(cfg.process.effective_skirt_loops(), 0);
+        assert_eq!(cfg.process.effective_skirt_layers(25), 0);
+        assert!((cfg.process.raft_total_z_shift_mm() - 0.0).abs() < 1e-9);
+
+        cfg.process.brim_width_mm = 4.0;
+        assert_eq!(cfg.process.effective_brim_type(), BrimType::OuterOnly);
+
+        cfg.process.brim_type = BrimType::MouseEars;
+        cfg.process.brim_width_mm = 0.0;
+        assert_eq!(cfg.process.effective_brim_type(), BrimType::MouseEars);
+
+        cfg.process.skirt_loops = 2;
+        cfg.process.skirt_height_layers = 4;
+        assert_eq!(cfg.process.effective_skirt_layers(25), 4);
+        assert_eq!(cfg.process.effective_skirt_layers(2), 2);
+
+        cfg.process.skirt_loops = 0;
+        cfg.process.skirt_height_layers = 1;
+        cfg.process.draft_shield = DraftShieldMode::Limited;
+        assert_eq!(cfg.process.effective_skirt_loops(), 1);
+        assert_eq!(cfg.process.effective_skirt_layers(25), 10);
+        cfg.process.draft_shield = DraftShieldMode::Enabled;
+        assert_eq!(cfg.process.effective_skirt_layers(25), 25);
+
+        cfg.process.raft_layers = 3;
+        assert!((cfg.process.raft_total_z_shift_mm() - 0.8).abs() < 1e-9);
+
+        // Backward-compatible deserialization when new fields are omitted.
+        let minimal_json = r#"{"process": {"brim_width_mm": 3.5, "skirt_loops": 2}}"#;
+        let loaded: PrintConfig = serde_json::from_str(minimal_json).unwrap();
+        assert!(loaded.validate().is_ok());
+        assert_eq!(loaded.process.brim_type, BrimType::OuterOnly);
+        assert_eq!(loaded.process.effective_brim_type(), BrimType::OuterOnly);
+        assert!((loaded.process.brim_object_gap_mm - 0.1).abs() < 1e-9);
+        assert!((loaded.process.skirt_distance_mm - 4.0).abs() < 1e-9);
+        assert_eq!(loaded.process.skirt_height_layers, 1);
+        assert_eq!(loaded.process.draft_shield, DraftShieldMode::Disabled);
+        assert_eq!(loaded.process.raft_layers, 0);
+
+        // Full serde round-trip.
+        let rt_json = serde_json::to_string(&cfg).unwrap();
+        let rt: PrintConfig = serde_json::from_str(&rt_json).unwrap();
+        assert_eq!(rt, cfg);
+
+        // Hostile / out-of-range checks.
+        let mut c = PrintConfig::default();
+        c.process.skirt_loops = 51;
+        assert!(c.validate().is_err());
+        c = PrintConfig::default();
+        c.process.skirt_height_layers = 10_001;
+        assert!(c.validate().is_err());
+        c = PrintConfig::default();
+        c.process.raft_layers = 11;
+        assert!(c.validate().is_err());
+        for mutate in [
+            |p: &mut ProcessConfig| p.skirt_distance_mm = -0.1,
+            |p: &mut ProcessConfig| p.brim_width_mm = 105.0,
+            |p: &mut ProcessConfig| p.brim_object_gap_mm = 6.0,
+            |p: &mut ProcessConfig| p.brim_ear_diameter_mm = 1.0,
+            |p: &mut ProcessConfig| p.brim_ear_max_angle_deg = 180.0,
+            |p: &mut ProcessConfig| p.raft_expansion_mm = 40.0,
+            |p: &mut ProcessConfig| p.raft_contact_z_distance_mm = 1.5,
+            |p: &mut ProcessConfig| p.raft_first_layer_density = 0.1,
+            |p: &mut ProcessConfig| p.brim_object_gap_mm = f64::NAN,
+        ] {
+            let mut bad = PrintConfig::default();
+            mutate(&mut bad.process);
+            assert!(bad.validate().is_err());
+        }
     }
 }

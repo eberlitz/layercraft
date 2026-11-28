@@ -19,7 +19,7 @@ use base64::Engine as _;
 use flate2::Compression as FlateLevel;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
-use layercraft_config::{GcodeFlavor, PrintConfig};
+use layercraft_config::{BrimType, GcodeFlavor, PrintConfig};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -619,11 +619,12 @@ fn build_printer_ini(output: &GcodeOutput, config: &PrintConfig) -> String {
         u8::from(config.machine.nozzle_high_flow)
     );
     let _ = writeln!(s, "bed_temperature={}", config.filament.bed_temp_c);
-    let _ = writeln!(
-        s,
-        "brim_width={}",
-        crate::format_compact_f64(config.process.brim_width_mm)
-    );
+    let eff_brim_w = if config.process.effective_brim_type() == BrimType::NoBrim {
+        0.0
+    } else {
+        config.process.brim_width_mm
+    };
+    let _ = writeln!(s, "brim_width={}", crate::format_compact_f64(eff_brim_w));
     let _ = writeln!(
         s,
         "fill_density={:.0}%",
@@ -768,11 +769,13 @@ fn build_slicer_ini(config: &PrintConfig) -> String {
         "nozzle_high_flow={}",
         u8::from(config.machine.nozzle_high_flow)
     );
-    let _ = writeln!(
-        s,
-        "brim_width={}",
-        crate::format_compact_f64(config.process.brim_width_mm)
-    );
+    let eff_brim_w = if config.process.effective_brim_type() == BrimType::NoBrim {
+        0.0
+    } else {
+        config.process.brim_width_mm
+    };
+    let _ = writeln!(s, "brim_width={}", crate::format_compact_f64(eff_brim_w));
+    let _ = writeln!(s, "raft_layers={}", config.process.raft_layers);
     let _ = writeln!(
         s,
         "support_material={}",

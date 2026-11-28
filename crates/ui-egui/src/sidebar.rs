@@ -2,9 +2,9 @@
 
 use egui::{Align, CornerRadius, Margin, Popup, RichText, Stroke, StrokeKind, pos2, vec2};
 use layercraft_config::{
-    GcodeFlavor, HeightRangeModifier, InfillPattern, IroningType, LayerZEvent, ModifierOverrides,
-    ModifierRole, PrintSequence, ProfileKind, SeamPosition, SupportStyle, SurfacePattern,
-    ThumbnailSize, WallGenerator, WallOrder, ZEventAction,
+    BrimType, DraftShieldMode, GcodeFlavor, HeightRangeModifier, InfillPattern, IroningType,
+    LayerZEvent, ModifierOverrides, ModifierRole, PrintSequence, ProfileKind, SeamPosition,
+    SupportStyle, SurfacePattern, ThumbnailSize, WallGenerator, WallOrder, ZEventAction,
 };
 use layercraft_engine::{PrinterAuth, PrinterProtocol};
 use layercraft_mesh::{ModifierPrimitive, ModifierTransform};
@@ -1459,7 +1459,15 @@ fn draw_plate_tab(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) 
         let layout_has_issues = app.session.plate_layout.has_issues;
         let can_arrange = app.session.objects.len() > 1;
         let support_enabled = app.session.config.process.support.enabled;
-        let brim_width = app.session.config.process.brim_width_mm;
+        let has_outer_adhesion = app.session.config.process.raft_layers > 0
+            || matches!(
+                app.session.config.process.effective_brim_type(),
+                BrimType::MouseEars
+            )
+            || (matches!(
+                app.session.config.process.effective_brim_type(),
+                BrimType::OuterOnly | BrimType::OuterAndInner
+            ) && app.session.config.process.brim_width_mm >= 5.0);
 
         let show_dfm_open = app.printability_report.is_some();
         inspector_section(
@@ -1539,7 +1547,7 @@ fn draw_plate_tab(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) 
                                 IssueCategory::FloatingIsland | IssueCategory::Overhang
                             )
                         });
-                    let needs_brim_fix = brim_width < 5.0
+                    let needs_brim_fix = !has_outer_adhesion
                         && report
                             .issues
                             .iter()
@@ -1681,7 +1689,7 @@ const SETTINGS_CARDS: &[SettingsCardMeta] = &[
         tab: SidebarTab::Strength,
         id: "s_bed_adhesion",
         title: "Bed Adhesion",
-        keywords: "bed adhesion skirt loops brim width",
+        keywords: "bed adhesion skirt loops distance height draft shield brim type width gap inner outer mouse ears corner angle raft layers expansion contact density",
         requires_tree_support: false,
         body: sec_strength_bed_adhesion,
     },
@@ -2180,12 +2188,143 @@ fn sec_strength_sparse_infill(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &Th
 
 fn sec_strength_bed_adhesion(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) {
     let proc_cfg = &mut app.session.config.process;
+    let eff_brim = proc_cfg.effective_brim_type();
+
+    setting_row(ui, p, "Brim type", |ui| {
+        egui::ComboBox::from_id_salt("adhesion_brim_type")
+            .selected_text(eff_brim.label())
+            .show_ui(ui, |ui| {
+                for bt in BrimType::ALL {
+                    if ui
+                        .selectable_value(&mut proc_cfg.brim_type, bt, bt.label())
+                        .clicked()
+                    {
+                        match bt {
+                            BrimType::NoBrim => {
+                                proc_cfg.brim_width_mm = 0.0;
+                            }
+                            BrimType::OuterOnly | BrimType::InnerOnly | BrimType::OuterAndInner => {
+                                if proc_cfg.brim_width_mm <= 0.0 {
+                                    proc_cfg.brim_width_mm = 5.0;
+                                }
+                            }
+                            BrimType::MouseEars => {}
+                        }
+                    }
+                }
+            });
+    });
+
+    match proc_cfg.effective_brim_type() {
+        BrimType::NoBrim => {}
+        BrimType::OuterOnly | BrimType::InnerOnly | BrimType::OuterAndInner => {
+            setting_row(ui, p, "Brim width", |ui| {
+                unit_drag(ui, &mut proc_cfg.brim_width_mm, 0.0..=50.0, 0.2, "mm");
+            });
+            setting_row(ui, p, "Brim-object gap", |ui| {
+                unit_drag(ui, &mut proc_cfg.brim_object_gap_mm, 0.0..=5.0, 0.02, "mm");
+            });
+        }
+        BrimType::MouseEars => {
+            setting_row(ui, p, "Ear diameter", |ui| {
+                unit_drag(
+                    ui,
+                    &mut proc_cfg.brim_ear_diameter_mm,
+                    2.0..=50.0,
+                    0.5,
+                    "mm",
+                );
+            });
+            setting_row(ui, p, "Max corner angle", |ui| {
+                unit_drag(
+                    ui,
+                    &mut proc_cfg.brim_ear_max_angle_deg,
+                    10.0..=175.0,
+                    1.0,
+                    "°",
+                );
+            });
+            setting_row(ui, p, "Brim-object gap", |ui| {
+                unit_drag(ui, &mut proc_cfg.brim_object_gap_mm, 0.0..=5.0, 0.02, "mm");
+            });
+        }
+    }
+
+    if proc_cfg.raft_layers > 0 && proc_cfg.effective_brim_type() != BrimType::NoBrim {
+        ui.label(
+            RichText::new("Brim is bypassed while Raft is active.")
+                .size(10.5)
+                .color(p.text_muted),
+        );
+    }
+
+    setting_row(ui, p, "Draft shield", |ui| {
+        egui::ComboBox::from_id_salt("adhesion_draft_shield")
+            .selected_text(proc_cfg.draft_shield.label())
+            .show_ui(ui, |ui| {
+                for ds in DraftShieldMode::ALL {
+                    if ui
+                        .selectable_value(&mut proc_cfg.draft_shield, ds, ds.label())
+                        .clicked()
+                    {
+                        match ds {
+                            DraftShieldMode::Disabled => {}
+                            DraftShieldMode::Limited => {
+                                if proc_cfg.skirt_height_layers <= 1 {
+                                    proc_cfg.skirt_height_layers = 10;
+                                }
+                                if proc_cfg.skirt_loops == 0 {
+                                    proc_cfg.skirt_loops = 1;
+                                }
+                            }
+                            DraftShieldMode::Enabled => {
+                                if proc_cfg.skirt_loops == 0 {
+                                    proc_cfg.skirt_loops = 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+    });
+
     setting_row(ui, p, "Skirt loops", |ui| {
-        unit_drag(ui, &mut proc_cfg.skirt_loops, 0..=10, 0.25, "");
+        unit_drag(ui, &mut proc_cfg.skirt_loops, 0..=20, 0.25, "");
     });
-    setting_row(ui, p, "Brim width", |ui| {
-        unit_drag(ui, &mut proc_cfg.brim_width_mm, 0.0..=20.0, 0.2, "mm");
+    if proc_cfg.effective_skirt_loops() > 0 {
+        setting_row(ui, p, "Skirt distance", |ui| {
+            unit_drag(ui, &mut proc_cfg.skirt_distance_mm, 0.0..=50.0, 0.2, "mm");
+        });
+        if proc_cfg.draft_shield != DraftShieldMode::Enabled {
+            setting_row(ui, p, "Skirt height", |ui| {
+                unit_drag(ui, &mut proc_cfg.skirt_height_layers, 1..=500, 0.25, "L");
+            });
+        }
+    }
+
+    setting_row(ui, p, "Raft layers", |ui| {
+        unit_drag(ui, &mut proc_cfg.raft_layers, 0..=10, 0.25, "");
     });
+    if proc_cfg.raft_layers > 0 {
+        setting_row(ui, p, "Raft expansion", |ui| {
+            unit_drag(ui, &mut proc_cfg.raft_expansion_mm, 0.0..=30.0, 0.2, "mm");
+        });
+        setting_row(ui, p, "Raft Z gap", |ui| {
+            unit_drag(
+                ui,
+                &mut proc_cfg.raft_contact_z_distance_mm,
+                0.0..=1.0,
+                0.02,
+                "mm",
+            );
+        });
+        let mut density_pct = proc_cfg.raft_first_layer_density * 100.0;
+        setting_row(ui, p, "Raft density", |ui| {
+            if unit_drag(ui, &mut density_pct, 20.0..=100.0, 1.0, "%").changed() {
+                proc_cfg.raft_first_layer_density = (density_pct / 100.0).clamp(0.20, 1.0);
+            }
+        });
+    }
 }
 
 fn sec_speed_print(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) {

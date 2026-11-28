@@ -16,8 +16,8 @@ use std::sync::mpsc;
 
 use egui::{Align, Margin, RichText, Stroke, pos2};
 use layercraft_config::{
-    ModifierOverrides, ModifierRole, PrintConfig, ProfileApplyResult, ProfileKind, ProfileSummary,
-    SupportStyle,
+    BrimType, ModifierOverrides, ModifierRole, PrintConfig, ProfileApplyResult, ProfileKind,
+    ProfileSummary, SupportStyle,
 };
 #[cfg(target_arch = "wasm32")]
 use layercraft_engine::worker_protocol::{SliceJobEvent, SliceJobObject, SliceJobRequest};
@@ -4134,6 +4134,12 @@ impl LayerCraftApp {
     pub fn apply_quick_fix_brim(&mut self) {
         self.cancel_pending_slice();
         let prev_cfg = self.session.config.clone();
+        if matches!(
+            self.session.config.process.brim_type,
+            BrimType::NoBrim | BrimType::InnerOnly
+        ) {
+            self.session.config.process.brim_type = BrimType::OuterOnly;
+        }
         if self.session.config.process.brim_width_mm < 5.0 {
             self.session.config.process.brim_width_mm = 5.0;
         }

@@ -13,13 +13,15 @@ use spatial::MaskClipIndex;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, SQRT_2, TAU};
 
 use layercraft_clip::{
-    ClipError, JoinType, clip_polylines, difference, intersection, offset, union,
+    ClipError, JoinType, clip_polylines, difference, intersection, offset, simplify, union,
 };
 use layercraft_config::{
-    InfillPattern, IroningType, ModifierOverrides, PrintConfig, PrintSequence, SupportStyle,
-    SurfacePattern, WallGenerator, WallOrder,
+    BrimType, DraftShieldMode, InfillPattern, IroningType, ModifierOverrides, PrintConfig,
+    PrintSequence, SupportStyle, SurfacePattern, WallGenerator, WallOrder,
 };
-use layercraft_geom::{Aabb2, ExPolygon, GeomError, Point2, Polygon, TriangleMesh, mm_to_nm};
+use layercraft_geom::{
+    Aabb2, ExPolygon, GeomError, Point2, Polygon, TriangleMesh, convex_hull_2d, mm_to_nm,
+};
 use layercraft_mesh::{
     ExplicitHeightRange, MeshError, RawSliceLayer, VariableScheduleParams, build_layer_schedule,
     build_variable_layer_schedule, prepare_for_plate, slice_mesh, slice_mesh_with_schedule,
@@ -180,6 +182,7 @@ pub enum ExtrusionRole {
     SupportInterface,
     Skirt,
     Brim,
+    Raft,
 }
 
 impl ExtrusionRole {
@@ -201,6 +204,7 @@ impl ExtrusionRole {
             Self::SupportInterface => "Support interface",
             Self::Skirt => "Skirt",
             Self::Brim => "Brim",
+            Self::Raft => "Raft",
         }
     }
 }
@@ -550,7 +554,8 @@ fn validate_sequential_clearances(
     let req_r = config.process.extruder_clearance_radius_mm;
 
     for (idx, (obj, bb)) in ordered.iter().enumerate() {
-        let obj_h = (bb.max.z - bb.min.z).max(0.0);
+        let obj_cfg = effective_object_config(config, obj.overrides);
+        let obj_h = (bb.max.z - bb.min.z).max(0.0) + obj_cfg.process.raft_total_z_shift_mm();
         if idx + 1 < ordered.len() && obj_h > max_h + 1e-4 {
             return Err(SliceError::SequentialHeightViolation {
                 object: obj.name.to_owned(),
@@ -684,7 +689,10 @@ pub fn slice_plate_objects_with_progress(
                 )?;
                 for layer in &mut plate.layers {
                     for path in &mut layer.paths {
-                        if !matches!(path.role, ExtrusionRole::Skirt | ExtrusionRole::Brim) {
+                        if !matches!(
+                            path.role,
+                            ExtrusionRole::Skirt | ExtrusionRole::Brim | ExtrusionRole::Raft
+                        ) {
                             path.object_id = Some(obj.id);
                         }
                     }
@@ -792,12 +800,6 @@ pub fn slice_plate_objects_with_progress(
                         layer_paths.extend(ol.paths.iter().cloned());
                     }
                 }
-                if idx == 0 && !slice_regions.is_empty() {
-                    let mut adhesion = Vec::new();
-                    append_adhesion_paths(&slice_regions, plane.height_mm, config, &mut adhesion)?;
-                    adhesion.extend(layer_paths);
-                    layer_paths = adhesion;
-                }
                 let (fan_percent, estimated_time_s) =
                     apply_flow_and_cooling(idx, &mut layer_paths, config);
                 combined_layers.push(SlicedLayer {
@@ -817,6 +819,7 @@ pub fn slice_plate_objects_with_progress(
             {
                 combined_layers.pop();
             }
+            apply_plate_adhesion(&mut combined_layers, config)?;
 
             Ok(SlicedPlate {
                 layers: combined_layers,
@@ -1129,7 +1132,11 @@ fn slice_raw_layers_internal(
     let n = raw_layers.len();
     let contour_comp = config.process.xy_contour_compensation_mm;
     let hole_comp = config.process.xy_hole_compensation_mm;
-    let elephant_comp = config.process.elephant_foot_compensation_mm;
+    let elephant_comp = if config.process.raft_layers > 0 {
+        0.0
+    } else {
+        config.process.elephant_foot_compensation_mm
+    };
     let has_uniform_xy = contour_comp.abs() > 1e-6 || hole_comp.abs() > 1e-6;
     let comp_raw_holder: Option<Vec<RawSliceLayer>> = if has_uniform_xy {
         let indices: Vec<usize> = (0..n).collect();
@@ -1560,9 +1567,6 @@ fn slice_raw_layers_internal(
         let is_first = idx == 0;
         let mut paths = Vec::new();
 
-        if is_first && emit_adhesion {
-            append_adhesion_paths(effective_regions, h, config, &mut paths)?;
-        }
         if let Some(spaths) = support_paths_per_layer.get(idx) {
             paths.extend(spaths.iter().cloned());
         }
@@ -1815,7 +1819,10 @@ fn slice_raw_layers_internal(
         let mut paths = ordered;
         if let Some(oid) = object_id {
             for path in &mut paths {
-                if !matches!(path.role, ExtrusionRole::Skirt | ExtrusionRole::Brim) {
+                if !matches!(
+                    path.role,
+                    ExtrusionRole::Skirt | ExtrusionRole::Brim | ExtrusionRole::Raft
+                ) {
                     path.object_id = Some(oid);
                 }
             }
@@ -1832,6 +1839,10 @@ fn slice_raw_layers_internal(
             estimated_time_s,
             object_id: None,
         });
+    }
+
+    if emit_adhesion {
+        apply_plate_adhesion(&mut layers, config)?;
     }
 
     Ok(layers)
@@ -3921,6 +3932,7 @@ fn order_layer_paths_by_island(
         .collect();
 
     let mut adhesion = Vec::new();
+    let mut raft = Vec::new();
     let mut support_base = Vec::new();
     let mut support_iface = Vec::new();
     let mut buckets: Vec<IslandPathBucket> = (0..island_count)
@@ -3933,6 +3945,7 @@ fn order_layer_paths_by_island(
         }
         match path.role {
             ExtrusionRole::Skirt | ExtrusionRole::Brim => adhesion.push(path),
+            ExtrusionRole::Raft => raft.push(path),
             ExtrusionRole::Support => support_base.push(path),
             ExtrusionRole::SupportInterface => support_iface.push(path),
             _ => {
@@ -3955,7 +3968,8 @@ fn order_layer_paths_by_island(
                         ExtrusionRole::Support
                         | ExtrusionRole::SupportInterface
                         | ExtrusionRole::Skirt
-                        | ExtrusionRole::Brim => {}
+                        | ExtrusionRole::Brim
+                        | ExtrusionRole::Raft => {}
                     }
                 }
             }
@@ -3968,6 +3982,21 @@ fn order_layer_paths_by_island(
             *cursor_xy = end;
         }
         out.push(p);
+    }
+    if !raft.is_empty() {
+        let mut closed_raft = Vec::new();
+        let mut open_raft = Vec::new();
+        for p in raft {
+            if p.closed {
+                closed_raft.push(p);
+            } else {
+                open_raft.push(p);
+            }
+        }
+        append_ordered_bucket_group(closed_raft, cursor_xy, &mut out);
+        if !open_raft.is_empty() {
+            out.extend(greedy_order_paths(open_raft, cursor_xy));
+        }
     }
     if !support_base.is_empty() {
         out.extend(greedy_order_paths(support_base, cursor_xy));
@@ -4043,46 +4072,574 @@ pub(crate) fn push_closed_poly(
     }
 }
 
-fn append_adhesion_paths(
+fn append_closed_border_loops(
+    polys: &[ExPolygon],
+    role: ExtrusionRole,
+    width_mm: f64,
+    height_mm: f64,
+    speed_mm_s: f64,
+    out: &mut Vec<ExtrusionPath>,
+) {
+    for ex in polys {
+        push_closed_poly(&ex.outer, role, width_mm, height_mm, speed_mm_s, out);
+        for hole in &ex.holes {
+            push_closed_poly(hole, role, width_mm, height_mm, speed_mm_s, out);
+        }
+    }
+}
+
+fn path_to_footprint_polys(path: &ExtrusionPath) -> Vec<ExPolygon> {
+    if path.closed && path.points.len() >= 3 {
+        let mut outer = Polygon::new(path.points.clone());
+        outer.ensure_ccw();
+        if outer.area_mm2() > 1e-4 {
+            return vec![ExPolygon::new(outer, Vec::new())];
+        }
+    }
+    let hw = 0.5 * path.width_mm.max(0.4);
+    let mut rects = Vec::new();
+    let seg_count = if path.closed {
+        path.points.len()
+    } else {
+        path.points.len().saturating_sub(1)
+    };
+    let n = path.points.len();
+    for i in 0..seg_count {
+        let (Some(&a), Some(&b)) = (path.points.get(i), path.points.get((i + 1) % n)) else {
+            continue;
+        };
+        let (ax, ay) = a.to_mm();
+        let (bx, by) = b.to_mm();
+        let dx = bx - ax;
+        let dy = by - ay;
+        let len = dx.hypot(dy);
+        if len <= 1e-4 {
+            continue;
+        }
+        let tx = (dx / len) * hw;
+        let ty = (dy / len) * hw;
+        let nx = -ty;
+        let ny = tx;
+        if let (Ok(c0), Ok(c1), Ok(c2), Ok(c3)) = (
+            Point2::from_mm(ax - tx - nx, ay - ty - ny),
+            Point2::from_mm(bx + tx - nx, by + ty - ny),
+            Point2::from_mm(bx + tx + nx, by + ty + ny),
+            Point2::from_mm(ax - tx + nx, ay - ty + ny),
+        ) {
+            rects.push(ExPolygon::new(
+                Polygon::new(vec![c0, c1, c2, c3]),
+                Vec::new(),
+            ));
+        }
+    }
+    rects
+}
+
+fn build_raft_layers(
+    layers: &mut Vec<SlicedLayer>,
+    config: &PrintConfig,
+) -> Result<Vec<ExPolygon>, SliceError> {
+    let n_raft = config.process.raft_layers as usize;
+    if n_raft == 0 || layers.is_empty() {
+        return Ok(layers
+            .first()
+            .map(|l| l.slice_regions.clone())
+            .unwrap_or_default());
+    }
+
+    let seed_layer = layers
+        .first()
+        .filter(|l| !l.slice_regions.is_empty() || !l.paths.is_empty())
+        .or_else(|| layers.iter().find(|l| !l.slice_regions.is_empty()));
+    let mut seed_regions: Vec<ExPolygon> = Vec::new();
+    if let Some(l0) = seed_layer {
+        seed_regions.extend(l0.slice_regions.iter().cloned());
+        for p in &l0.paths {
+            if matches!(
+                p.role,
+                ExtrusionRole::Support | ExtrusionRole::SupportInterface
+            ) {
+                seed_regions.extend(path_to_footprint_polys(p));
+            }
+        }
+    }
+    if seed_regions.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let join = JoinType::Round {
+        arc_tolerance_nm: 25_000,
+    };
+    let unified_seed = union(&seed_regions)?;
+    let raft_footprint = if config.process.raft_expansion_mm > 1e-6 {
+        offset(
+            &unified_seed,
+            mm_to_nm(config.process.raft_expansion_mm)?,
+            join,
+        )?
+    } else {
+        unified_seed
+    };
+    if raft_footprint.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let nom_h = config.process.layer_height_mm;
+    let first_h = config.process.first_layer_height_mm;
+    let solid_w = config.process.solid_infill_width_mm;
+    let base_w = solid_w.max(config.machine.nozzle_diameter_mm * 1.25);
+    let miter = JoinType::Miter { limit: 2.0 };
+    let first_density = config.process.raft_first_layer_density.clamp(0.20, 1.0);
+
+    let mut raft_layers = Vec::with_capacity(n_raft);
+    let mut cur_z = 0.0_f64;
+    let mut cursor = (0.0_f64, 0.0_f64);
+
+    for r in 0..n_raft {
+        let is_bottom = r == 0;
+        let is_top = r + 1 == n_raft;
+        let h = if is_bottom { first_h } else { nom_h };
+        cur_z += h;
+
+        let (w, spacing, speed, monotonic) = if is_bottom && n_raft == 1 {
+            let base_sp = stadium_spacing_mm(solid_w, h);
+            let sp = (base_sp / first_density).max(base_sp);
+            (solid_w, sp, config.process.first_layer_speed_mm_s, true)
+        } else if is_bottom {
+            let base_sp = stadium_spacing_mm(base_w, h);
+            let sp = (base_w / first_density).max(base_sp);
+            (base_w, sp, config.process.first_layer_speed_mm_s, false)
+        } else if is_top {
+            let base_sp = stadium_spacing_mm(solid_w, h);
+            let sp = (base_sp / 0.92).max(base_sp);
+            let spd = config
+                .process
+                .support
+                .interface_speed_mm_s
+                .min(config.process.effective_solid_infill_speed_mm_s());
+            (solid_w, sp, spd, true)
+        } else {
+            let base_sp = stadium_spacing_mm(solid_w, h);
+            let sp = (solid_w / 0.65).max(base_sp);
+            let spd = config
+                .process
+                .support
+                .speed_mm_s
+                .min(config.process.effective_solid_infill_speed_mm_s());
+            (solid_w, sp, spd, false)
+        };
+        let angle = if r.is_multiple_of(2) { 0.0 } else { FRAC_PI_2 };
+
+        let border_polys = offset(&raft_footprint, -mm_to_nm(0.5 * w)?, miter)?;
+        let hatch_polys = offset(&raft_footprint, -mm_to_nm(w)?, miter)?;
+        let hatch_region = if hatch_polys.is_empty() {
+            border_polys.as_slice()
+        } else {
+            hatch_polys.as_slice()
+        };
+
+        let mut paths = Vec::new();
+        append_closed_border_loops(&border_polys, ExtrusionRole::Raft, w, h, speed, &mut paths);
+        for p in &paths {
+            if let Some((_, end)) = path_start_end_mm(p) {
+                cursor = end;
+            }
+        }
+        let hatch_paths = generate_rectilinear_hatch(
+            hatch_region,
+            angle,
+            spacing,
+            0.0,
+            monotonic,
+            ExtrusionRole::Raft,
+            w,
+            h,
+            speed,
+            1.0,
+        )?;
+        paths.extend(greedy_order_paths(hatch_paths, &mut cursor));
+        let (fan_percent, estimated_time_s) = apply_flow_and_cooling(r, &mut paths, config);
+
+        raft_layers.push(SlicedLayer {
+            index: r,
+            z_top_mm: cur_z,
+            height_mm: h,
+            slice_regions: Vec::new(),
+            paths,
+            fan_percent,
+            estimated_time_s,
+            object_id: None,
+        });
+    }
+
+    let z_shift = cur_z + config.process.raft_contact_z_distance_mm;
+    for (p_idx, layer) in layers.iter_mut().enumerate() {
+        layer.index = n_raft + p_idx;
+        layer.z_top_mm += z_shift;
+        let (fan_percent, estimated_time_s) =
+            apply_flow_and_cooling(layer.index, &mut layer.paths, config);
+        layer.fan_percent = fan_percent;
+        layer.estimated_time_s = estimated_time_s;
+    }
+
+    let part_layers = std::mem::take(layers);
+    raft_layers.extend(part_layers);
+    *layers = raft_layers;
+
+    Ok(raft_footprint)
+}
+
+fn detect_mouse_ear_corners(outer: &Polygon, max_angle_deg: f64) -> Vec<Point2> {
+    let mut simp = simplify(outer, 10_000);
+    simp.ensure_ccw();
+    let n = simp.points.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    let mut corners = Vec::new();
+    for i in 0..n {
+        let prev = simp.points.get((i + n - 1) % n).copied();
+        let curr = simp.points.get(i).copied();
+        let next = simp.points.get((i + 1) % n).copied();
+        let (Some(p_prev), Some(p_curr), Some(p_next)) = (prev, curr, next) else {
+            continue;
+        };
+        let (x0, y0) = p_prev.to_mm();
+        let (x1, y1) = p_curr.to_mm();
+        let (x2, y2) = p_next.to_mm();
+        let e_in = (x1 - x0, y1 - y0);
+        let e_out = (x2 - x1, y2 - y1);
+        if e_in.0.hypot(e_in.1) < 1e-3 || e_out.0.hypot(e_out.1) < 1e-3 {
+            continue;
+        }
+        let cross = e_in.0 * e_out.1 - e_in.1 * e_out.0;
+        if cross <= 0.0 {
+            continue;
+        }
+        let dot = e_in.0 * e_out.0 + e_in.1 * e_out.1;
+        let interior_deg = (PI - cross.atan2(dot)).to_degrees();
+        if interior_deg <= max_angle_deg + 1e-6 {
+            corners.push(p_curr);
+        }
+    }
+    corners
+}
+
+fn circle_expolygon(center: Point2, radius_mm: f64) -> Result<ExPolygon, SliceError> {
+    let (cx, cy) = center.to_mm();
+    let n_segs = ((TAU * radius_mm / 0.4).ceil() as usize).clamp(24, 64);
+    let mut pts = Vec::with_capacity(n_segs);
+    for s in 0..n_segs {
+        let ang = (s as f64) * TAU / (n_segs as f64);
+        pts.push(Point2::from_mm(
+            cx + radius_mm * ang.cos(),
+            cy + radius_mm * ang.sin(),
+        )?);
+    }
+    Ok(ExPolygon::new(Polygon::new(pts), Vec::new()))
+}
+
+struct BrimResult {
+    paths: Vec<ExtrusionPath>,
+    ear_regions: Vec<ExPolygon>,
+    outer_clearance_mm: f64,
+}
+
+fn generate_brim_paths(
     layer0: &[ExPolygon],
     height_mm: f64,
     config: &PrintConfig,
-    out: &mut Vec<ExtrusionPath>,
-) -> Result<(), SliceError> {
-    if layer0.is_empty() {
-        return Ok(());
+) -> Result<BrimResult, SliceError> {
+    if layer0.is_empty() || config.process.raft_layers > 0 {
+        return Ok(BrimResult {
+            paths: Vec::new(),
+            ear_regions: Vec::new(),
+            outer_clearance_mm: 0.0,
+        });
     }
+    let mode = config.process.effective_brim_type();
+    if mode == BrimType::NoBrim {
+        return Ok(BrimResult {
+            paths: Vec::new(),
+            ear_regions: Vec::new(),
+            outer_clearance_mm: 0.0,
+        });
+    }
+
     let join = JoinType::Round {
         arc_tolerance_nm: 25_000,
     };
     let w = config.process.outer_wall_width_mm;
     let speed = config.process.first_layer_speed_mm_s;
+    let gap = config.process.brim_object_gap_mm;
+    let spacing = stadium_spacing_mm(w, height_mm);
 
-    if config.process.brim_width_mm > 0.0 {
-        let spacing = stadium_spacing_mm(w, height_mm);
-        let loops = ((config.process.brim_width_mm / spacing).ceil() as usize).max(1);
+    if mode == BrimType::MouseEars {
+        let ear_r = 0.5 * config.process.brim_ear_diameter_mm;
+        let mut discs = Vec::new();
+        for ex in layer0 {
+            for corner in detect_mouse_ear_corners(&ex.outer, config.process.brim_ear_max_angle_deg)
+            {
+                discs.push(circle_expolygon(corner, ear_r)?);
+            }
+        }
+        if discs.is_empty() {
+            return Ok(BrimResult {
+                paths: Vec::new(),
+                ear_regions: Vec::new(),
+                outer_clearance_mm: 0.0,
+            });
+        }
+        let ears_union = union(&discs)?;
+        let exclusion = if gap > 1e-6 {
+            offset(layer0, mm_to_nm(gap)?, join)?
+        } else {
+            layer0.to_vec()
+        };
+        let ear_regions = difference(&ears_union, &exclusion)?;
+        let paths =
+            generate_concentric_fill(&ear_regions, ExtrusionRole::Brim, w, height_mm, speed, 1.0)?;
+        return Ok(BrimResult {
+            paths,
+            ear_regions,
+            outer_clearance_mm: 0.0,
+        });
+    }
+
+    let loops = ((config.process.brim_width_mm / spacing).ceil() as usize).max(1);
+    let mut paths = Vec::new();
+    let mut outer_clearance_mm = 0.0_f64;
+
+    if matches!(mode, BrimType::OuterOnly | BrimType::OuterAndInner) {
         for i in (0..loops).rev() {
-            let delta = 0.5 * w + (i as f64) * spacing;
+            let delta = gap + 0.5 * w + (i as f64) * spacing;
             let brim_polys = offset(layer0, mm_to_nm(delta)?, join)?;
             for ex in brim_polys {
-                push_closed_poly(&ex.outer, ExtrusionRole::Brim, w, height_mm, speed, out);
+                push_closed_poly(
+                    &ex.outer,
+                    ExtrusionRole::Brim,
+                    w,
+                    height_mm,
+                    speed,
+                    &mut paths,
+                );
+            }
+        }
+        outer_clearance_mm = gap + config.process.brim_width_mm;
+    }
+
+    if matches!(mode, BrimType::InnerOnly | BrimType::OuterAndInner) {
+        let raw_holes: Vec<ExPolygon> = layer0
+            .iter()
+            .flat_map(|ex| ex.holes.iter())
+            .filter(|h| h.points.len() >= 3)
+            .map(|h| ExPolygon::new(h.clone(), Vec::new()))
+            .collect();
+        if !raw_holes.is_empty() {
+            let hole_voids = difference(&raw_holes, layer0)?;
+            if !hole_voids.is_empty() {
+                let mut inner_rings = Vec::new();
+                for i in 0..loops {
+                    let delta = gap + 0.5 * w + (i as f64) * spacing;
+                    let inset_polys = offset(&hole_voids, -mm_to_nm(delta)?, join)?;
+                    if inset_polys.is_empty() {
+                        break;
+                    }
+                    inner_rings.push(inset_polys);
+                }
+                for ring in inner_rings.into_iter().rev() {
+                    for ex in ring {
+                        push_closed_poly(
+                            &ex.outer,
+                            ExtrusionRole::Brim,
+                            w,
+                            height_mm,
+                            speed,
+                            &mut paths,
+                        );
+                    }
+                }
             }
         }
     }
 
-    if config.process.skirt_loops > 0 {
-        let spacing = stadium_spacing_mm(w, height_mm);
-        let base_gap = config.process.brim_width_mm + 4.0;
-        for i in 0..config.process.skirt_loops {
-            let delta = base_gap + (i as f64) * spacing;
-            let skirt_polys = offset(layer0, mm_to_nm(delta)?, join)?;
-            for ex in skirt_polys {
-                push_closed_poly(&ex.outer, ExtrusionRole::Skirt, w, height_mm, speed, out);
+    Ok(BrimResult {
+        paths,
+        ear_regions: Vec::new(),
+        outer_clearance_mm,
+    })
+}
+
+fn append_skirt_and_draft_shield(
+    layers: &mut [SlicedLayer],
+    layer0_adhesion_base: &[ExPolygon],
+    brim: BrimResult,
+    config: &PrintConfig,
+) -> Result<(), SliceError> {
+    if layers.is_empty() {
+        return Ok(());
+    }
+    let BrimResult {
+        paths: brim_paths,
+        ear_regions,
+        outer_clearance_mm,
+    } = brim;
+
+    let skirt_layers = config.process.effective_skirt_layers(layers.len());
+    let skirt_loops = config.process.effective_skirt_loops();
+    let w = config.process.outer_wall_width_mm;
+
+    let mut skirt_contour_loops: Vec<Vec<Polygon>> = Vec::new();
+    if skirt_layers > 0 && skirt_loops > 0 {
+        let join = JoinType::Round {
+            arc_tolerance_nm: 25_000,
+        };
+        let layer0_h = layers
+            .first()
+            .map(|l| l.height_mm)
+            .unwrap_or(config.process.first_layer_height_mm);
+        let loop_spacing = if skirt_layers > 1 {
+            stadium_spacing_mm(w, config.process.layer_height_mm)
+        } else {
+            stadium_spacing_mm(w, layer0_h)
+        };
+
+        let mut base_polys: Option<Vec<ExPolygon>> = None;
+        let mut base_delta = outer_clearance_mm + config.process.skirt_distance_mm;
+
+        if config.process.draft_shield != DraftShieldMode::Disabled {
+            let mut hull_pts: Vec<Point2> = Vec::new();
+            for ex in layer0_adhesion_base {
+                hull_pts.extend(ex.outer.points.iter().copied());
             }
+            for ex in &ear_regions {
+                hull_pts.extend(ex.outer.points.iter().copied());
+            }
+            for bp in &brim_paths {
+                hull_pts.extend(bp.points.iter().copied());
+            }
+            for layer in layers.iter().take(skirt_layers) {
+                for ex in &layer.slice_regions {
+                    hull_pts.extend(ex.outer.points.iter().copied());
+                }
+                for p in &layer.paths {
+                    if matches!(
+                        p.role,
+                        ExtrusionRole::Support
+                            | ExtrusionRole::SupportInterface
+                            | ExtrusionRole::Raft
+                    ) {
+                        hull_pts.extend(p.points.iter().copied());
+                    }
+                }
+            }
+            if let Some(hull) = convex_hull_2d(&hull_pts) {
+                base_polys = Some(vec![ExPolygon::new(hull, Vec::new())]);
+                base_delta = config.process.skirt_distance_mm + 0.5 * w;
+            }
+        }
+
+        let base = if let Some(b) = base_polys {
+            b
+        } else if skirt_layers > 1 {
+            let mut covered: Vec<ExPolygon> = layer0_adhesion_base.to_vec();
+            covered.extend(ear_regions.iter().cloned());
+            for layer in layers.iter().take(skirt_layers) {
+                covered.extend(layer.slice_regions.iter().cloned());
+            }
+            union(&covered)?
+        } else if ear_regions.is_empty() {
+            layer0_adhesion_base.to_vec()
+        } else {
+            union(&[layer0_adhesion_base, ear_regions.as_slice()].concat())?
+        };
+
+        if !base.is_empty() {
+            for i in 0..skirt_loops {
+                let delta = base_delta + (f64::from(i)) * loop_spacing;
+                let skirt_polys = offset(&base, mm_to_nm(delta)?, join)?;
+                let mut ring = Vec::new();
+                for ex in skirt_polys {
+                    if ex.outer.points.len() >= 3 {
+                        ring.push(ex.outer);
+                    }
+                }
+                if !ring.is_empty() {
+                    skirt_contour_loops.push(ring);
+                }
+            }
+        }
+    }
+
+    let mut brim_holder = Some(brim_paths);
+    let max_touch = skirt_layers.max(usize::from(
+        brim_holder.as_ref().is_some_and(|p| !p.is_empty()),
+    ));
+    for (k, layer) in layers.iter_mut().enumerate().take(max_touch) {
+        let mut prefix = Vec::new();
+        if k < skirt_layers {
+            let speed = if k == 0 {
+                config.process.first_layer_speed_mm_s
+            } else {
+                config.process.outer_wall_speed_mm_s
+            };
+            for ring in &skirt_contour_loops {
+                for poly in ring {
+                    push_closed_poly(
+                        poly,
+                        ExtrusionRole::Skirt,
+                        w,
+                        layer.height_mm,
+                        speed,
+                        &mut prefix,
+                    );
+                }
+            }
+        }
+        if k == 0
+            && let Some(bp) = brim_holder.take()
+        {
+            prefix.extend(bp);
+        }
+        if !prefix.is_empty() {
+            prefix.extend(std::mem::take(&mut layer.paths));
+            layer.paths = prefix;
+            let (fan_percent, estimated_time_s) =
+                apply_flow_and_cooling(layer.index, &mut layer.paths, config);
+            layer.fan_percent = fan_percent;
+            layer.estimated_time_s = estimated_time_s;
         }
     }
 
     Ok(())
+}
+
+fn apply_plate_adhesion(
+    layers: &mut Vec<SlicedLayer>,
+    config: &PrintConfig,
+) -> Result<(), SliceError> {
+    if layers.is_empty() {
+        return Ok(());
+    }
+    let layer0_adhesion_base = build_raft_layers(layers, config)?;
+    let layer0_h = layers
+        .first()
+        .map(|l| l.height_mm)
+        .unwrap_or(config.process.first_layer_height_mm);
+    let brim = if config.process.raft_layers == 0 {
+        let regions0 = layers
+            .first()
+            .map(|l| l.slice_regions.as_slice())
+            .unwrap_or(&[]);
+        generate_brim_paths(regions0, layer0_h, config)?
+    } else {
+        BrimResult {
+            paths: Vec::new(),
+            ear_regions: Vec::new(),
+            outer_clearance_mm: 0.0,
+        }
+    };
+    append_skirt_and_draft_shield(layers, &layer0_adhesion_base, brim, config)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7494,5 +8051,424 @@ mod tests {
                 && (first.flow_ratio - last.flow_ratio).abs() <= 1e-6),
             "unexpected unmerged wrap-around identical segments across seam"
         );
+    }
+
+    #[test]
+    fn brim_object_gap_shifts_outer_brim_cleanly() {
+        let mesh = make_box_mesh(20.0, 20.0, 2.0);
+        let mut cfg0 = PrintConfig::default();
+        cfg0.process.brim_type = BrimType::OuterOnly;
+        cfg0.process.brim_width_mm = 3.0;
+        cfg0.process.brim_object_gap_mm = 0.0;
+
+        let mut cfg_gap = cfg0.clone();
+        cfg_gap.process.brim_object_gap_mm = 0.4;
+
+        let p0 = slice_single_mesh(&mesh, &cfg0).unwrap();
+        let pg = slice_single_mesh(&mesh, &cfg_gap).unwrap();
+
+        let innermost_left_x = |plate: &SlicedPlate| -> f64 {
+            plate.layers[0]
+                .paths
+                .iter()
+                .filter(|p| p.role == ExtrusionRole::Brim)
+                .filter_map(|p| p.points.iter().map(|pt| pt.to_mm().0).reduce(f64::min))
+                .reduce(f64::max)
+                .expect("brim loops")
+        };
+
+        let x0 = innermost_left_x(&p0);
+        let xg = innermost_left_x(&pg);
+        // Cube left edge sits at x = 115.0; increasing brim_object_gap by 0.4 mm pushes
+        // innermost brim loop left by 0.4 mm.
+        assert!((115.0 - x0 - 0.5 * cfg0.process.outer_wall_width_mm).abs() < 0.03);
+        assert!(((x0 - xg) - 0.4).abs() < 0.03, "x0={x0:.3} xg={xg:.3}");
+    }
+
+    #[test]
+    fn inner_brim_and_outer_and_inner_on_hollow_tube() {
+        let tube =
+            layercraft_mesh::build_sample_shape(layercraft_mesh::SampleShape::HollowTube).unwrap();
+        let mut cfg = PrintConfig::default();
+        cfg.process.brim_width_mm = 3.0;
+        cfg.process.brim_object_gap_mm = 0.1;
+
+        cfg.process.brim_type = BrimType::InnerOnly;
+        let inner_plate = slice_single_mesh(&tube, &cfg).unwrap();
+        let inner_brims: Vec<_> = inner_plate.layers[0]
+            .paths
+            .iter()
+            .filter(|p| p.role == ExtrusionRole::Brim)
+            .collect();
+        assert!(
+            !inner_brims.is_empty(),
+            "expected inner brim loops inside hole"
+        );
+        let cx = 0.5 * cfg.machine.bed_width_mm;
+        let cy = 0.5 * cfg.machine.bed_depth_mm;
+        for bp in &inner_brims {
+            for pt in &bp.points {
+                let (x, y) = pt.to_mm();
+                let r = (x - cx).hypot(y - cy);
+                assert!(r < 8.0, "inner-only brim escaped hole at r={r:.3}");
+            }
+        }
+
+        cfg.process.brim_type = BrimType::OuterAndInner;
+        let both_plate = slice_single_mesh(&tube, &cfg).unwrap();
+        let mut saw_inner = false;
+        let mut saw_outer = false;
+        for bp in both_plate.layers[0]
+            .paths
+            .iter()
+            .filter(|p| p.role == ExtrusionRole::Brim)
+        {
+            for pt in &bp.points {
+                let (x, y) = pt.to_mm();
+                let r = (x - cx).hypot(y - cy);
+                if r < 8.0 {
+                    saw_inner = true;
+                } else if r > 15.0 {
+                    saw_outer = true;
+                }
+            }
+        }
+        assert!(
+            saw_inner && saw_outer,
+            "expected both inner & outer brim loops"
+        );
+
+        // Solid cube has no holes -> InnerOnly produces zero brim paths.
+        cfg.process.brim_type = BrimType::InnerOnly;
+        let solid_plate = slice_single_mesh(&make_box_mesh(20.0, 20.0, 2.0), &cfg).unwrap();
+        assert!(
+            !solid_plate.layers[0]
+                .paths
+                .iter()
+                .any(|p| p.role == ExtrusionRole::Brim)
+        );
+    }
+
+    #[test]
+    fn mouse_ears_anchor_sharp_corners_only_and_respect_gap() {
+        let cube = make_box_mesh(20.0, 20.0, 2.0);
+        let mut cfg = PrintConfig::default();
+        cfg.process.brim_type = BrimType::MouseEars;
+        cfg.process.brim_width_mm = 0.0;
+        cfg.process.brim_ear_diameter_mm = 8.0;
+        cfg.process.brim_ear_max_angle_deg = 125.0;
+        cfg.process.brim_object_gap_mm = 0.2;
+
+        let plate = slice_single_mesh(&cube, &cfg).unwrap();
+        let ear_paths: Vec<_> = plate.layers[0]
+            .paths
+            .iter()
+            .filter(|p| p.role == ExtrusionRole::Brim)
+            .collect();
+        assert!(
+            !ear_paths.is_empty(),
+            "expected mouse ears on 90° cube corners"
+        );
+
+        let corners = [
+            (115.0, 115.0),
+            (135.0, 115.0),
+            (135.0, 135.0),
+            (115.0, 135.0),
+        ];
+        for (kx, ky) in corners {
+            let near_corner = ear_paths.iter().any(|p| {
+                p.points
+                    .iter()
+                    .any(|pt| (pt.to_mm().0 - kx).hypot(pt.to_mm().1 - ky) < 1.5)
+            });
+            assert!(near_corner, "missing mouse ear near corner ({kx}, {ky})");
+        }
+        for p in &ear_paths {
+            for pt in &p.points {
+                let (x, y) = pt.to_mm();
+                let inside_part_plus_gap = (115.0 - 0.18..=135.0 + 0.18).contains(&x)
+                    && (115.0 - 0.18..=135.0 + 0.18).contains(&y);
+                assert!(
+                    !inside_part_plus_gap,
+                    "mouse ear point ({x:.3}, {y:.3}) violated part+gap clearance"
+                );
+                // Center edge midpoint at (125, 115) should remain free of ears (r=4 leaves [119..131]).
+                assert!(
+                    (x - 125.0).hypot(y - 115.0) > 4.0,
+                    "unexpected mouse ear at edge midpoint ({x:.3}, {y:.3})"
+                );
+            }
+        }
+
+        // Smooth 48-gon cylinder (~172.5° corners) triggers zero sharp-corner mouse ears.
+        let cyl =
+            layercraft_mesh::build_sample_shape(layercraft_mesh::SampleShape::Cylinder).unwrap();
+        let cyl_plate = slice_single_mesh(&cyl, &cfg).unwrap();
+        assert!(
+            !cyl_plate.layers[0]
+                .paths
+                .iter()
+                .any(|p| p.role == ExtrusionRole::Brim)
+        );
+    }
+
+    #[test]
+    fn multi_layer_skirt_and_draft_shield_modes() {
+        // Stepped overhang mesh: bottom [0,20]^2 z=0..2, upper overhang [0,30]x[0,20] z=2..4.
+        let mut tris = Vec::new();
+        let mut add_box = |ox: f64, oy: f64, oz: f64, w: f64, d: f64, h: f64| {
+            let m = make_box_mesh(w, d, h);
+            for t in m.triangles {
+                tris.push(Triangle::new(
+                    Point3::new(t.a.x + ox, t.a.y + oy, t.a.z + oz),
+                    Point3::new(t.b.x + ox, t.b.y + oy, t.b.z + oz),
+                    Point3::new(t.c.x + ox, t.c.y + oy, t.c.z + oz),
+                ));
+            }
+        };
+        add_box(0.0, 0.0, 0.0, 20.0, 20.0, 2.0);
+        add_box(0.0, 0.0, 2.0, 30.0, 20.0, 2.0);
+        let mesh = TriangleMesh::new(tris).unwrap();
+
+        let mut cfg = PrintConfig::default();
+        cfg.process.skirt_loops = 2;
+        cfg.process.skirt_distance_mm = 3.0;
+        cfg.process.skirt_height_layers = 4;
+        cfg.process.draft_shield = DraftShieldMode::Disabled;
+        let multi_skirt = slice_single_mesh(&mesh, &cfg).unwrap();
+        assert_eq!(multi_skirt.layers.len(), 20);
+        for (i, layer) in multi_skirt.layers.iter().enumerate() {
+            let skirts: Vec<_> = layer
+                .paths
+                .iter()
+                .filter(|p| p.role == ExtrusionRole::Skirt)
+                .collect();
+            if i < 4 {
+                assert_eq!(skirts.len(), 2, "layer {i} should have 2 skirt loops");
+                let expected_spd = if i == 0 {
+                    cfg.process.first_layer_speed_mm_s
+                } else {
+                    cfg.process.outer_wall_speed_mm_s
+                };
+                for sp in skirts {
+                    assert!(sp.speed_mm_s <= expected_spd + 1e-6);
+                }
+            } else {
+                assert!(skirts.is_empty(), "layer {i} should have no skirt");
+            }
+        }
+
+        cfg.process.skirt_loops = 0;
+        cfg.process.skirt_height_layers = 1;
+        cfg.process.draft_shield = DraftShieldMode::Limited;
+        let limited = slice_single_mesh(&mesh, &cfg).unwrap();
+        for (i, layer) in limited.layers.iter().enumerate() {
+            let has_skirt = layer.paths.iter().any(|p| p.role == ExtrusionRole::Skirt);
+            assert_eq!(
+                has_skirt,
+                i < 10,
+                "Limited draft shield mismatch on layer {i}"
+            );
+        }
+
+        cfg.process.draft_shield = DraftShieldMode::Enabled;
+        let full = slice_single_mesh(&mesh, &cfg).unwrap();
+        let ref_skirt = full.layers[0]
+            .paths
+            .iter()
+            .find(|p| p.role == ExtrusionRole::Skirt)
+            .expect("draft shield loop on layer 0");
+        let overhang_max_x = full
+            .layers
+            .iter()
+            .flat_map(|l| l.slice_regions.iter())
+            .filter_map(ExPolygon::aabb)
+            .map(|b| b.max.to_mm().0)
+            .reduce(f64::max)
+            .unwrap();
+        let shield_max_x = ref_skirt
+            .points
+            .iter()
+            .map(|p| p.to_mm().0)
+            .reduce(f64::max)
+            .unwrap();
+        assert!(
+            shield_max_x >= overhang_max_x + cfg.process.skirt_distance_mm - 0.1,
+            "draft shield max_x={shield_max_x:.2} must clear overhanging part max_x={overhang_max_x:.2}"
+        );
+        for (i, layer) in full.layers.iter().enumerate() {
+            let skirts: Vec<_> = layer
+                .paths
+                .iter()
+                .filter(|p| p.role == ExtrusionRole::Skirt)
+                .collect();
+            assert_eq!(skirts.len(), 1, "layer {i} missing full draft shield");
+            assert_eq!(skirts[0].points, ref_skirt.points);
+        }
+    }
+
+    #[test]
+    fn raft_shifts_part_z_preserves_contact_gap_and_passes_dfm() {
+        let tower = make_box_mesh(4.0, 4.0, 20.0);
+        let mut cfg = PrintConfig::default();
+        cfg.process.raft_layers = 2;
+        cfg.process.raft_expansion_mm = 3.0;
+        cfg.process.raft_contact_z_distance_mm = 0.2;
+        cfg.process.raft_first_layer_density = 0.75;
+        cfg.filament.disable_fan_first_layers = 1;
+
+        let prepared =
+            prepare_for_plate(&tower, cfg.machine.bed_width_mm, cfg.machine.bed_depth_mm).unwrap();
+        let plate = slice_prepared_mesh(&prepared, &cfg).unwrap();
+        assert_eq!(plate.layers.len(), 102);
+
+        assert!((plate.layers[0].z_top_mm - 0.2).abs() < 1e-6);
+        assert!((plate.layers[1].z_top_mm - 0.4).abs() < 1e-6);
+        assert!((plate.layers[2].z_top_mm - 0.8).abs() < 1e-6);
+        assert!((plate.layers[3].z_top_mm - 1.0).abs() < 1e-6);
+
+        assert!(
+            plate.layers[0]
+                .paths
+                .iter()
+                .all(|p| p.role == ExtrusionRole::Raft)
+        );
+        assert!(
+            plate.layers[1]
+                .paths
+                .iter()
+                .all(|p| p.role == ExtrusionRole::Raft)
+        );
+        assert!(!plate.layers[0].paths.is_empty());
+        assert!(!plate.layers[1].paths.is_empty());
+        assert!(
+            !plate.layers[2]
+                .paths
+                .iter()
+                .any(|p| matches!(p.role, ExtrusionRole::Raft | ExtrusionRole::Brim))
+        );
+        assert!(
+            plate.layers[2].fan_percent > 0,
+            "first part layer above raft should enable cooling fan"
+        );
+
+        let min_raft_x = plate.layers[0]
+            .paths
+            .iter()
+            .flat_map(|p| p.points.iter())
+            .map(|pt| pt.to_mm().0)
+            .reduce(f64::min)
+            .unwrap();
+        // Tower centered on 250mm bed spans [123, 127]; 3 mm expansion reaches ~120.
+        assert!(min_raft_x <= 120.8, "min_raft_x={min_raft_x:.2}");
+
+        let report = analyze_printability(&prepared, Some(&plate), &cfg);
+        assert!(
+            report.floating_islands.is_empty(),
+            "raft must support first part layer cleanly: {:?}",
+            report.floating_islands
+        );
+        assert!(report.thin_wall_dropped_layers.is_empty());
+        assert!(
+            !report
+                .issues
+                .iter()
+                .any(|i| i.category == IssueCategory::BedAdhesion),
+            "raft should satisfy bed adhesion DFM check: {:?}",
+            report.issues
+        );
+    }
+
+    #[test]
+    fn raft_and_draft_shield_on_multi_object_plate() {
+        let mut m1 = make_box_mesh(10.0, 10.0, 10.0);
+        m1.translate(80.0, 120.0, 0.0).unwrap();
+        let mut m2 = make_box_mesh(10.0, 10.0, 10.0);
+        m2.translate(160.0, 120.0, 0.0).unwrap();
+
+        let ov = ModifierOverrides::default();
+        let objs = [
+            PlateSliceObject {
+                id: 1,
+                name: "Left",
+                prepared_mesh: &m1,
+                overrides: &ov,
+            },
+            PlateSliceObject {
+                id: 2,
+                name: "Right",
+                prepared_mesh: &m2,
+                overrides: &ov,
+            },
+        ];
+
+        let mut cfg = PrintConfig::default();
+        cfg.process.raft_layers = 2;
+        cfg.process.raft_expansion_mm = 2.0;
+        cfg.process.draft_shield = DraftShieldMode::Enabled;
+
+        let plate = slice_plate_objects(&objs, &cfg, &[]).unwrap();
+        assert_eq!(plate.layers.len(), 52);
+        assert!(
+            plate.layers[0]
+                .paths
+                .iter()
+                .any(|p| p.role == ExtrusionRole::Raft && p.object_id.is_none())
+        );
+        assert!(
+            plate.layers[0]
+                .paths
+                .iter()
+                .any(|p| p.role == ExtrusionRole::Skirt && p.object_id.is_none())
+        );
+        assert!(
+            plate.layers[2]
+                .paths
+                .iter()
+                .any(|p| p.role == ExtrusionRole::Skirt && p.object_id.is_none())
+        );
+        assert!(
+            plate.layers[2]
+                .paths
+                .iter()
+                .any(|p| p.role == ExtrusionRole::OuterWall && p.object_id == Some(1))
+        );
+        assert!(
+            plate.layers[2]
+                .paths
+                .iter()
+                .any(|p| p.role == ExtrusionRole::OuterWall && p.object_id == Some(2))
+        );
+
+        // Sequential height clearance must include raft thickness + air gap.
+        let mut seq_a = make_box_mesh(10.0, 10.0, 25.0);
+        seq_a.translate(30.0, 120.0, 0.0).unwrap();
+        let mut seq_b = make_box_mesh(10.0, 10.0, 25.0);
+        seq_b.translate(180.0, 120.0, 0.0).unwrap();
+        let seq_objs = [
+            PlateSliceObject {
+                id: 1,
+                name: "Tall",
+                prepared_mesh: &seq_a,
+                overrides: &ov,
+            },
+            PlateSliceObject {
+                id: 2,
+                name: "Short",
+                prepared_mesh: &seq_b,
+                overrides: &ov,
+            },
+        ];
+        let mut seq_cfg = PrintConfig::default();
+        seq_cfg.process.print_sequence = PrintSequence::ByObject;
+        seq_cfg.process.extruder_clearance_height_mm = 25.0;
+        seq_cfg.process.raft_layers = 0;
+        assert!(slice_plate_objects(&seq_objs, &seq_cfg, &[]).is_ok());
+        seq_cfg.process.raft_layers = 2;
+        assert!(matches!(
+            slice_plate_objects(&seq_objs, &seq_cfg, &[]),
+            Err(SliceError::SequentialHeightViolation { .. })
+        ));
     }
 }
