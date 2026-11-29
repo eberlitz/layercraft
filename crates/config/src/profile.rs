@@ -4698,6 +4698,45 @@ fn builtin_preset_documents() -> Vec<ProfileDocument> {
             }),
         ),
         doc_from_parts(
+            "LayerCraft 0.15mm Detail (0.4mm HF)",
+            ProfileKind::Process,
+            true,
+            vec!["lc_process_base".to_owned()],
+            json!({
+                "layer_height": "0.15",
+                "initial_layer_print_height": "0.15",
+                "wall_loops": "3",
+                "top_shell_layers": "5",
+                "bottom_shell_layers": "4",
+                "top_shell_thickness": "0.8",
+                "bottom_shell_thickness": "0.6",
+                "sparse_infill_density": "15%",
+                "sparse_infill_pattern": "gyroid",
+                "outer_wall_line_width": "0.42",
+                "inner_wall_line_width": "0.45",
+                "internal_solid_infill_line_width": "0.45",
+                "sparse_infill_line_width": "0.45",
+                "support_line_width": "0.42",
+                "outer_wall_speed": "100",
+                "inner_wall_speed": "150",
+                "sparse_infill_speed": "180",
+                "top_surface_speed": "80",
+                "internal_solid_infill_speed": "150",
+                "initial_layer_speed": "35",
+                "bridge_speed": "30",
+                "overhang_1_4_speed": "60",
+                "overhang_2_4_speed": "40",
+                "overhang_3_4_speed": "30",
+                "overhang_4_4_speed": "18",
+                "gap_fill_enabled": "1",
+                "default_acceleration": "4000",
+                "outer_wall_acceleration": "2500",
+                "inner_wall_acceleration": "3500",
+                "initial_layer_acceleration": "1000",
+                "travel_acceleration": "7000"
+            }),
+        ),
+        doc_from_parts(
             "lc_process_020_base",
             ProfileKind::Process,
             false,
@@ -4772,7 +4811,7 @@ mod tests {
 
         assert_eq!(machines.len(), 4);
         assert_eq!(filaments.len(), 10);
-        assert_eq!(processes.len(), 6);
+        assert_eq!(processes.len(), 7);
 
         // Abstract bases excluded when include_abstract=false, included when true.
         assert_eq!(lib.list(Some(ProfileKind::Machine), true).len(), 5);

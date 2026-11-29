@@ -494,13 +494,20 @@ pub fn build_layer_schedule(
     while z_prev + eps < max_z_mm {
         let z_top = first_layer_height_mm + (idx as f64) * layer_height_mm;
         let z_slice = z_prev + 0.5 * layer_height_mm;
-        if z_slice >= max_z_mm {
+        if z_slice > max_z_mm + 1e-6 {
             break;
         }
+        // Keep exact half-layer boundaries deterministic and nudge the slice plane slightly
+        // inside `(z_prev, max_z_mm)` so top horizontal faces are not grazed ambiguously.
+        let z_slice_clamped = if z_slice >= max_z_mm - 1e-4 {
+            (max_z_mm - 1e-4).max(z_prev + 1e-4)
+        } else {
+            z_slice
+        };
         schedule.push(LayerPlane {
             index: idx,
             z_top_mm: z_top,
-            z_slice_mm: z_slice,
+            z_slice_mm: z_slice_clamped,
             height_mm: layer_height_mm,
         });
         z_prev = z_top;
@@ -1686,5 +1693,24 @@ mod tests {
         assert!((size.y - 4.0).abs() < 1e-6);
         assert!((size.z - 8.0).abs() < 1e-6);
         assert!((insp.volume_mm3 - 612.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn build_layer_schedule_handles_half_layer_heights_deterministically() {
+        let diff_020 = build_layer_schedule(1.5, 0.2, 0.2).unwrap();
+        assert_eq!(diff_020.len(), 8);
+        assert!((diff_020.last().unwrap().z_top_mm - 1.6).abs() < 1e-9);
+        assert!(diff_020.last().unwrap().z_slice_mm < 1.5);
+
+        let lid_020 = build_layer_schedule(9.5, 0.2, 0.2).unwrap();
+        assert_eq!(lid_020.len(), 48);
+        assert!((lid_020.last().unwrap().z_top_mm - 9.6).abs() < 1e-9);
+        assert!(lid_020.last().unwrap().z_slice_mm < 9.5);
+
+        assert_eq!(build_layer_schedule(1.4, 0.2, 0.2).unwrap().len(), 7);
+        assert_eq!(build_layer_schedule(1.49, 0.2, 0.2).unwrap().len(), 7);
+        let diff_015 = build_layer_schedule(1.5, 0.15, 0.15).unwrap();
+        assert_eq!(diff_015.len(), 10);
+        assert!((diff_015.last().unwrap().z_top_mm - 1.5).abs() < 1e-9);
     }
 }

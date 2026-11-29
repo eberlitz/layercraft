@@ -167,6 +167,21 @@ fn path_length_and_volume(path: &ExtrusionPath) -> (f64, f64, f64) {
     (len_mm, vol_mm3, time_s)
 }
 
+fn path_max_segment_mm(path: &ExtrusionPath) -> f64 {
+    let n = path.points.len();
+    if n < 2 {
+        return 0.0;
+    }
+    let segs = if path.closed { n } else { n - 1 };
+    let mut max_seg = 0.0_f64;
+    for i in 0..segs {
+        if let (Some(&pa), Some(&pb)) = (path.points.get(i), path.points.get((i + 1) % n)) {
+            max_seg = max_seg.max(pa.distance_mm(pb));
+        }
+    }
+    max_seg
+}
+
 fn is_supported_by_paths(reg: &ExPolygon, support_layers: &[&SlicedLayer]) -> bool {
     let Some(aabb) = reg.aabb() else {
         return false;
@@ -371,8 +386,9 @@ pub fn analyze_printability(
                 } else if path.role == ExtrusionRole::Bridge {
                     bridge_count += 1;
                     total_bridge_length_mm += len;
-                    if len > max_bridge_span_mm {
-                        max_bridge_span_mm = len;
+                    let span_mm = path_max_segment_mm(path);
+                    if span_mm > max_bridge_span_mm {
+                        max_bridge_span_mm = span_mm;
                     }
                 }
             }
@@ -718,5 +734,55 @@ mod tests {
         assert!(rep.total_filament_mass_g > 0.1);
         assert!(!rep.by_feature.is_empty());
         assert_eq!(rep.overall_risk, PrintabilityRisk::Low);
+    }
+
+    #[test]
+    fn dfm_measures_max_bridge_span_as_single_segment_not_zigzag_sum() {
+        let mut tris = Vec::new();
+        add_box(&mut tris, 0.0, 20.0, 0.0, 20.0, 0.0, 10.0);
+        let raw = TriangleMesh::new(tris).unwrap();
+        let mut cfg = PrintConfig::default();
+        cfg.process.layer_height_mm = 0.4;
+        cfg.process.first_layer_height_mm = 0.4;
+        let mesh =
+            prepare_for_plate(&raw, cfg.machine.bed_width_mm, cfg.machine.bed_depth_mm).unwrap();
+        let mut sliced = crate::slice_single_mesh(&mesh, &cfg).unwrap();
+
+        let p = |x, y| layercraft_geom::Point2::from_mm(x, y).unwrap();
+        let mut zig = Vec::new();
+        for row in 0..10 {
+            let y = 1.0 + (row as f64) * 0.45;
+            if row % 2 == 0 {
+                zig.push(p(116.0, y));
+                zig.push(p(124.0, y));
+            } else {
+                zig.push(p(124.0, y));
+                zig.push(p(116.0, y));
+            }
+        }
+        sliced.layers[5].paths.push(ExtrusionPath {
+            role: ExtrusionRole::Bridge,
+            width_mm: 0.42,
+            point_widths_mm: Vec::new(),
+            height_mm: 0.4,
+            speed_mm_s: 30.0,
+            flow_ratio: 0.95,
+            points: zig,
+            closed: false,
+            object_id: None,
+            fan_percent: None,
+        });
+
+        let rep = analyze_printability(&mesh, Some(&sliced), &cfg);
+        assert!(
+            (rep.max_bridge_span_mm - 8.0).abs() < 1e-3,
+            "expected max single bridge span ~8.0 mm, got {}",
+            rep.max_bridge_span_mm
+        );
+        assert!(
+            !rep.issues
+                .iter()
+                .any(|w| w.category == IssueCategory::Bridge)
+        );
     }
 }

@@ -10,7 +10,8 @@ use layercraft_config::PrintConfig;
 use layercraft_geom::{ExPolygon, Point2, Polygon, mm_to_nm};
 
 use crate::{
-    ExtrusionPath, ExtrusionRole, SliceError, build_perimeters_classic, wall_order_indices,
+    ExtrusionPath, ExtrusionRole, RawPerimeterRing, SliceError, build_bridge_wall_clip_mask,
+    build_perimeters_classic, collect_unsupported_bridge_infill, group_and_order_perimeter_paths,
 };
 
 const EDGE_SUBDIVIDE_MM: f64 = 0.40;
@@ -286,6 +287,7 @@ pub(crate) fn build_perimeters_arachne(
     layer_idx: usize,
     layer_height_mm: f64,
     config: &PrintConfig,
+    bridge_support_below: Option<&[ExPolygon]>,
 ) -> Result<(Vec<ExtrusionPath>, Vec<ExPolygon>), SliceError> {
     if regions.is_empty() {
         return Ok((Vec::new(), Vec::new()));
@@ -309,12 +311,18 @@ pub(crate) fn build_perimeters_arachne(
 
     let mut all_paths = Vec::new();
     let mut all_infill = Vec::new();
+    let mut support_mask_cache: Option<Option<crate::spatial::MaskClipIndex>> = None;
 
     for region in regions {
         let single = std::slice::from_ref(region);
         let Ok(medial) = medial_axis(region) else {
-            let (fallback_paths, fallback_infill) =
-                build_perimeters_classic(single, layer_idx, layer_height_mm, config)?;
+            let (fallback_paths, fallback_infill) = build_perimeters_classic(
+                single,
+                layer_idx,
+                layer_height_mm,
+                config,
+                bridge_support_below,
+            )?;
             all_paths.extend(fallback_paths);
             all_infill.extend(fallback_infill);
             continue;
@@ -336,7 +344,8 @@ pub(crate) fn build_perimeters_arachne(
             }
         }
 
-        let mut paired_by_ring: Vec<Vec<ExtrusionPath>> = vec![Vec::new(); n];
+        let mut paired_outer_by_ring: Vec<Vec<ExtrusionPath>> = vec![Vec::new(); n];
+        let mut paired_hole_by_ring: Vec<Vec<ExtrusionPath>> = vec![Vec::new(); n];
         let mut odd_by_ring: Vec<Vec<ExtrusionPath>> = vec![Vec::new(); n];
 
         // Paired loops from innermost (n - 1) outward to m = 0.
@@ -355,28 +364,12 @@ pub(crate) fn build_perimeters_arachne(
                 ExtrusionRole::InnerWall
             };
             let speed = if m == 0 { outer_speed } else { inner_speed };
-            let Some(target_dst) = paired_by_ring.get_mut(m) else {
-                continue;
-            };
-
             let min_r = (0.45 * params.thresh(2 * m + 2)).max(0.02);
 
             for ex in base_polys {
-                emit_paired_contour(
-                    &ex.outer,
-                    &medial,
-                    &params,
-                    m,
-                    d_nom,
-                    min_r,
-                    role,
-                    layer_height_mm,
-                    speed,
-                    target_dst,
-                );
-                for hole in &ex.holes {
+                if let Some(dst_outer) = paired_outer_by_ring.get_mut(m) {
                     emit_paired_contour(
-                        hole,
+                        &ex.outer,
                         &medial,
                         &params,
                         m,
@@ -385,8 +378,24 @@ pub(crate) fn build_perimeters_arachne(
                         role,
                         layer_height_mm,
                         speed,
-                        target_dst,
+                        dst_outer,
                     );
+                }
+                if let Some(dst_holes) = paired_hole_by_ring.get_mut(m) {
+                    for hole in &ex.holes {
+                        emit_paired_contour(
+                            hole,
+                            &medial,
+                            &params,
+                            m,
+                            d_nom,
+                            min_r,
+                            role,
+                            layer_height_mm,
+                            speed,
+                            dst_holes,
+                        );
+                    }
                 }
             }
         }
@@ -501,17 +510,52 @@ pub(crate) fn build_perimeters_arachne(
             }
         }
 
-        // Emit perimeter rings in configured WallOrder (paired contour + center single-pass bead).
-        for m in wall_order_indices(n, config.process.wall_order) {
-            if let Some(paired) = paired_by_ring.get_mut(m) {
-                all_paths.append(paired);
-            }
-            if let Some(odd) = odd_by_ring.get_mut(m) {
-                all_paths.append(odd);
+        // Residual infill region excluding all thickened zero-gap walls, preserving unsupported
+        // bridge cavities when wall_loops > 2 so anchored straight bridge lines still span them.
+        let mut region_bridge_clip = false;
+        if n > 2
+            && let Some(below) = bridge_support_below
+        {
+            let ring1_edge_inset = params.nominal_inset(1) + 0.5 * params.inner_w;
+            let extra = collect_unsupported_bridge_infill(single, ring1_edge_inset, below, config)?;
+            if !extra.is_empty() {
+                region_bridge_clip = true;
+                all_infill.extend(extra);
             }
         }
 
-        // Residual infill region excluding all thickened zero-gap walls.
+        let bridge_mask_ref = if region_bridge_clip && let Some(below) = bridge_support_below {
+            match &support_mask_cache {
+                Some(cached) => cached.as_ref(),
+                None => {
+                    let mask = build_bridge_wall_clip_mask(below)?;
+                    support_mask_cache = Some(Some(mask));
+                    support_mask_cache.as_ref().and_then(|c| c.as_ref())
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut raw_rings: Vec<RawPerimeterRing> = Vec::with_capacity(n);
+        for ((outer, holes), extra) in paired_outer_by_ring
+            .into_iter()
+            .zip(paired_hole_by_ring)
+            .zip(odd_by_ring)
+        {
+            raw_rings.push(RawPerimeterRing {
+                outer,
+                holes,
+                extra,
+            });
+        }
+        all_paths.extend(group_and_order_perimeter_paths(
+            raw_rings,
+            config.process.wall_order,
+            bridge_mask_ref,
+            0.25 * params.inner_w,
+        ));
+
         let half_infill = 0.5 * params.t_infill;
         let core_infill = offset(single, -mm_to_nm(half_infill)?, support_join)?;
         if !core_infill.is_empty() {

@@ -1022,6 +1022,26 @@ fn generate_sparse_infill_for_region(
     if sparse_region.is_empty() || density <= 1e-6 {
         return Ok(Vec::new());
     }
+    if density >= 0.999 {
+        let pitch = stadium_spacing_mm(width_mm, height_mm);
+        let angle = if layer_idx.is_multiple_of(2) {
+            FRAC_PI_4
+        } else {
+            -FRAC_PI_4
+        };
+        return generate_rectilinear_hatch(
+            sparse_region,
+            angle,
+            pitch,
+            0.0,
+            false,
+            ExtrusionRole::SparseInfill,
+            width_mm,
+            height_mm,
+            speed_mm_s,
+            1.0,
+        );
+    }
     match pattern {
         InfillPattern::Rectilinear => {
             let pitch = (width_mm / density).max(width_mm);
@@ -1252,6 +1272,11 @@ fn slice_raw_layers_internal(
         };
         let effective_regions = effective_for(idx);
         let h = raw.plane.height_mm;
+        let bridge_support_below = if idx > 0 && config.process.detect_bridges {
+            comp_layers.get(idx - 1).map(|l| l.regions.as_slice())
+        } else {
+            None
+        };
         let active_perim = sliced_mods.active_param_mods(idx, |ov| ov.affects_perimeters());
         if active_perim.is_empty() {
             let layer_cfg = if base_p.wall_loops != config.process.wall_loops
@@ -1265,15 +1290,26 @@ fn slice_raw_layers_internal(
                 None
             };
             let cfg_ref = layer_cfg.as_ref().unwrap_or(config);
-            build_perimeters(effective_regions, raw.plane.index, h, cfg_ref)
+            build_perimeters(
+                effective_regions,
+                raw.plane.index,
+                h,
+                cfg_ref,
+                bridge_support_below,
+            )
         } else {
             let buckets = partition_regions(effective_regions, base_p, &active_perim)?;
             let mut layer_walls = Vec::new();
             let mut combined_infill = Vec::new();
             for (sub_regs, b_params) in buckets {
                 let bucket_cfg = b_params.to_layer_config(config);
-                let (walls, sub_infill) =
-                    build_perimeters(&sub_regs, raw.plane.index, h, &bucket_cfg)?;
+                let (walls, sub_infill) = build_perimeters(
+                    &sub_regs,
+                    raw.plane.index,
+                    h,
+                    &bucket_cfg,
+                    bridge_support_below,
+                )?;
                 layer_walls.extend(walls);
                 combined_infill.extend(sub_infill);
             }
@@ -1343,8 +1379,9 @@ fn slice_raw_layers_internal(
                 return Err(SliceError::Geom(GeomError::EmptyMesh));
             };
             let h = raw.plane.height_mm;
+            let is_bridge_layer = idx > 0 && config.process.detect_bridges;
             let active_shells = sliced_mods.active_param_mods(idx, |ov| ov.affects_shells());
-            let (top_here, mut bottom_here, mut internal_solid, mut sparse_region) =
+            let (mut top_here, mut bottom_here, mut internal_solid, mut sparse_region) =
                 if active_shells.is_empty() {
                     let bottom_shells = base_p.bottom_shell_layers as usize;
                     let top_shells = base_p.top_shell_layers as usize;
@@ -1383,16 +1420,30 @@ fn slice_raw_layers_internal(
                         intersection(infill_here, &union(&shell_sources)?)?
                     };
 
-                    let top_h = if top_shells > 0 {
+                    let raw_top = if top_shells > 0 {
                         top_exposed.get(idx).cloned().unwrap_or_default()
                     } else {
                         Vec::new()
                     };
-                    let bot_h = if bottom_shells > 0 {
-                        let b = bottom_exposed.get(idx).cloned().unwrap_or_default();
-                        difference(&b, &top_h)?
+                    let raw_bot = if bottom_shells > 0 {
+                        bottom_exposed.get(idx).cloned().unwrap_or_default()
                     } else {
                         Vec::new()
+                    };
+                    let (top_h, bot_h) = if is_bridge_layer {
+                        let t = if !raw_top.is_empty() && !raw_bot.is_empty() {
+                            difference(&raw_top, &raw_bot)?
+                        } else {
+                            raw_top
+                        };
+                        (t, raw_bot)
+                    } else {
+                        let b = if !raw_bot.is_empty() && !raw_top.is_empty() {
+                            difference(&raw_bot, &raw_top)?
+                        } else {
+                            raw_bot
+                        };
+                        (raw_top, b)
                     };
                     let exposed_h = union(&[top_h.as_slice(), bot_h.as_slice()].concat())?;
                     let internal_h = difference(&solid_union, &exposed_h)?;
@@ -1444,16 +1495,30 @@ fn slice_raw_layers_internal(
                         } else {
                             intersection(&sub_infill, &union(&shell_sources)?)?
                         };
-                        let b_top = if b_top_n > 0 && !top_exp_here.is_empty() {
+                        let raw_top = if b_top_n > 0 && !top_exp_here.is_empty() {
                             intersection(&sub_infill, top_exp_here)?
                         } else {
                             Vec::new()
                         };
-                        let b_bot = if b_bottom_n > 0 && !bot_exp_here.is_empty() {
-                            let raw_b = intersection(&sub_infill, bot_exp_here)?;
-                            difference(&raw_b, &b_top)?
+                        let raw_bot = if b_bottom_n > 0 && !bot_exp_here.is_empty() {
+                            intersection(&sub_infill, bot_exp_here)?
                         } else {
                             Vec::new()
+                        };
+                        let (b_top, b_bot) = if is_bridge_layer {
+                            let t = if !raw_top.is_empty() && !raw_bot.is_empty() {
+                                difference(&raw_top, &raw_bot)?
+                            } else {
+                                raw_top
+                            };
+                            (t, raw_bot)
+                        } else {
+                            let b = if !raw_bot.is_empty() && !raw_top.is_empty() {
+                                difference(&raw_bot, &raw_top)?
+                            } else {
+                                raw_bot
+                            };
+                            (raw_top, b)
                         };
                         let b_exposed = union(&[b_top.as_slice(), b_bot.as_slice()].concat())?;
                         let b_internal = difference(&solid_union, &b_exposed)?;
@@ -1493,6 +1558,7 @@ fn slice_raw_layers_internal(
                 let bridge_union = union(&[bridge_raw.as_slice(), anchor_ext.as_slice()].concat())?;
                 let anchored_bridges = intersection(infill_here, &bridge_union)?;
 
+                top_here = difference(&top_here, &anchored_bridges)?;
                 internal_solid = difference(&internal_solid, &anchored_bridges)?;
                 sparse_region = difference(&sparse_region, &anchored_bridges)?;
 
@@ -1719,24 +1785,47 @@ fn slice_raw_layers_internal(
                 if sub_sparse.is_empty() || b_params.sparse_infill_density <= 1e-6 {
                     continue;
                 }
-                let speed = if is_first
-                    && (b_params.infill_speed_mm_s - config.process.infill_speed_mm_s).abs() < 1e-9
-                {
-                    config.process.effective_first_layer_infill_speed_mm_s()
+                let has_custom_infill_speed =
+                    (b_params.infill_speed_mm_s - config.process.infill_speed_mm_s).abs() >= 1e-9;
+                if b_params.sparse_infill_density >= 0.999 {
+                    let solid_infill_speed = if is_first && !has_custom_infill_speed {
+                        config.process.effective_first_layer_infill_speed_mm_s()
+                    } else if has_custom_infill_speed {
+                        b_params.infill_speed_mm_s
+                    } else {
+                        solid_speed
+                    };
+                    let hatched = generate_rectilinear_hatch(
+                        sub_sparse,
+                        solid_angle,
+                        solid_spacing,
+                        0.0,
+                        config.process.monotonic_solid_infill,
+                        ExtrusionRole::InternalSolidInfill,
+                        solid_w,
+                        h,
+                        solid_infill_speed,
+                        1.0,
+                    )?;
+                    paths.extend(hatched);
                 } else {
-                    b_params.infill_speed_mm_s
-                };
-                let hatched = generate_sparse_infill_for_region(
-                    sub_sparse,
-                    idx,
-                    raw.plane.z_top_mm,
-                    h,
-                    b_params.sparse_infill_density,
-                    b_params.sparse_infill_pattern,
-                    sparse_w,
-                    speed,
-                )?;
-                paths.extend(hatched);
+                    let speed = if is_first && !has_custom_infill_speed {
+                        config.process.effective_first_layer_infill_speed_mm_s()
+                    } else {
+                        b_params.infill_speed_mm_s
+                    };
+                    let hatched = generate_sparse_infill_for_region(
+                        sub_sparse,
+                        idx,
+                        raw.plane.z_top_mm,
+                        h,
+                        b_params.sparse_infill_density,
+                        b_params.sparse_infill_pattern,
+                        sparse_w,
+                        speed,
+                    )?;
+                    paths.extend(hatched);
+                }
             }
         }
 
@@ -3420,14 +3509,23 @@ fn build_perimeters(
     layer_idx: usize,
     layer_height_mm: f64,
     config: &PrintConfig,
+    bridge_support_below: Option<&[ExPolygon]>,
 ) -> Result<(Vec<ExtrusionPath>, Vec<ExPolygon>), SliceError> {
     match config.process.wall_generator {
-        WallGenerator::Classic => {
-            build_perimeters_classic(regions, layer_idx, layer_height_mm, config)
-        }
-        WallGenerator::Arachne => {
-            arachne::build_perimeters_arachne(regions, layer_idx, layer_height_mm, config)
-        }
+        WallGenerator::Classic => build_perimeters_classic(
+            regions,
+            layer_idx,
+            layer_height_mm,
+            config,
+            bridge_support_below,
+        ),
+        WallGenerator::Arachne => arachne::build_perimeters_arachne(
+            regions,
+            layer_idx,
+            layer_height_mm,
+            config,
+            bridge_support_below,
+        ),
     }
 }
 
@@ -3436,6 +3534,7 @@ pub(crate) fn build_perimeters_classic(
     layer_idx: usize,
     layer_height_mm: f64,
     config: &PrintConfig,
+    bridge_support_below: Option<&[ExPolygon]>,
 ) -> Result<(Vec<ExtrusionPath>, Vec<ExPolygon>), SliceError> {
     if regions.is_empty() {
         return Ok((Vec::new(), Vec::new()));
@@ -3474,6 +3573,9 @@ pub(crate) fn build_perimeters_classic(
 
     // Each inner wall steps inward by the stadium pitch between adjacent beads.
     let mut prev_w = outer_w;
+    let overlap_01 = layer_height_mm * (1.0 - FRAC_PI_4);
+    let pitch_01 = (0.5 * outer_w + 0.5 * inner_w - overlap_01).max(0.05 * inner_w);
+    let ring1_edge_inset_mm = 0.5 * outer_w + pitch_01 + 0.5 * inner_w;
     for _ in 1..wall_loops {
         let overlap = layer_height_mm * (1.0 - FRAC_PI_4);
         let pitch = (0.5 * prev_w + 0.5 * inner_w - overlap).max(0.05 * inner_w);
@@ -3498,32 +3600,59 @@ pub(crate) fn build_perimeters_classic(
         offset(&true_interior, mm_to_nm(infill_overlap)?, join)?
     };
 
-    // Emit perimeter walls according to configured wall order.
-    let mut paths = Vec::new();
-    for ring_idx in wall_order_indices(rings.len(), config.process.wall_order) {
-        if let Some((role, width_mm, speed_mm_s, poly_group)) = rings.get(ring_idx) {
-            for ex in poly_group {
+    // Keep unsupported bridge cores clear of deep inner walls (>2) so straight anchored bridge
+    // lines span cavities instead of being replaced by unsupported concentric inner wall loops.
+    let mut bridge_infill_extra = Vec::new();
+    let bridge_support_mask = if rings.len() > 2
+        && let Some(below) = bridge_support_below
+    {
+        let extra = collect_unsupported_bridge_infill(regions, ring1_edge_inset_mm, below, config)?;
+        if !extra.is_empty() {
+            bridge_infill_extra = extra.clone();
+            let mut combined = infill_area;
+            combined.extend(extra);
+            infill_area = union_if_multi(combined)?;
+            Some(build_bridge_wall_clip_mask(below)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Build per-ring outer/hole closed loops, cluster nested perimeters by feature/hole, and
+    // clip deep inner walls (>= ring 2) against support below over bridge pockets.
+    let mut raw_rings: Vec<RawPerimeterRing> = Vec::with_capacity(rings.len());
+    for (role, width_mm, speed_mm_s, poly_group) in &rings {
+        let mut ring = RawPerimeterRing::default();
+        for ex in poly_group {
+            push_closed_poly(
+                &ex.outer,
+                *role,
+                *width_mm,
+                layer_height_mm,
+                *speed_mm_s,
+                &mut ring.outer,
+            );
+            for hole in &ex.holes {
                 push_closed_poly(
-                    &ex.outer,
+                    hole,
                     *role,
                     *width_mm,
                     layer_height_mm,
                     *speed_mm_s,
-                    &mut paths,
+                    &mut ring.holes,
                 );
-                for hole in &ex.holes {
-                    push_closed_poly(
-                        hole,
-                        *role,
-                        *width_mm,
-                        layer_height_mm,
-                        *speed_mm_s,
-                        &mut paths,
-                    );
-                }
             }
         }
+        raw_rings.push(ring);
     }
+    let mut paths = group_and_order_perimeter_paths(
+        raw_rings,
+        config.process.wall_order,
+        bridge_support_mask.as_ref(),
+        0.25 * inner_w,
+    );
 
     if config.process.gap_fill_enabled {
         let mut wall_ribbons = Vec::new();
@@ -3543,11 +3672,14 @@ pub(crate) fn build_perimeters_classic(
             } else {
                 offset(&wide_eroded, mm_to_nm(0.5 * solid_w)?, join)?
             };
-            let raw_gap_regions = if wide_infill.is_empty() {
+            let mut raw_gap_regions = if wide_infill.is_empty() {
                 uncovered
             } else {
                 difference(&uncovered, &wide_infill)?
             };
+            if !bridge_infill_extra.is_empty() && !raw_gap_regions.is_empty() {
+                raw_gap_regions = difference(&raw_gap_regions, &bridge_infill_extra)?;
+            }
             let open_r = (0.25 * config.process.gap_fill_min_width_mm).clamp(0.01, 0.04);
             let gap_regions = if raw_gap_regions.is_empty() {
                 Vec::new()
@@ -3584,19 +3716,26 @@ pub(crate) fn build_perimeters_classic(
                             (narrow, wide_infill)
                         };
                         for comp in narrow_infill {
-                            let claimed_by_gap_fill = gap_paths.iter().any(|gp| {
-                                gp.points.iter().any(|&pt| comp.contains_point(pt))
-                                    || gp.points.windows(2).any(|w| {
-                                        if let (Some(&a), Some(&b)) = (w.first(), w.get(1)) {
-                                            let (ax, ay) = a.to_mm();
-                                            let (bx, by) = b.to_mm();
-                                            Point2::from_mm(0.5 * (ax + bx), 0.5 * (ay + by))
-                                                .is_ok_and(|mid| comp.contains_point(mid))
-                                        } else {
-                                            false
-                                        }
-                                    })
-                            });
+                            let overlaps_bridge_extra = !bridge_infill_extra.is_empty()
+                                && !intersection(
+                                    std::slice::from_ref(&comp),
+                                    &bridge_infill_extra,
+                                )?
+                                .is_empty();
+                            let claimed_by_gap_fill = !overlaps_bridge_extra
+                                && gap_paths.iter().any(|gp| {
+                                    gp.points.iter().any(|&pt| comp.contains_point(pt))
+                                        || gp.points.windows(2).any(|w| {
+                                            if let (Some(&a), Some(&b)) = (w.first(), w.get(1)) {
+                                                let (ax, ay) = a.to_mm();
+                                                let (bx, by) = b.to_mm();
+                                                Point2::from_mm(0.5 * (ax + bx), 0.5 * (ay + by))
+                                                    .is_ok_and(|mid| comp.contains_point(mid))
+                                            } else {
+                                                false
+                                            }
+                                        })
+                                });
                             if !claimed_by_gap_fill {
                                 kept.push(comp);
                             }
@@ -3610,6 +3749,635 @@ pub(crate) fn build_perimeters_classic(
     }
 
     Ok((paths, infill_area))
+}
+
+#[derive(Default)]
+pub(crate) struct RawPerimeterRing {
+    pub outer: Vec<ExtrusionPath>,
+    pub holes: Vec<ExtrusionPath>,
+    pub extra: Vec<ExtrusionPath>,
+}
+
+pub(crate) fn build_bridge_wall_clip_mask(
+    below: &[ExPolygon],
+) -> Result<MaskClipIndex, SliceError> {
+    let join = JoinType::Miter { limit: 2.0 };
+    let expanded = offset(below, mm_to_nm(0.015)?, join)?;
+    Ok(MaskClipIndex::from_regions(&expanded))
+}
+
+pub(crate) fn collect_unsupported_bridge_infill(
+    regions: &[ExPolygon],
+    ring1_edge_inset_mm: f64,
+    below: &[ExPolygon],
+    config: &PrintConfig,
+) -> Result<Vec<ExPolygon>, SliceError> {
+    let join = JoinType::Miter { limit: 2.0 };
+    let after_ring1 = offset(regions, -mm_to_nm(ring1_edge_inset_mm)?, join)?;
+    if after_ring1.is_empty() {
+        return Ok(Vec::new());
+    }
+    let unsupported_core = difference(&after_ring1, below)?;
+    if unsupported_core.is_empty() {
+        return Ok(Vec::new());
+    }
+    let infill_overlap =
+        config.process.infill_wall_overlap_ratio * config.process.solid_infill_width_mm;
+    let ring1_allow = offset(&after_ring1, mm_to_nm(infill_overlap)?, join)?;
+    let anchor_overlap = 0.5 * config.process.solid_infill_width_mm;
+    let expanded = offset(&unsupported_core, mm_to_nm(anchor_overlap)?, join)?;
+    Ok(intersection(&expanded, &ring1_allow)?)
+}
+
+struct DisjointSet {
+    parent: Vec<usize>,
+}
+
+impl DisjointSet {
+    fn new(len: usize) -> Self {
+        Self {
+            parent: (0..len).collect(),
+        }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while let Some(&p) = self.parent.get(x) {
+            if p == x {
+                break;
+            }
+            let gp = self.parent.get(p).copied().unwrap_or(p);
+            if let Some(slot) = self.parent.get_mut(x) {
+                *slot = gp;
+            }
+            x = p;
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra != rb
+            && let Some(slot) = self.parent.get_mut(rb)
+        {
+            *slot = ra;
+        }
+    }
+}
+
+fn poly_contains_any_sample(
+    outer: &Polygon,
+    outer_aabb: Option<Aabb2>,
+    inner: &Polygon,
+    inner_aabb: Option<Aabb2>,
+) -> bool {
+    if let (Some(oa), Some(ia)) = (outer_aabb, inner_aabb)
+        && (ia.max.x < oa.min.x
+            || ia.min.x > oa.max.x
+            || ia.max.y < oa.min.y
+            || ia.min.y > oa.max.y)
+    {
+        return false;
+    }
+    let n = inner.points.len();
+    if n == 0 {
+        return false;
+    }
+    let step = (n / 8).max(1);
+    for i in (0..n).step_by(step) {
+        if let Some(&pt) = inner.points.get(i)
+            && outer.contains_point(pt)
+        {
+            return true;
+        }
+    }
+    for i in (0..n).step_by(step) {
+        if let (Some(&a), Some(&b)) = (inner.points.get(i), inner.points.get((i + 1) % n)) {
+            let mid = Point2::new((a.x + b.x) / 2, (a.y + b.y) / 2);
+            if outer.contains_point(mid) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn clip_closed_path_to_support(
+    path: ExtrusionPath,
+    support_mask: &MaskClipIndex,
+    min_len_mm: f64,
+) -> Vec<ExtrusionPath> {
+    let n = path.points.len();
+    if n < 3 || !path.closed {
+        return vec![path];
+    }
+    let has_var_w = path.has_variable_width();
+    let mut chains: Vec<Vec<(Point2, f64)>> = Vec::new();
+    let mut cur_chain: Vec<(Point2, f64)> = Vec::new();
+    let mut any_clipped = false;
+
+    for i in 0..n {
+        let (Some(&a), Some(&b)) = (path.points.get(i), path.points.get((i + 1) % n)) else {
+            continue;
+        };
+        if a == b {
+            continue;
+        }
+        let wa = path.vertex_width_mm(i);
+        let wb = path.vertex_width_mm((i + 1) % n);
+        let (ax, ay) = a.to_mm();
+        let (bx, by) = b.to_mm();
+        let edx = bx - ax;
+        let edy = by - ay;
+        let elen2 = edx * edx + edy * edy;
+        let pieces = support_mask.split_segment(a, b);
+        for (sp0, sp1, supported) in pieces {
+            if sp0.distance_mm(sp1) <= 1e-6 {
+                continue;
+            }
+            if !supported {
+                any_clipped = true;
+                if cur_chain.len() >= 2 {
+                    chains.push(std::mem::take(&mut cur_chain));
+                } else {
+                    cur_chain.clear();
+                }
+                continue;
+            }
+            let (w0, w1) = if has_var_w && elen2 > 1e-12 {
+                let (p0x, p0y) = sp0.to_mm();
+                let (p1x, p1y) = sp1.to_mm();
+                let t0 = (((p0x - ax) * edx + (p0y - ay) * edy) / elen2).clamp(0.0, 1.0);
+                let t1 = (((p1x - ax) * edx + (p1y - ay) * edy) / elen2).clamp(0.0, 1.0);
+                (wa + t0 * (wb - wa), wa + t1 * (wb - wa))
+            } else {
+                (path.width_mm, path.width_mm)
+            };
+            if let Some(&(last_pt, _)) = cur_chain.last() {
+                if last_pt.distance_mm(sp0) <= 1e-3 {
+                    if last_pt.distance_mm(sp0) > 1e-6 {
+                        cur_chain.push((sp0, w0));
+                    }
+                    cur_chain.push((sp1, w1));
+                } else {
+                    if cur_chain.len() >= 2 {
+                        chains.push(std::mem::take(&mut cur_chain));
+                    } else {
+                        cur_chain.clear();
+                    }
+                    cur_chain.push((sp0, w0));
+                    cur_chain.push((sp1, w1));
+                }
+            } else {
+                cur_chain.push((sp0, w0));
+                cur_chain.push((sp1, w1));
+            }
+        }
+    }
+
+    if !any_clipped {
+        return vec![path];
+    }
+    if cur_chain.len() >= 2 {
+        chains.push(cur_chain);
+    }
+    if chains.len() >= 2
+        && let (Some(first_start), Some(last_end)) = (
+            chains.first().and_then(|c| c.first()).map(|(p, _)| *p),
+            chains.last().and_then(|c| c.last()).map(|(p, _)| *p),
+        )
+        && first_start.distance_mm(last_end) <= 1e-3
+        && let Some(first_c) = chains.first().cloned()
+        && let Some(last_c) = chains.last_mut()
+    {
+        last_c.extend(first_c.into_iter().skip(1));
+        chains.remove(0);
+    }
+
+    let mut out = Vec::with_capacity(chains.len());
+    for chain in chains {
+        if chain.len() < 2 {
+            continue;
+        }
+        let mut total_len = 0.0_f64;
+        for w in chain.windows(2) {
+            if let (Some((pa, _)), Some((pb, _))) = (w.first(), w.get(1)) {
+                total_len += pa.distance_mm(*pb);
+            }
+        }
+        if total_len < min_len_mm {
+            continue;
+        }
+        let pts: Vec<Point2> = chain.iter().map(|(p, _)| *p).collect();
+        let (width_mm, point_widths_mm) = if has_var_w {
+            let ws: Vec<f64> = chain.iter().map(|(_, w)| *w).collect();
+            let mean = ws.iter().sum::<f64>() / (ws.len() as f64);
+            (mean, ws)
+        } else {
+            (path.width_mm, Vec::new())
+        };
+        out.push(ExtrusionPath {
+            role: path.role,
+            width_mm,
+            point_widths_mm,
+            height_mm: path.height_mm,
+            speed_mm_s: path.speed_mm_s,
+            flow_ratio: path.flow_ratio,
+            points: pts,
+            closed: false,
+            object_id: path.object_id,
+            fan_percent: path.fan_percent,
+        });
+    }
+    out
+}
+
+pub(crate) fn group_and_order_perimeter_paths(
+    rings: Vec<RawPerimeterRing>,
+    wall_order: WallOrder,
+    bridge_support_mask: Option<&MaskClipIndex>,
+    min_seg_mm: f64,
+) -> Vec<ExtrusionPath> {
+    struct LoopItem {
+        ring_idx: usize,
+        poly: Polygon,
+        aabb: Option<Aabb2>,
+        path: ExtrusionPath,
+    }
+
+    struct ClusterOut {
+        paths: Vec<ExtrusionPath>,
+        min_ord: usize,
+        max_ord: usize,
+        parent_cluster: Option<usize>,
+    }
+
+    let ring_count = rings.len();
+    if ring_count == 0 {
+        return Vec::new();
+    }
+    let order_seq = wall_order_indices(ring_count, wall_order);
+    let mut ring_ord = vec![0usize; ring_count];
+    for (pos, &r) in order_seq.iter().enumerate() {
+        if let Some(slot) = ring_ord.get_mut(r) {
+            *slot = pos;
+        }
+    }
+
+    let mut holes: Vec<LoopItem> = Vec::new();
+    let mut holes_by_ring: Vec<Vec<usize>> = (0..ring_count).map(|_| Vec::new()).collect();
+    let mut outers: Vec<LoopItem> = Vec::new();
+    let mut outers_by_ring: Vec<Vec<usize>> = (0..ring_count).map(|_| Vec::new()).collect();
+    let mut extras_by_ring: Vec<Vec<ExtrusionPath>> = (0..ring_count).map(|_| Vec::new()).collect();
+
+    for (r, ring) in rings.into_iter().enumerate() {
+        for path in ring.holes {
+            let poly = Polygon::new(path.points.clone());
+            let aabb = poly.aabb();
+            let idx = holes.len();
+            holes.push(LoopItem {
+                ring_idx: r,
+                poly,
+                aabb,
+                path,
+            });
+            if let Some(bucket) = holes_by_ring.get_mut(r) {
+                bucket.push(idx);
+            }
+        }
+        for path in ring.outer {
+            let poly = Polygon::new(path.points.clone());
+            let aabb = poly.aabb();
+            let idx = outers.len();
+            outers.push(LoopItem {
+                ring_idx: r,
+                poly,
+                aabb,
+                path,
+            });
+            if let Some(bucket) = outers_by_ring.get_mut(r) {
+                bucket.push(idx);
+            }
+        }
+        if let Some(eb) = extras_by_ring.get_mut(r) {
+            *eb = ring.extra;
+        }
+    }
+
+    // 1. Cluster holes: inward offset makes ring r hole expand outward, containing ring r-1 holes.
+    let mut hole_uf = DisjointSet::new(holes.len());
+    for r in 1..ring_count {
+        let Some(prev_ids) = holes_by_ring.get(r - 1) else {
+            continue;
+        };
+        let Some(cur_ids) = holes_by_ring.get(r) else {
+            continue;
+        };
+        for &hi in prev_ids {
+            let Some(h_prev) = holes.get(hi) else {
+                continue;
+            };
+            for &hj in cur_ids {
+                if let Some(h_cur) = holes.get(hj)
+                    && poly_contains_any_sample(&h_cur.poly, h_cur.aabb, &h_prev.poly, h_prev.aabb)
+                {
+                    hole_uf.union(hi, hj);
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2. Link outer contours parent (r-1) -> child (r). Merge 1-to-1 chains; split multi-child
+    //    inner branches into local corner clusters while recording parent relationships.
+    let mut parent_of_outer: Vec<Option<usize>> = vec![None; outers.len()];
+    let mut child_counts: Vec<usize> = vec![0usize; outers.len()];
+    for r in 1..ring_count {
+        let Some(prev_ids) = outers_by_ring.get(r - 1) else {
+            continue;
+        };
+        let Some(cur_ids) = outers_by_ring.get(r) else {
+            continue;
+        };
+        for &oi in cur_ids {
+            let Some(o_cur) = outers.get(oi) else {
+                continue;
+            };
+            for &op in prev_ids {
+                if let Some(o_prev) = outers.get(op)
+                    && poly_contains_any_sample(&o_prev.poly, o_prev.aabb, &o_cur.poly, o_cur.aabb)
+                {
+                    if let Some(slot) = parent_of_outer.get_mut(oi) {
+                        *slot = Some(op);
+                    }
+                    if let Some(c) = child_counts.get_mut(op) {
+                        *c += 1;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    let mut outer_uf = DisjointSet::new(outers.len());
+    for oi in 0..outers.len() {
+        if let Some(p) = parent_of_outer.get(oi).copied().flatten()
+            && child_counts.get(p).copied().unwrap_or(0) == 1
+        {
+            outer_uf.union(p, oi);
+        }
+    }
+
+    // Helper to build ClusterOut lists from item buckets.
+    let mut hole_groups: std::collections::BTreeMap<usize, Vec<(usize, ExtrusionPath)>> =
+        std::collections::BTreeMap::new();
+    for (idx, item) in holes.into_iter().enumerate() {
+        let root = hole_uf.find(idx);
+        hole_groups
+            .entry(root)
+            .or_default()
+            .push((item.ring_idx, item.path));
+    }
+
+    let mut outer_groups: std::collections::BTreeMap<usize, Vec<(usize, ExtrusionPath)>> =
+        std::collections::BTreeMap::new();
+    let mut outer_parent_roots: std::collections::BTreeMap<usize, Option<usize>> =
+        std::collections::BTreeMap::new();
+    for (idx, item) in outers.into_iter().enumerate() {
+        let root = outer_uf.find(idx);
+        if let Some(p) = parent_of_outer.get(idx).copied().flatten() {
+            let proot = outer_uf.find(p);
+            if proot != root {
+                outer_parent_roots.entry(root).or_insert(Some(proot));
+            }
+        }
+        outer_groups
+            .entry(root)
+            .or_default()
+            .push((item.ring_idx, item.path));
+    }
+
+    // Attach Arachne thin center extra beads to ring r inside outer_groups (or standalone if none).
+    let mut standalone_extras: Vec<(usize, ExtrusionPath)> = Vec::new();
+    for (r, ex_paths) in extras_by_ring.into_iter().enumerate() {
+        if ex_paths.is_empty() {
+            continue;
+        }
+        if outer_groups.len() == 1
+            && let Some(only_group) = outer_groups.values_mut().next()
+        {
+            for p in ex_paths {
+                only_group.push((r, p));
+            }
+        } else {
+            for p in ex_paths {
+                let pt = path_start_end_mm(&p).map(|(s, _)| s).unwrap_or((0.0, 0.0));
+                let target_root = outer_groups
+                    .iter()
+                    .filter(|(_, items)| items.iter().any(|(ri, _)| *ri == r))
+                    .min_by(|(_, a), (_, b)| {
+                        let da = a
+                            .first()
+                            .and_then(|(_, lp)| path_start_end_mm(lp))
+                            .map(|(s, _)| (s.0 - pt.0).hypot(s.1 - pt.1))
+                            .unwrap_or(f64::INFINITY);
+                        let db = b
+                            .first()
+                            .and_then(|(_, lp)| path_start_end_mm(lp))
+                            .map(|(s, _)| (s.0 - pt.0).hypot(s.1 - pt.1))
+                            .unwrap_or(f64::INFINITY);
+                        da.total_cmp(&db)
+                    })
+                    .map(|(&k, _)| k);
+                if let Some(rk) = target_root
+                    && let Some(bucket) = outer_groups.get_mut(&rk)
+                {
+                    bucket.push((r, p));
+                } else {
+                    standalone_extras.push((r, p));
+                }
+            }
+        }
+    }
+
+    let finalize_group =
+        |items: Vec<(usize, ExtrusionPath)>| -> (Vec<ExtrusionPath>, usize, usize) {
+            let mut by_ring: Vec<Vec<ExtrusionPath>> =
+                (0..ring_count).map(|_| Vec::new()).collect();
+            let mut min_ord = usize::MAX;
+            let mut max_ord = 0usize;
+            for (r, p) in items {
+                let ord = ring_ord.get(r).copied().unwrap_or(r);
+                min_ord = min_ord.min(ord);
+                max_ord = max_ord.max(ord);
+                if let Some(slot) = by_ring.get_mut(r) {
+                    slot.push(p);
+                }
+            }
+            let mut out_paths = Vec::new();
+            let mut local_cursor = (0.0_f64, 0.0_f64);
+            let mut has_cursor = false;
+            for &r in &order_seq {
+                let Some(ring_paths) = by_ring.get_mut(r) else {
+                    continue;
+                };
+                if ring_paths.is_empty() {
+                    continue;
+                }
+                let taken = std::mem::take(ring_paths);
+                let ordered_ring = if taken.len() > 1 && has_cursor {
+                    greedy_order_paths(taken, &mut local_cursor)
+                } else {
+                    taken
+                };
+                for p in ordered_ring {
+                    let pieces = if r >= 2
+                        && let Some(mask) = bridge_support_mask
+                    {
+                        clip_closed_path_to_support(p, mask, min_seg_mm)
+                    } else {
+                        vec![p]
+                    };
+                    for piece in pieces {
+                        if let Some((_, end)) = path_start_end_mm(&piece) {
+                            local_cursor = end;
+                            has_cursor = true;
+                        }
+                        out_paths.push(piece);
+                    }
+                }
+            }
+            (out_paths, min_ord, max_ord)
+        };
+
+    let mut clusters: Vec<ClusterOut> = Vec::new();
+    for (_root, items) in hole_groups {
+        let (paths, min_ord, max_ord) = finalize_group(items);
+        if !paths.is_empty() {
+            clusters.push(ClusterOut {
+                paths,
+                min_ord,
+                max_ord,
+                parent_cluster: None,
+            });
+        }
+    }
+
+    let mut root_to_cluster_idx: std::collections::BTreeMap<usize, usize> =
+        std::collections::BTreeMap::new();
+    let mut pending_parent_links: Vec<(usize, usize)> = Vec::new();
+    for (root, items) in outer_groups {
+        let (paths, min_ord, max_ord) = finalize_group(items);
+        if !paths.is_empty() {
+            let cidx = clusters.len();
+            root_to_cluster_idx.insert(root, cidx);
+            if let Some(Some(proot)) = outer_parent_roots.get(&root) {
+                pending_parent_links.push((cidx, *proot));
+            }
+            clusters.push(ClusterOut {
+                paths,
+                min_ord,
+                max_ord,
+                parent_cluster: None,
+            });
+        }
+    }
+    for (cidx, proot) in pending_parent_links {
+        if let Some(&pcluster) = root_to_cluster_idx.get(&proot)
+            && pcluster != cidx
+            && let Some(slot) = clusters.get_mut(cidx)
+        {
+            slot.parent_cluster = Some(pcluster);
+        }
+    }
+
+    if !standalone_extras.is_empty() {
+        let (paths, min_ord, max_ord) = finalize_group(standalone_extras);
+        if !paths.is_empty() {
+            clusters.push(ClusterOut {
+                paths,
+                min_ord,
+                max_ord,
+                parent_cluster: None,
+            });
+        }
+    }
+
+    if clusters.len() <= 1 {
+        return clusters.into_iter().flat_map(|c| c.paths).collect();
+    }
+
+    // Build acyclic prerequisite constraints from wall order over split outer branches.
+    let m = clusters.len();
+    let mut prereqs: Vec<Vec<usize>> = (0..m).map(|_| Vec::new()).collect();
+    for cidx in 0..m {
+        if let Some(pidx) = clusters.get(cidx).and_then(|c| c.parent_cluster)
+            && let (Some(ch), Some(pr)) = (clusters.get(cidx), clusters.get(pidx))
+        {
+            if ch.max_ord < pr.min_ord {
+                if let Some(slot) = prereqs.get_mut(pidx) {
+                    slot.push(cidx);
+                }
+            } else if pr.max_ord < ch.min_ord
+                && let Some(slot) = prereqs.get_mut(cidx)
+            {
+                slot.push(pidx);
+            }
+        }
+    }
+
+    let mut done = vec![false; m];
+    let mut out = Vec::new();
+    let mut cursor: Option<(f64, f64)> = None;
+
+    for _ in 0..m {
+        let mut best_idx: Option<usize> = None;
+        let mut best_score = f64::INFINITY;
+        for idx in 0..m {
+            if done.get(idx).copied().unwrap_or(true) {
+                continue;
+            }
+            let unlocked = prereqs
+                .get(idx)
+                .is_none_or(|reqs| reqs.iter().all(|&r| done.get(r).copied().unwrap_or(true)));
+            if !unlocked {
+                continue;
+            }
+            let start = clusters
+                .get(idx)
+                .and_then(|c| c.paths.first())
+                .and_then(path_start_end_mm)
+                .map(|(s, _)| s)
+                .unwrap_or((0.0, 0.0));
+            let score = match cursor {
+                Some(cur) => (start.0 - cur.0).hypot(start.1 - cur.1),
+                None => start.0 + start.1,
+            };
+            if score < best_score {
+                best_score = score;
+                best_idx = Some(idx);
+            }
+        }
+        let Some(chosen_idx) = best_idx else {
+            break;
+        };
+        if let Some(d) = done.get_mut(chosen_idx) {
+            *d = true;
+        }
+        if let Some(cluster) = clusters.get_mut(chosen_idx) {
+            let cpaths = std::mem::take(&mut cluster.paths);
+            if let Some((_, end)) = cpaths.last().and_then(path_start_end_mm) {
+                cursor = Some(end);
+            }
+            out.extend(cpaths);
+        }
+    }
+    // Safety fallback if any item remained (cannot occur since prereqs follow strict ord DAG).
+    for (idx, cluster) in clusters.into_iter().enumerate() {
+        if !done.get(idx).copied().unwrap_or(true) {
+            out.extend(cluster.paths);
+        }
+    }
+    out
 }
 
 pub(crate) fn wall_order_indices(ring_count: usize, order: WallOrder) -> Vec<usize> {
@@ -8470,5 +9238,265 @@ mod tests {
             slice_plate_objects(&seq_objs, &seq_cfg, &[]),
             Err(SliceError::SequentialHeightViolation { .. })
         ));
+    }
+
+    #[test]
+    fn full_density_infill_uses_solid_stadium_spacing_even_with_gyroid() {
+        let cube = make_box_mesh(20.0, 20.0, 4.0);
+        let mut cfg = PrintConfig::default();
+        cfg.process.wall_loops = 2;
+        cfg.process.bottom_shell_layers = 1;
+        cfg.process.top_shell_layers = 1;
+        cfg.process.sparse_infill_density = 1.0;
+        cfg.process.sparse_infill_pattern = InfillPattern::Gyroid;
+        cfg.process.monotonic_solid_infill = true;
+
+        let plate = slice_single_mesh(&cube, &cfg).unwrap();
+        let mid_layer = &plate.layers[10];
+        assert!(
+            !mid_layer
+                .paths
+                .iter()
+                .any(|p| p.role == ExtrusionRole::SparseInfill),
+            "100% infill should emit InternalSolidInfill instead of sparse gyroid"
+        );
+        assert!(
+            mid_layer
+                .paths
+                .iter()
+                .any(|p| p.role == ExtrusionRole::InternalSolidInfill)
+        );
+
+        let layer_vol: f64 = mid_layer
+            .paths
+            .iter()
+            .map(|p| {
+                let n = p.points.len();
+                let segs = if p.closed { n } else { n.saturating_sub(1) };
+                (0..segs)
+                    .map(|i| {
+                        let pa = p.points[i];
+                        let pb = p.points[(i + 1) % n];
+                        bead_area_mm2(p.segment_width_mm(i), p.height_mm) * pa.distance_mm(pb)
+                    })
+                    .sum::<f64>()
+            })
+            .sum();
+        // Analytic layer volume for 20 x 20 x 0.2 mm solid slice = 80.0 mm^3.
+        assert!(
+            (layer_vol - 80.0).abs() <= 4.0,
+            "expected ~80.0 mm^3 solid layer volume at 100% infill, got {layer_vol:.2}"
+        );
+    }
+
+    #[test]
+    fn sacrificial_one_layer_bridge_over_cavity_below_smaller_hole_stays_continuous() {
+        let p = |x, y| Point2::from_mm(x, y).unwrap();
+        let rect = |x0, y0, x1, y1| Polygon::new(vec![p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y1)]);
+        let outer = rect(100.0, 100.0, 120.0, 120.0);
+        let lower_cavity = rect(105.0, 105.0, 115.0, 115.0); // 10x10 mm nut trap below
+        let upper_hole = rect(108.4, 108.4, 111.6, 111.6); // 3.2x3.2 mm screw hole above
+
+        let mut raw_layers = Vec::new();
+        for idx in 0..16 {
+            let h = 0.2;
+            let z_top = (idx as f64 + 1.0) * h;
+            let regions = if idx < 5 {
+                vec![ExPolygon::new(outer.clone(), vec![lower_cavity.clone()])]
+            } else if idx == 5 {
+                // Single 0.2 mm sacrificial bridge closing the cavity before screw hole opens.
+                vec![ExPolygon::new(outer.clone(), Vec::new())]
+            } else {
+                vec![ExPolygon::new(outer.clone(), vec![upper_hole.clone()])]
+            };
+            raw_layers.push(RawSliceLayer {
+                plane: layercraft_mesh::LayerPlane {
+                    index: idx,
+                    z_top_mm: z_top,
+                    z_slice_mm: z_top - 0.5 * h,
+                    height_mm: h,
+                },
+                regions,
+            });
+        }
+
+        let mut cfg = PrintConfig::default();
+        cfg.process.wall_loops = 2;
+        cfg.process.top_shell_layers = 3;
+        cfg.process.bottom_shell_layers = 3;
+        cfg.process.detect_bridges = true;
+
+        let plate = slice_from_raw_layers(&raw_layers, &cfg).unwrap();
+        let bridge_layer = &plate.layers[5];
+        assert!(
+            !bridge_layer
+                .paths
+                .iter()
+                .any(|pt| pt.role == ExtrusionRole::TopSurface),
+            "sacrificial bridge membrane must not punch a TopSurface hole over air"
+        );
+        let bridge_paths: Vec<&ExtrusionPath> = bridge_layer
+            .paths
+            .iter()
+            .filter(|pt| pt.role == ExtrusionRole::Bridge)
+            .collect();
+        assert!(!bridge_paths.is_empty());
+        // Verify bridge extrusions cross right through the center (110, 110) under the upper hole.
+        let covers_center = bridge_paths.iter().any(|bp| {
+            bp.points.windows(2).any(|w| {
+                let a = w[0].to_mm();
+                let b = w[1].to_mm();
+                let min_x = a.0.min(b.0);
+                let max_x = a.0.max(b.0);
+                let min_y = a.1.min(b.1);
+                let max_y = a.1.max(b.1);
+                min_x <= 109.8 && max_x >= 110.2 && min_y <= 110.3 && max_y >= 109.7
+            })
+        });
+        assert!(
+            covers_center,
+            "expected continuous Bridge stroke across cavity center (110, 110)"
+        );
+    }
+
+    #[test]
+    fn high_wall_loops_preserve_bridge_spans_over_stepped_pocket() {
+        let p = |x, y| Point2::from_mm(x, y).unwrap();
+        let rect = |x0, y0, x1, y1| Polygon::new(vec![p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y1)]);
+        let outer = rect(100.0, 100.0, 120.0, 120.0);
+        let cb_hole = rect(105.5, 105.5, 114.5, 114.5); // 9.0x9.0 mm lower counterbore
+        let step_slot = rect(108.3, 105.5, 111.7, 114.5); // 3.4x9.0 mm slot -> 2.8 mm unsupported shelves on X sides
+
+        let mut raw_layers = Vec::new();
+        for idx in 0..10 {
+            let h = 0.2;
+            let z_top = (idx as f64 + 1.0) * h;
+            let hole = if idx < 5 {
+                cb_hole.clone()
+            } else {
+                step_slot.clone()
+            };
+            raw_layers.push(RawSliceLayer {
+                plane: layercraft_mesh::LayerPlane {
+                    index: idx,
+                    z_top_mm: z_top,
+                    z_slice_mm: z_top - 0.5 * h,
+                    height_mm: h,
+                },
+                regions: vec![ExPolygon::new(outer.clone(), vec![hole])],
+            });
+        }
+
+        for wall_gen in [WallGenerator::Classic, WallGenerator::Arachne] {
+            let mut cfg = PrintConfig::default();
+            cfg.process.wall_generator = wall_gen;
+            cfg.process.wall_loops = 6;
+            cfg.process.detect_bridges = true;
+
+            let plate = slice_from_raw_layers(&raw_layers, &cfg).unwrap();
+            let bridge_layer = &plate.layers[5];
+            let bridge_paths: Vec<&ExtrusionPath> = bridge_layer
+                .paths
+                .iter()
+                .filter(|pt| pt.role == ExtrusionRole::Bridge)
+                .collect();
+            assert!(
+                !bridge_paths.is_empty(),
+                "wall_loops=6 ({wall_gen:?}) wiped out stepped counterbore bridges"
+            );
+        }
+    }
+
+    #[test]
+    fn per_contour_wall_ordering_reduces_multi_hole_travel_and_keeps_wall_order() {
+        let p = |x, y| Point2::from_mm(x, y).unwrap();
+        let rect = |x0, y0, x1, y1| Polygon::new(vec![p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y1)]);
+        let outer = rect(60.0, 100.0, 190.0, 130.0);
+        let hole_l = rect(72.0, 111.0, 80.0, 119.0);
+        let hole_r = rect(170.0, 111.0, 178.0, 119.0);
+        let layers = vec![RawSliceLayer {
+            plane: layercraft_mesh::LayerPlane {
+                index: 0,
+                z_top_mm: 0.2,
+                z_slice_mm: 0.1,
+                height_mm: 0.2,
+            },
+            regions: vec![ExPolygon::new(outer, vec![hole_l, hole_r])],
+        }];
+
+        for wall_gen in [WallGenerator::Classic, WallGenerator::Arachne] {
+            for order in [
+                WallOrder::InnerOuter,
+                WallOrder::OuterInner,
+                WallOrder::InnerOuterInner,
+            ] {
+                let mut cfg = PrintConfig::default();
+                cfg.process.wall_generator = wall_gen;
+                cfg.process.wall_loops = 6;
+                cfg.process.wall_order = order;
+                cfg.process.gap_fill_enabled = false;
+
+                let plate = slice_from_raw_layers(&layers, &cfg).unwrap();
+                let walls: Vec<&ExtrusionPath> = plate.layers[0]
+                    .paths
+                    .iter()
+                    .filter(|pt| {
+                        matches!(pt.role, ExtrusionRole::OuterWall | ExtrusionRole::InnerWall)
+                    })
+                    .collect();
+
+                // Count long inter-feature wall jumps (> 30 mm between consecutive wall paths).
+                let mut long_jumps = 0usize;
+                for w in walls.windows(2) {
+                    let (_, end_prev) = path_start_end_mm(w[0]).unwrap();
+                    let (start_next, _) = path_start_end_mm(w[1]).unwrap();
+                    if (start_next.0 - end_prev.0).hypot(start_next.1 - end_prev.1) > 30.0 {
+                        long_jumps += 1;
+                    }
+                }
+                assert!(
+                    long_jumps <= 4,
+                    "expected <=4 long jumps across 2 spaced holes with 6 walls ({wall_gen:?}, {order:?}), got {long_jumps}"
+                );
+
+                // Left-hole cluster walls (bbox center X < 90) must be contiguous and match WallOrder.
+                let left_roles: Vec<ExtrusionRole> = walls
+                    .iter()
+                    .filter(|pt| pt.points.iter().all(|q| q.to_mm().0 < 95.0))
+                    .map(|pt| pt.role)
+                    .collect();
+                assert_eq!(left_roles.len(), 6);
+                let expected = match order {
+                    WallOrder::InnerOuter => vec![
+                        ExtrusionRole::InnerWall,
+                        ExtrusionRole::InnerWall,
+                        ExtrusionRole::InnerWall,
+                        ExtrusionRole::InnerWall,
+                        ExtrusionRole::InnerWall,
+                        ExtrusionRole::OuterWall,
+                    ],
+                    WallOrder::OuterInner => vec![
+                        ExtrusionRole::OuterWall,
+                        ExtrusionRole::InnerWall,
+                        ExtrusionRole::InnerWall,
+                        ExtrusionRole::InnerWall,
+                        ExtrusionRole::InnerWall,
+                        ExtrusionRole::InnerWall,
+                    ],
+                    WallOrder::InnerOuterInner => vec![
+                        ExtrusionRole::InnerWall,
+                        ExtrusionRole::OuterWall,
+                        ExtrusionRole::InnerWall,
+                        ExtrusionRole::InnerWall,
+                        ExtrusionRole::InnerWall,
+                        ExtrusionRole::InnerWall,
+                    ],
+                };
+                assert_eq!(
+                    left_roles, expected,
+                    "left hole order mismatch for {wall_gen:?} {order:?}"
+                );
+            }
+        }
     }
 }

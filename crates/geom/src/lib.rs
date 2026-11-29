@@ -575,12 +575,7 @@ impl TriangleMesh {
         }
         let aabb = self.aabb().ok_or(GeomError::EmptyMesh)?;
         let pivot = aabb.center().to_vec3();
-        let rot = glam::DQuat::from_euler(
-            glam::EulerRot::XYZ,
-            rx_deg.to_radians(),
-            ry_deg.to_radians(),
-            rz_deg.to_radians(),
-        );
+        let rot = euler_xyz_deg_mat3(rx_deg, ry_deg, rz_deg);
         for tri in &mut self.triangles {
             for p in [&mut tri.a, &mut tri.b, &mut tri.c] {
                 let rel = p.to_vec3() - pivot;
@@ -601,16 +596,12 @@ impl TriangleMesh {
                 "rotation angles must be finite",
             ));
         }
-        let rot = glam::DQuat::from_euler(
-            glam::EulerRot::XYZ,
-            rx_deg.to_radians(),
-            ry_deg.to_radians(),
-            rz_deg.to_radians(),
-        );
-        let cx = rot * glam::DVec3::X;
-        let cy = rot * glam::DVec3::Y;
-        let cz = rot * glam::DVec3::Z;
-        Ok([[cx.x, cx.y, cx.z], [cy.x, cy.y, cy.z], [cz.x, cz.y, cz.z]])
+        let rot = euler_xyz_deg_mat3(rx_deg, ry_deg, rz_deg);
+        Ok([
+            rot.x_axis.to_array(),
+            rot.y_axis.to_array(),
+            rot.z_axis.to_array(),
+        ])
     }
 
     /// Combine triangles from multiple meshes into a single mesh.
@@ -631,6 +622,44 @@ impl TriangleMesh {
         }
         TriangleMesh::new(all)
     }
+}
+
+fn sin_cos_deg_exact(deg: f64) -> (f64, f64) {
+    let rem = deg.rem_euclid(360.0);
+    const EPS: f64 = 1e-12;
+    if rem < EPS || (360.0 - rem) < EPS {
+        (0.0, 1.0)
+    } else if (rem - 90.0).abs() < EPS {
+        (1.0, 0.0)
+    } else if (rem - 180.0).abs() < EPS {
+        (0.0, -1.0)
+    } else if (rem - 270.0).abs() < EPS {
+        (-1.0, 0.0)
+    } else {
+        deg.to_radians().sin_cos()
+    }
+}
+
+fn euler_xyz_deg_mat3(rx_deg: f64, ry_deg: f64, rz_deg: f64) -> glam::DMat3 {
+    let (sx, cx) = sin_cos_deg_exact(rx_deg);
+    let (sy, cy) = sin_cos_deg_exact(ry_deg);
+    let (sz, cz) = sin_cos_deg_exact(rz_deg);
+    let mx = glam::DMat3::from_cols(
+        glam::DVec3::new(1.0, 0.0, 0.0),
+        glam::DVec3::new(0.0, cx, sx),
+        glam::DVec3::new(0.0, -sx, cx),
+    );
+    let my = glam::DMat3::from_cols(
+        glam::DVec3::new(cy, 0.0, -sy),
+        glam::DVec3::new(0.0, 1.0, 0.0),
+        glam::DVec3::new(sy, 0.0, cy),
+    );
+    let mz = glam::DMat3::from_cols(
+        glam::DVec3::new(cz, sz, 0.0),
+        glam::DVec3::new(-sz, cz, 0.0),
+        glam::DVec3::new(0.0, 0.0, 1.0),
+    );
+    mx * my * mz
 }
 
 #[cfg(test)]
@@ -800,5 +829,52 @@ mod tests {
         assert_eq!(l_hull.points.len(), 5);
         // Area of 10x10 minus upper-right triangle (7x7 / 2 = 24.5) = 75.5 mm^2.
         assert!((l_hull.area_mm2() - 75.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn right_angle_euler_rotations_are_exact_and_general_angles_match_quat() {
+        let cols = TriangleMesh::euler_xyz_deg_columns(180.0, 0.0, 0.0).unwrap();
+        assert_eq!(cols, [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]]);
+
+        let cols_y = TriangleMesh::euler_xyz_deg_columns(0.0, 90.0, 0.0).unwrap();
+        assert_eq!(cols_y, [[0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]]);
+        let cols_yz = TriangleMesh::euler_xyz_deg_columns(0.0, 90.0, -270.0).unwrap();
+        assert_eq!(cols_yz, [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]]);
+
+        let q = glam::DQuat::from_euler(
+            glam::EulerRot::XYZ,
+            37.0_f64.to_radians(),
+            (-53.0_f64).to_radians(),
+            129.0_f64.to_radians(),
+        );
+        let gen_cols = TriangleMesh::euler_xyz_deg_columns(37.0, -53.0, 129.0).unwrap();
+        let expected_cols = [
+            (q * glam::DVec3::X).to_array(),
+            (q * glam::DVec3::Y).to_array(),
+            (q * glam::DVec3::Z).to_array(),
+        ];
+        for c in 0..3 {
+            for r in 0..3 {
+                assert!((gen_cols[c][r] - expected_cols[c][r]).abs() < 1e-12);
+            }
+        }
+
+        // Flipping two symmetric counterbore triangles 180 deg around X keeps bit-identical Z.
+        let mut sym = TriangleMesh::new(vec![
+            Triangle::new(
+                Point3::new(-34.2, -22.2, 21.5),
+                Point3::new(34.2, -22.2, 21.5),
+                Point3::new(0.0, 0.0, 25.0),
+            ),
+            Triangle::new(
+                Point3::new(-34.2, 22.2, 21.5),
+                Point3::new(34.2, 22.2, 21.5),
+                Point3::new(0.0, 0.0, 19.0),
+            ),
+        ])
+        .unwrap();
+        sym.rotate_euler_deg(180.0, 0.0, 0.0).unwrap();
+        assert_eq!(sym.triangles[0].a.z, sym.triangles[1].a.z);
+        assert_eq!(sym.triangles[0].b.z, sym.triangles[1].b.z);
     }
 }
