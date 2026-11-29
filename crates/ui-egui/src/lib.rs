@@ -2599,12 +2599,18 @@ impl LayerCraftApp {
                 .to_owned();
     }
 
-    fn format_estimated_time(secs: f64) -> String {
-        let total = secs.max(0.0).round() as u64;
-        let hours = total / 3_600;
+    pub(crate) fn format_estimated_time(secs: f64) -> String {
+        if !secs.is_finite() || secs <= 0.0 {
+            return "0s".to_owned();
+        }
+        let total = secs.round() as u64;
+        let days = total / 86_400;
+        let hours = (total % 86_400) / 3_600;
         let mins = (total % 3_600) / 60;
         let rem_secs = total % 60;
-        if hours > 0 {
+        if days > 0 {
+            format!("{days}d {hours}h {mins:02}m")
+        } else if hours > 0 {
             format!("{hours}h {mins:02}m")
         } else if mins > 0 {
             format!("{mins}m {rem_secs:02}s")
@@ -5113,5 +5119,18 @@ mod tests {
         let mut out = ctx.run_ui(raw_input, |ui| app.render_ui(ui));
         out.textures_delta.clear();
         assert!(!app.narrow_layout_applied);
+    }
+
+    #[test]
+    fn format_estimated_time_handles_units_rounding_and_invalid_inputs() {
+        assert_eq!(LayerCraftApp::format_estimated_time(0.0), "0s");
+        assert_eq!(LayerCraftApp::format_estimated_time(-12.0), "0s");
+        assert_eq!(LayerCraftApp::format_estimated_time(f64::NAN), "0s");
+        assert_eq!(LayerCraftApp::format_estimated_time(f64::INFINITY), "0s");
+        assert_eq!(LayerCraftApp::format_estimated_time(42.4), "42s");
+        assert_eq!(LayerCraftApp::format_estimated_time(119.8), "2m 00s");
+        assert_eq!(LayerCraftApp::format_estimated_time(3599.9), "1h 00m");
+        assert_eq!(LayerCraftApp::format_estimated_time(19_386.0), "5h 23m");
+        assert_eq!(LayerCraftApp::format_estimated_time(93_780.0), "1d 2h 03m");
     }
 }

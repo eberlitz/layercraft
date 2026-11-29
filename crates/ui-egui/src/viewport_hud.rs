@@ -449,19 +449,23 @@ fn draw_preview_summary_hud(
                     );
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         if let Some(ms) = app.last_slice_ms {
-                            badge(ui, p.bg_card, p.text_secondary, &format!("{ms:.0} ms"));
+                            let label = if ms >= 1000.0 {
+                                format!("{:.1} s", ms / 1000.0)
+                            } else {
+                                format!("{ms:.0} ms")
+                            };
+                            badge(ui, p.bg_card, p.text_secondary, &label);
                         }
                     });
                 });
 
                 ui.add_space(4.0);
-                let mins = (stats.estimated_time_s / 60.0).floor() as u64;
-                let secs = (stats.estimated_time_s % 60.0).round() as u64;
+                let time_str = LayerCraftApp::format_estimated_time(stats.estimated_time_s);
                 egui::Grid::new("hud_summary_grid")
                     .num_columns(2)
                     .spacing([14.0, 4.0])
                     .show(ui, |ui| {
-                        metric_cell(ui, p, "Time", &format!("{mins}m {secs:02}s"));
+                        metric_cell(ui, p, "Time", &time_str);
                         metric_cell(
                             ui,
                             p,
@@ -942,12 +946,16 @@ fn draw_vertical_layer_scrubber(
                             .size(11.0)
                             .color(p.text_primary),
                         );
+                        let layer_time = if layer.estimated_time_s >= 60.0 {
+                            LayerCraftApp::format_estimated_time(layer.estimated_time_s)
+                        } else {
+                            format!("{:.1}s", layer.estimated_time_s)
+                        };
                         ui.label(
                             RichText::new(format!(
-                                "{} paths · Fan {}% · {:.1}s",
+                                "{} paths · Fan {}% · {layer_time}",
                                 layer.paths.len(),
                                 layer.fan_percent,
-                                layer.estimated_time_s
                             ))
                             .size(10.5)
                             .color(p.text_secondary),
