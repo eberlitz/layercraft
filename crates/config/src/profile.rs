@@ -3026,6 +3026,38 @@ fn apply_process_settings_pass1(
         ctx.mark_applied(k);
     }
 
+    if let Some((k, v)) = ctx.get_primary(s, &["small_perimeter_threshold"])
+        && !is_nil_value(v)
+    {
+        cfg.process.small_perimeter_threshold_mm = parse_f64_val(k, v)?;
+        ctx.mark_applied(k);
+    }
+    if let Some((k, v)) = ctx.get_primary(s, &["small_perimeter_speed"])
+        && !is_nil_value(v)
+    {
+        let spd = parse_speed_val(k, v, cfg.process.outer_wall_speed_mm_s)?;
+        cfg.process.small_perimeter_speed_mm_s = if spd == 0.0 { None } else { Some(spd) };
+        ctx.mark_applied(k);
+    }
+    if let Some((k, v)) = ctx.get_primary(s, &["only_one_wall_top"])
+        && !is_nil_value(v)
+    {
+        cfg.process.only_one_wall_top = parse_bool_val(k, v)?;
+        ctx.mark_applied(k);
+    }
+    if let Some((k, v)) = ctx.get_primary(s, &["outer_wall_speed_smoothing"])
+        && !is_nil_value(v)
+    {
+        cfg.process.outer_wall_speed_smoothing = parse_bool_val(k, v)?;
+        ctx.mark_applied(k);
+    }
+    if let Some((k, v)) = ctx.get_primary(s, &["outer_wall_max_speed_step"])
+        && !is_nil_value(v)
+    {
+        cfg.process.outer_wall_max_speed_step_mm_s = parse_f64_val(k, v)?;
+        ctx.mark_applied(k);
+    }
+
     Ok(())
 }
 
@@ -3675,6 +3707,28 @@ fn populate_process_profile_settings(
         settings,
         "overhang_3_4_speed",
         fmt_profile_f64(p.overhang_speed_mm_s),
+    );
+    insert_str(
+        settings,
+        "small_perimeter_threshold",
+        fmt_profile_f64(p.small_perimeter_threshold_mm),
+    );
+    insert_str(
+        settings,
+        "small_perimeter_speed",
+        p.small_perimeter_speed_mm_s
+            .map_or_else(|| "0".to_owned(), fmt_profile_f64),
+    );
+    insert_bool_flag(settings, "only_one_wall_top", p.only_one_wall_top);
+    insert_bool_flag(
+        settings,
+        "outer_wall_speed_smoothing",
+        p.outer_wall_speed_smoothing,
+    );
+    insert_str(
+        settings,
+        "outer_wall_max_speed_step",
+        fmt_profile_f64(p.outer_wall_max_speed_step_mm_s),
     );
     insert_bool_flag(settings, "monotonic_solid_infill", p.monotonic_solid_infill);
     insert_str(
@@ -4801,6 +4855,11 @@ fn builtin_preset_documents() -> Vec<ProfileDocument> {
                 "overhang_2_4_speed": "40",
                 "overhang_3_4_speed": "30",
                 "overhang_4_4_speed": "18",
+                "small_perimeter_threshold": "6.5",
+                "small_perimeter_speed": "40",
+                "only_one_wall_top": "1",
+                "outer_wall_speed_smoothing": "1",
+                "outer_wall_max_speed_step": "15",
                 "gap_fill_enabled": "1",
                 "default_acceleration": "4000",
                 "outer_wall_acceleration": "2500",
@@ -4840,6 +4899,11 @@ fn builtin_preset_documents() -> Vec<ProfileDocument> {
                 "overhang_2_4_speed": "40",
                 "overhang_3_4_speed": "30",
                 "overhang_4_4_speed": "18",
+                "small_perimeter_threshold": "6.5",
+                "small_perimeter_speed": "35",
+                "only_one_wall_top": "1",
+                "outer_wall_speed_smoothing": "1",
+                "outer_wall_max_speed_step": "15",
                 "gap_fill_enabled": "1",
                 "default_acceleration": "4000",
                 "outer_wall_acceleration": "2500",
@@ -6158,5 +6222,78 @@ mod tests {
         assert!((cleared.config.machine.retraction_length_mm - 0.8).abs() < 1e-6);
         assert!((cleared.config.machine.wipe_distance_mm - 1.5).abs() < 1e-6);
         assert!((cleared.config.machine.z_hop_mm - 0.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn print_quality_v3_profile_keys_map_and_roundtrip_without_warnings() {
+        let mut lib = ProfileLibrary::with_builtin_presets();
+        lib.load_json_str(
+            r#"[
+              {
+                "type": "process",
+                "name": "PqV3Abs",
+                "layer_height": "0.2",
+                "outer_wall_speed": "100",
+                "small_perimeter_threshold": "6.5",
+                "small_perimeter_speed": "40",
+                "only_one_wall_top": "1",
+                "outer_wall_speed_smoothing": "1",
+                "outer_wall_max_speed_step": "15"
+              },
+              {
+                "type": "process",
+                "name": "PqV3Pct",
+                "inherits": "PqV3Abs",
+                "small_perimeter_speed": "50%"
+              }
+            ]"#,
+        )
+        .unwrap();
+
+        let abs_res = lib
+            .build_print_config(&PrintConfig::default(), None, None, Some("PqV3Abs"))
+            .unwrap();
+        assert!(abs_res.warnings.is_empty(), "{:?}", abs_res.warnings);
+        assert!(
+            abs_res.unmapped_keys.is_empty(),
+            "{:?}",
+            abs_res.unmapped_keys
+        );
+        assert!((abs_res.config.process.small_perimeter_threshold_mm - 6.5).abs() < 1e-6);
+        assert_eq!(
+            abs_res.config.process.small_perimeter_speed_mm_s,
+            Some(40.0)
+        );
+        assert!(abs_res.config.process.only_one_wall_top);
+        assert!(abs_res.config.process.outer_wall_speed_smoothing);
+        assert!((abs_res.config.process.outer_wall_max_speed_step_mm_s - 15.0).abs() < 1e-6);
+
+        let pct_res = lib
+            .build_print_config(&PrintConfig::default(), None, None, Some("PqV3Pct"))
+            .unwrap();
+        assert!(pct_res.warnings.is_empty(), "{:?}", pct_res.warnings);
+        assert!(
+            pct_res.unmapped_keys.is_empty(),
+            "{:?}",
+            pct_res.unmapped_keys
+        );
+        assert_eq!(
+            pct_res.config.process.small_perimeter_speed_mm_s,
+            Some(50.0)
+        );
+
+        let rt_doc =
+            profile_document_from_config(ProfileKind::Process, "PqV3RT", &abs_res.config).unwrap();
+        lib.upsert_user_profile(rt_doc).unwrap();
+        let rt = lib
+            .build_print_config(&PrintConfig::default(), None, None, Some("PqV3RT"))
+            .unwrap();
+        assert!(rt.warnings.is_empty(), "{:?}", rt.warnings);
+        assert!(rt.unmapped_keys.is_empty(), "{:?}", rt.unmapped_keys);
+        assert!((rt.config.process.small_perimeter_threshold_mm - 6.5).abs() < 1e-6);
+        assert_eq!(rt.config.process.small_perimeter_speed_mm_s, Some(40.0));
+        assert!(rt.config.process.only_one_wall_top);
+        assert!(rt.config.process.outer_wall_speed_smoothing);
+        assert!((rt.config.process.outer_wall_max_speed_step_mm_s - 15.0).abs() < 1e-6);
     }
 }

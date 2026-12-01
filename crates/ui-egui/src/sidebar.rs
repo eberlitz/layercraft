@@ -108,6 +108,7 @@ fn tab_has_preset_diff(tab: SidebarTab, diff: &ConfigDiffReport) -> bool {
                 "process.wall_loops"
                     | "process.top_shell_layers"
                     | "process.bottom_shell_layers"
+                    | "process.only_one_wall_top"
                     | "process.gap_fill_enabled"
                     | "process.gap_fill_speed_mm_s"
                     | "process.gap_fill_min_width_mm"
@@ -165,6 +166,10 @@ fn tab_has_preset_diff(tab: SidebarTab, diff: &ConfigDiffReport) -> bool {
                     | "filament.disable_fan_first_layers"
                     | "filament.slow_down_layer_time_s"
                     | "filament.slow_down_min_speed_mm_s"
+                    | "process.small_perimeter_threshold_mm"
+                    | "process.small_perimeter_speed_mm_s"
+                    | "process.outer_wall_speed_smoothing"
+                    | "process.outer_wall_max_speed_step_mm_s"
             )
         }),
         SidebarTab::Support => diff
@@ -2661,6 +2666,16 @@ fn sec_strength_walls_solid(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &Them
         app,
         ui,
         p,
+        "One wall on top",
+        "process.only_one_wall_top",
+        |ui, cfg| {
+            toggle_switch(ui, p, &mut cfg.process.only_one_wall_top);
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
         "Gap fill (Classic)",
         "process.gap_fill_enabled",
         |ui, cfg| {
@@ -3139,6 +3154,41 @@ fn sec_speed_print(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette)
             );
         },
     );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Small perimeter radius (0=off)",
+        "process.small_perimeter_threshold_mm",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.process.small_perimeter_threshold_mm,
+                0.0..=50.0,
+                0.5,
+                "mm",
+            );
+        },
+    );
+    if app.session.config.process.small_perimeter_threshold_mm > 0.0 {
+        diff_row(
+            app,
+            ui,
+            p,
+            "Small perimeter speed",
+            "process.small_perimeter_speed_mm_s",
+            |ui, cfg| {
+                let mut sp_speed = cfg.process.small_perimeter_speed_mm_s.unwrap_or(0.0);
+                if unit_drag(ui, &mut sp_speed, 0.0..=200.0, 1.0, "mm/s").changed() {
+                    cfg.process.small_perimeter_speed_mm_s = if sp_speed <= 0.0 {
+                        None
+                    } else {
+                        Some(sp_speed.max(5.0))
+                    };
+                }
+            },
+        );
+    }
 }
 
 fn sec_speed_bridges_overhangs(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) {
@@ -3351,6 +3401,34 @@ fn sec_speed_cooling_flow(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemeP
             );
         },
     );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Smooth wall transitions",
+        "process.outer_wall_speed_smoothing",
+        |ui, cfg| {
+            toggle_switch(ui, p, &mut cfg.process.outer_wall_speed_smoothing);
+        },
+    );
+    if app.session.config.process.outer_wall_speed_smoothing {
+        diff_row(
+            app,
+            ui,
+            p,
+            "Max wall speed step",
+            "process.outer_wall_max_speed_step_mm_s",
+            |ui, cfg| {
+                unit_drag(
+                    ui,
+                    &mut cfg.process.outer_wall_max_speed_step_mm_s,
+                    1.0..=100.0,
+                    1.0,
+                    "mm/s",
+                );
+            },
+        );
+    }
 }
 
 fn sec_speed_acceleration(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) {

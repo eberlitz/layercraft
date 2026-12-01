@@ -1271,6 +1271,10 @@ fn slice_raw_layers_internal(
             return Ok((Vec::new(), Vec::new()));
         };
         let effective_regions = effective_for(idx);
+        let above_regions = comp_layers
+            .get(idx + 1)
+            .map(|l| l.regions.as_slice())
+            .unwrap_or(&[]);
         let h = raw.plane.height_mm;
         let bridge_support_below = if idx > 0 && config.process.detect_bridges {
             comp_layers.get(idx - 1).map(|l| l.regions.as_slice())
@@ -1279,22 +1283,13 @@ fn slice_raw_layers_internal(
         };
         let active_perim = sliced_mods.active_param_mods(idx, |ov| ov.affects_perimeters());
         if active_perim.is_empty() {
-            let layer_cfg = if base_p.wall_loops != config.process.wall_loops
-                || (base_p.outer_wall_speed_mm_s - config.process.outer_wall_speed_mm_s).abs()
-                    > 1e-9
-                || (base_p.inner_wall_speed_mm_s - config.process.inner_wall_speed_mm_s).abs()
-                    > 1e-9
-            {
-                Some(base_p.to_layer_config(config))
-            } else {
-                None
-            };
-            let cfg_ref = layer_cfg.as_ref().unwrap_or(config);
-            build_perimeters(
+            build_perimeters_for_bucket(
                 effective_regions,
+                above_regions,
                 raw.plane.index,
                 h,
-                cfg_ref,
+                base_p,
+                config,
                 bridge_support_below,
             )
         } else {
@@ -1302,12 +1297,13 @@ fn slice_raw_layers_internal(
             let mut layer_walls = Vec::new();
             let mut combined_infill = Vec::new();
             for (sub_regs, b_params) in buckets {
-                let bucket_cfg = b_params.to_layer_config(config);
-                let (walls, sub_infill) = build_perimeters(
+                let (walls, sub_infill) = build_perimeters_for_bucket(
                     &sub_regs,
+                    above_regions,
                     raw.plane.index,
                     h,
-                    &bucket_cfg,
+                    &b_params,
+                    config,
                     bridge_support_below,
                 )?;
                 layer_walls.extend(walls);
@@ -1930,6 +1926,8 @@ fn slice_raw_layers_internal(
         });
     }
 
+    smooth_outer_wall_transitions(&mut layers, config);
+
     if emit_adhesion {
         apply_plate_adhesion(&mut layers, config)?;
     }
@@ -1937,7 +1935,6 @@ fn slice_raw_layers_internal(
     Ok(layers)
 }
 
-#[cfg(test)]
 fn path_length_mm(path: &ExtrusionPath) -> f64 {
     let mut len = 0.0;
     for pair in path.points.windows(2) {
@@ -2187,28 +2184,19 @@ fn estimate_path_kinematic_time_s(
     estimate_polyline_kinematic_time_s(&pts_mm, &speeds, accel, DEFAULT_JUNCTION_DEVIATION_MM)
 }
 
-fn apply_flow_and_cooling(
+fn compute_layer_timing_s(
     layer_idx: usize,
-    paths: &mut [ExtrusionPath],
+    paths: &[ExtrusionPath],
     config: &PrintConfig,
-) -> (u8, f64) {
-    let max_vol_flow = config.filament.max_volumetric_speed_mm3_s;
+) -> (f64, f64) {
     let travel_speed = config.machine.travel_speed_mm_s.max(1e-6);
     let travel_accel = effective_travel_accel_mm_s2(config);
-
     let mut extrusion_time_s = 0.0;
     let mut travel_time_s = 0.0;
     let mut prev_end: Option<Point2> = None;
 
-    let fil_flow = config.filament.flow_ratio.max(0.001);
-    for path in paths.iter_mut() {
-        let min_w = path.min_width_mm();
-        let eff_area = bead_area_mm2(min_w, path.height_mm) * path.flow_ratio.max(0.001) * fil_flow;
-        if eff_area > 1e-9 && max_vol_flow.is_finite() && max_vol_flow > 0.0 {
-            path.speed_mm_s = path.speed_mm_s.min(max_vol_flow / eff_area);
-        }
+    for path in paths {
         extrusion_time_s += estimate_path_kinematic_time_s(layer_idx, path, config);
-
         if let Some(&start) = path.points.first() {
             if let Some(prev) = prev_end {
                 travel_time_s += estimate_trapezoid_move_time_s(
@@ -2224,6 +2212,29 @@ fn apply_flow_and_cooling(
             };
         }
     }
+    (extrusion_time_s, travel_time_s)
+}
+
+fn recompute_layer_time_s(layer_idx: usize, paths: &[ExtrusionPath], config: &PrintConfig) -> f64 {
+    let (ext_s, travel_s) = compute_layer_timing_s(layer_idx, paths, config);
+    ext_s + travel_s
+}
+
+fn apply_flow_and_cooling(
+    layer_idx: usize,
+    paths: &mut [ExtrusionPath],
+    config: &PrintConfig,
+) -> (u8, f64) {
+    let max_vol_flow = config.filament.max_volumetric_speed_mm3_s;
+    let fil_flow = config.filament.flow_ratio.max(0.001);
+    for path in paths.iter_mut() {
+        let min_w = path.min_width_mm();
+        let eff_area = bead_area_mm2(min_w, path.height_mm) * path.flow_ratio.max(0.001) * fil_flow;
+        if eff_area > 1e-9 && max_vol_flow.is_finite() && max_vol_flow > 0.0 {
+            path.speed_mm_s = path.speed_mm_s.min(max_vol_flow / eff_area);
+        }
+    }
+    let (extrusion_time_s, travel_time_s) = compute_layer_timing_s(layer_idx, paths, config);
 
     let raw_time_s = extrusion_time_s + travel_time_s;
     let disable_first = config.filament.disable_fan_first_layers as usize;
@@ -2298,6 +2309,106 @@ fn apply_flow_and_cooling(
         .map(|p| estimate_path_kinematic_time_s(layer_idx, p, config))
         .sum();
     (base_fan_u8, final_ext_time_s + travel_time_s)
+}
+
+/// Smooth abrupt cross-layer outer-wall speed and fan jumps across floor/shelf transitions.
+fn smooth_outer_wall_transitions(layers: &mut [SlicedLayer], config: &PrintConfig) {
+    const MAX_FAN_STEP: u8 = 10;
+    let n = layers.len();
+    if !config.process.outer_wall_speed_smoothing || n < 3 {
+        return;
+    }
+
+    let max_step = config.process.outer_wall_max_speed_step_mm_s.max(1.0);
+    let small_cutoff = if config.process.small_perimeter_threshold_mm > 0.0
+        && config.process.small_perimeter_speed_mm_s.is_some()
+    {
+        TAU * config.process.small_perimeter_threshold_mm + 1e-6
+    } else {
+        0.0
+    };
+
+    let mut v_outer: Vec<Option<f64>> = vec![None; n];
+    for i in 1..n {
+        let Some(layer) = layers.get(i) else {
+            continue;
+        };
+        let mut best_large: Option<f64> = None;
+        let mut best_any: Option<f64> = None;
+        for p in &layer.paths {
+            if p.role != ExtrusionRole::OuterWall {
+                continue;
+            }
+            best_any = Some(best_any.map_or(p.speed_mm_s, |b| b.max(p.speed_mm_s)));
+            let is_small = small_cutoff > 0.0 && p.closed && path_length_mm(p) <= small_cutoff;
+            if !is_small {
+                best_large = Some(best_large.map_or(p.speed_mm_s, |b| b.max(p.speed_mm_s)));
+            }
+        }
+        if let Some(slot) = v_outer.get_mut(i) {
+            *slot = best_large.or(best_any);
+        }
+    }
+
+    let mut v_cap = v_outer;
+    for i in 2..n {
+        let prev = v_cap.get(i - 1).copied().flatten();
+        if let (Some(cur), Some(pv)) = (v_cap.get_mut(i).and_then(|s| s.as_mut()), prev) {
+            *cur = cur.min(pv + max_step);
+        }
+    }
+    for i in (1..n - 1).rev() {
+        let next = v_cap.get(i + 1).copied().flatten();
+        if let (Some(cur), Some(nv)) = (v_cap.get_mut(i).and_then(|s| s.as_mut()), next) {
+            *cur = cur.min(nv + max_step);
+        }
+    }
+
+    let disable_first = (config.filament.disable_fan_first_layers as usize).max(1);
+    let fan_max = config.filament.fan_max_percent;
+    let mut fan_smooth: Vec<u8> = layers.iter().map(|l| l.fan_percent).collect();
+    if disable_first < n {
+        for i in (disable_first + 1)..n {
+            let prev = fan_smooth.get(i - 1).copied().unwrap_or(0);
+            if let Some(slot) = fan_smooth.get_mut(i) {
+                *slot = (*slot).max(prev.saturating_sub(MAX_FAN_STEP)).min(fan_max);
+            }
+        }
+        for i in (disable_first..n - 1).rev() {
+            let next = fan_smooth.get(i + 1).copied().unwrap_or(0);
+            if let Some(slot) = fan_smooth.get_mut(i) {
+                *slot = (*slot).max(next.saturating_sub(MAX_FAN_STEP)).min(fan_max);
+            }
+        }
+    }
+
+    let boost_fan = config.filament.bridge_fan_percent;
+    for i in 1..n {
+        let Some(layer) = layers.get_mut(i) else {
+            continue;
+        };
+        let mut speed_changed = false;
+        if let Some(cap) = v_cap.get(i).copied().flatten() {
+            for p in &mut layer.paths {
+                if p.role == ExtrusionRole::OuterWall && p.speed_mm_s > cap + 1e-6 {
+                    p.speed_mm_s = cap;
+                    speed_changed = true;
+                }
+            }
+        }
+        let target_fan = fan_smooth.get(i).copied().unwrap_or(layer.fan_percent);
+        if target_fan != layer.fan_percent {
+            layer.fan_percent = target_fan;
+            if boost_fan <= target_fan {
+                for p in &mut layer.paths {
+                    p.fan_percent = None;
+                }
+            }
+        }
+        if speed_changed {
+            layer.estimated_time_s = recompute_layer_time_s(layer.index, &layer.paths, config);
+        }
+    }
 }
 
 fn is_midair_bridge_segment(bridge_wall_mask: &MaskClipIndex, a: Point2, b: Point2) -> bool {
@@ -2586,8 +2697,8 @@ fn split_overhang_wall_paths(
         if !matches!(
             path.role,
             ExtrusionRole::OuterWall | ExtrusionRole::InnerWall
-        ) || !path.closed
-            || path.points.len() < 3
+        ) || path.points.len() < 2
+            || (path.closed && path.points.len() < 3)
         {
             out.push(path.clone());
             continue;
@@ -2602,6 +2713,7 @@ fn split_overhang_wall_paths(
         let supported_role = path.role;
 
         let n = path.points.len();
+        let edge_count = if path.closed { n } else { n.saturating_sub(1) };
         let has_var_w = path.has_variable_width();
         let mut active_role: Option<(ExtrusionRole, f64, f64)> = None;
         let mut active_pts: Vec<Point2> = Vec::new();
@@ -2609,7 +2721,7 @@ fn split_overhang_wall_paths(
         let mut split_out: Vec<ExtrusionPath> = Vec::new();
         let mut any_overhang = false;
 
-        for i in 0..n {
+        for i in 0..edge_count {
             let (Some(&a), Some(&b)) = (path.points.get(i), path.points.get((i + 1) % n)) else {
                 continue;
             };
@@ -2756,7 +2868,8 @@ fn split_overhang_wall_paths(
             path.height_mm,
             &mut split_out,
         );
-        if split_out.len() >= 2
+        if path.closed
+            && split_out.len() >= 2
             && let (Some(first), Some(last)) = (split_out.first(), split_out.last())
             && first.role == last.role
             && (first.speed_mm_s - last.speed_mm_s).abs() <= 1e-6
@@ -2776,7 +2889,15 @@ fn split_overhang_wall_paths(
                 }
             }
         }
-        if let Some(first_sup) = split_out.iter().position(|p| p.role == supported_role)
+        anchor_bridge_wall_landings(
+            &mut split_out,
+            path.closed,
+            supported_role,
+            bridge_wall_speed,
+            bridge_flow,
+        );
+        if path.closed
+            && let Some(first_sup) = split_out.iter().position(|p| p.role == supported_role)
             && first_sup > 0
         {
             split_out.rotate_left(first_sup);
@@ -2785,6 +2906,353 @@ fn split_overhang_wall_paths(
     }
 
     Ok(out)
+}
+
+fn join_touching_open_paths(dst: &mut ExtrusionPath, addition: &ExtrusionPath, prepend: bool) {
+    let has_var = !dst.point_widths_mm.is_empty() || !addition.point_widths_mm.is_empty();
+    let expand_widths = |p: &ExtrusionPath| -> Vec<f64> {
+        if !p.point_widths_mm.is_empty() && p.point_widths_mm.len() == p.points.len() {
+            p.point_widths_mm.clone()
+        } else {
+            vec![p.width_mm; p.points.len()]
+        }
+    };
+    if prepend {
+        let mut pts = addition.points.clone();
+        if pts
+            .last()
+            .zip(dst.points.first())
+            .is_some_and(|(a, b)| a.distance_mm(*b) <= 1e-4)
+        {
+            pts.pop();
+        }
+        let add_len = pts.len();
+        pts.append(&mut dst.points);
+        dst.points = pts;
+        if has_var {
+            let mut ws = expand_widths(addition);
+            ws.truncate(add_len);
+            ws.extend(expand_widths(dst));
+            if ws.len() == dst.points.len() && !ws.is_empty() {
+                dst.width_mm = ws.iter().sum::<f64>() / (ws.len() as f64);
+                dst.point_widths_mm = ws;
+            }
+        }
+    } else {
+        let skip = usize::from(
+            dst.points
+                .last()
+                .zip(addition.points.first())
+                .is_some_and(|(a, b)| a.distance_mm(*b) <= 1e-4),
+        );
+        if has_var {
+            let mut ws = expand_widths(dst);
+            let add_ws = expand_widths(addition);
+            ws.extend(add_ws.into_iter().skip(skip));
+            dst.points
+                .extend(addition.points.iter().skip(skip).copied());
+            if ws.len() == dst.points.len() && !ws.is_empty() {
+                dst.width_mm = ws.iter().sum::<f64>() / (ws.len() as f64);
+                dst.point_widths_mm = ws;
+            }
+        } else {
+            dst.points
+                .extend(addition.points.iter().skip(skip).copied());
+        }
+    }
+}
+
+fn split_open_path_at_dist(
+    path: &ExtrusionPath,
+    dist_from_start_mm: f64,
+) -> Option<(ExtrusionPath, ExtrusionPath)> {
+    if path.closed || path.points.len() < 2 || dist_from_start_mm <= 0.0 {
+        return None;
+    }
+    let has_var =
+        !path.point_widths_mm.is_empty() && path.point_widths_mm.len() == path.points.len();
+    let mut acc = 0.0_f64;
+    for i in 0..path.points.len().saturating_sub(1) {
+        let (Some(&a), Some(&b)) = (path.points.get(i), path.points.get(i + 1)) else {
+            continue;
+        };
+        let seg_len = a.distance_mm(b);
+        if acc + seg_len + 1e-9 >= dist_from_start_mm {
+            let rem = (dist_from_start_mm - acc).clamp(0.0, seg_len);
+            let t = if seg_len > 1e-9 { rem / seg_len } else { 0.0 };
+            let split_pt = if t <= 1e-6 {
+                a
+            } else if t >= 1.0 - 1e-6 {
+                b
+            } else {
+                let (ax, ay) = a.to_mm();
+                let (bx, by) = b.to_mm();
+                Point2::from_mm(ax + t * (bx - ax), ay + t * (by - ay)).ok()?
+            };
+            let split_w = if has_var {
+                let wa = path.vertex_width_mm(i);
+                let wb = path.vertex_width_mm(i + 1);
+                wa + t * (wb - wa)
+            } else {
+                path.width_mm
+            };
+
+            let mut left_pts: Vec<Point2> = path.points.iter().take(i + 1).copied().collect();
+            let mut left_ws: Vec<f64> = if has_var {
+                path.point_widths_mm.iter().take(i + 1).copied().collect()
+            } else {
+                Vec::new()
+            };
+            if left_pts
+                .last()
+                .is_none_or(|&lp| lp.distance_mm(split_pt) > 1e-6)
+            {
+                left_pts.push(split_pt);
+                if has_var {
+                    left_ws.push(split_w);
+                }
+            }
+
+            let mut right_pts = Vec::new();
+            let mut right_ws = Vec::new();
+            if split_pt.distance_mm(b) > 1e-6 {
+                right_pts.push(split_pt);
+                if has_var {
+                    right_ws.push(split_w);
+                }
+            }
+            right_pts.extend(path.points.iter().skip(i + 1).copied());
+            if has_var {
+                right_ws.extend(path.point_widths_mm.iter().skip(i + 1).copied());
+            }
+
+            if left_pts.len() < 2 || right_pts.len() < 2 {
+                return None;
+            }
+            let make_sub = |pts: Vec<Point2>, ws: Vec<f64>| -> ExtrusionPath {
+                let mean_w = if has_var && !ws.is_empty() {
+                    ws.iter().sum::<f64>() / (ws.len() as f64)
+                } else {
+                    path.width_mm
+                };
+                ExtrusionPath {
+                    role: path.role,
+                    width_mm: mean_w,
+                    point_widths_mm: ws,
+                    height_mm: path.height_mm,
+                    speed_mm_s: path.speed_mm_s,
+                    flow_ratio: path.flow_ratio,
+                    points: pts,
+                    closed: false,
+                    object_id: path.object_id,
+                    fan_percent: path.fan_percent,
+                }
+            };
+            let left = make_sub(left_pts, left_ws);
+            let right = make_sub(right_pts, right_ws);
+            if path_length_mm(&left) < 1e-4 || path_length_mm(&right) < 1e-4 {
+                return None;
+            }
+            return Some((left, right));
+        }
+        acc += seg_len;
+    }
+    None
+}
+
+/// Absorb tiny overhang transition slivers into adjacent mid-air bridge walls and extend
+/// slow anchor lead-in / lead-out segments onto adjacent supported wall shoulders.
+fn anchor_bridge_wall_landings(
+    split_out: &mut Vec<ExtrusionPath>,
+    is_closed: bool,
+    supported_role: ExtrusionRole,
+    bridge_wall_speed: f64,
+    bridge_flow: f64,
+) {
+    if split_out.len() < 2 {
+        return;
+    }
+    let is_midair = |p: &ExtrusionPath| -> bool {
+        p.role == ExtrusionRole::OverhangWall
+            && (p.speed_mm_s - bridge_wall_speed).abs() <= 1e-5
+            && (p.flow_ratio - bridge_flow).abs() <= 1e-5
+            && path_length_mm(p) >= 2.0 * p.width_mm
+    };
+
+    // 1. Absorb tiny overhang transition slivers touching a mid-air bridge wall.
+    for _ in 0..split_out.len() {
+        let len = split_out.len();
+        let mut changed = false;
+        let mut idx = 0usize;
+        while idx < len {
+            let Some(cur) = split_out.get(idx) else {
+                break;
+            };
+            if !is_midair(cur) {
+                idx += 1;
+                continue;
+            }
+            let cur_start = cur.points.first().copied();
+            let cur_end = cur.points.last().copied();
+            let prev_idx = if idx > 0 {
+                Some(idx - 1)
+            } else if is_closed && len >= 2 {
+                Some(len - 1)
+            } else {
+                None
+            };
+            if let Some(pi) = prev_idx
+                && pi != idx
+                && let Some(prev) = split_out.get(pi)
+                && prev.role == ExtrusionRole::OverhangWall
+                && !is_midair(prev)
+                && path_length_mm(prev) <= 0.6 * cur.width_mm
+                && prev
+                    .points
+                    .last()
+                    .zip(cur_start)
+                    .is_some_and(|(a, b)| a.distance_mm(b) <= 1e-3)
+            {
+                let sliver = split_out.remove(pi);
+                let target_idx = if pi < idx { idx - 1 } else { idx };
+                if let Some(target) = split_out.get_mut(target_idx) {
+                    join_touching_open_paths(target, &sliver, true);
+                }
+                changed = true;
+                break;
+            }
+            let next_idx = if idx + 1 < len {
+                Some(idx + 1)
+            } else if is_closed && len >= 2 {
+                Some(0)
+            } else {
+                None
+            };
+            if let Some(ni) = next_idx
+                && ni != idx
+                && let Some(next) = split_out.get(ni)
+                && next.role == ExtrusionRole::OverhangWall
+                && !is_midair(next)
+                && path_length_mm(next) <= 0.6 * cur.width_mm
+                && cur_end
+                    .zip(next.points.first().copied())
+                    .is_some_and(|(a, b)| a.distance_mm(b) <= 1e-3)
+            {
+                let sliver = split_out.remove(ni);
+                let target_idx = if ni < idx { idx - 1 } else { idx };
+                if let Some(target) = split_out.get_mut(target_idx) {
+                    join_touching_open_paths(target, &sliver, false);
+                }
+                changed = true;
+                break;
+            }
+            idx += 1;
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // 2. Extend slow anchor lead-in / lead-out segments onto adjacent supported walls.
+    let len = split_out.len();
+    if len < 2 {
+        return;
+    }
+    let bridge_flags: Vec<bool> = split_out.iter().map(is_midair).collect();
+    let mut need_end_anchor = vec![false; len];
+    let mut need_start_anchor = vec![false; len];
+
+    for (bi, &is_b) in bridge_flags.iter().enumerate() {
+        if !is_b {
+            continue;
+        }
+        let Some(b_path) = split_out.get(bi) else {
+            continue;
+        };
+        let b_start = b_path.points.first().copied();
+        let b_end = b_path.points.last().copied();
+        let prev_i = if bi > 0 {
+            Some(bi - 1)
+        } else if is_closed {
+            Some(len - 1)
+        } else {
+            None
+        };
+        if let Some(pi) = prev_i
+            && pi != bi
+            && let Some(prev) = split_out.get(pi)
+            && prev.role == supported_role
+            && prev
+                .points
+                .last()
+                .zip(b_start)
+                .is_some_and(|(a, b)| a.distance_mm(b) <= 1e-3)
+            && let Some(slot) = need_end_anchor.get_mut(pi)
+        {
+            *slot = true;
+        }
+        let next_i = if bi + 1 < len {
+            Some(bi + 1)
+        } else if is_closed {
+            Some(0)
+        } else {
+            None
+        };
+        if let Some(ni) = next_i
+            && ni != bi
+            && let Some(next) = split_out.get(ni)
+            && next.role == supported_role
+            && b_end
+                .zip(next.points.first().copied())
+                .is_some_and(|(a, b)| a.distance_mm(b) <= 1e-3)
+            && let Some(slot) = need_start_anchor.get_mut(ni)
+        {
+            *slot = true;
+        }
+    }
+
+    let taken = std::mem::take(split_out);
+    let mut anchored = Vec::with_capacity(taken.len() + 4);
+    for (idx, piece) in taken.into_iter().enumerate() {
+        let trim_start = need_start_anchor.get(idx).copied().unwrap_or(false);
+        let trim_end = need_end_anchor.get(idx).copied().unwrap_or(false);
+        if (!trim_start && !trim_end) || piece.closed || piece.role != supported_role {
+            anchored.push(piece);
+            continue;
+        }
+        let total_len = path_length_mm(&piece);
+        let anchor_target = (1.5 * piece.width_mm).min(0.35 * total_len);
+        if total_len <= 0.5 * piece.width_mm || anchor_target < 0.1 * piece.width_mm {
+            anchored.push(piece);
+            continue;
+        }
+        let anchor_speed = bridge_wall_speed.min(piece.speed_mm_s);
+        let mut work = piece;
+        if trim_start
+            && let Some((mut lead_out, rest)) = split_open_path_at_dist(&work, anchor_target)
+        {
+            lead_out.role = ExtrusionRole::OverhangWall;
+            lead_out.speed_mm_s = anchor_speed;
+            anchored.push(lead_out);
+            work = rest;
+        }
+        if trim_end {
+            let rem_len = path_length_mm(&work);
+            let split_at = rem_len - anchor_target;
+            if rem_len > anchor_target + 0.1 * work.width_mm
+                && split_at >= 0.1 * work.width_mm
+                && let Some((kept, mut lead_in)) = split_open_path_at_dist(&work, split_at)
+            {
+                anchored.push(kept);
+                lead_in.role = ExtrusionRole::OverhangWall;
+                lead_in.speed_mm_s = anchor_speed;
+                anchored.push(lead_in);
+                continue;
+            }
+        }
+        anchored.push(work);
+    }
+    *split_out = anchored;
 }
 
 fn polygon_centroid(poly: &Polygon) -> (f64, f64) {
@@ -2819,6 +3287,20 @@ fn polygon_centroid(poly: &Polygon) -> (f64, f64) {
 }
 
 fn compute_bridge_angle(bridge: &ExPolygon, below: &[ExPolygon]) -> Result<f64, SliceError> {
+    let mut candidates: Vec<f64> = Vec::with_capacity(24);
+    let push_angle = |list: &mut Vec<f64>, raw: f64| {
+        if !raw.is_finite() {
+            return;
+        }
+        let a = raw.rem_euclid(PI);
+        if !list
+            .iter()
+            .any(|&x| (x - a).abs() < 0.02 || (PI - (x - a).abs()) < 0.02)
+        {
+            list.push(a);
+        }
+    };
+
     let expanded = offset(
         std::slice::from_ref(bridge),
         mm_to_nm(1.0)?,
@@ -2833,28 +3315,117 @@ fn compute_bridge_angle(bridge: &ExPolygon, below: &[ExPolygon]) -> Result<f64, 
             let dx = c1.0 - c0.0;
             let dy = c1.1 - c0.1;
             if dx.hypot(dy) > 1e-6 {
-                return Ok(dy.atan2(dx));
+                push_angle(&mut candidates, dy.atan2(dx));
+            }
+        }
+    }
+    for step in 0..12 {
+        push_angle(&mut candidates, (step as f64) * (PI / 12.0));
+    }
+    let outer_n = bridge.outer.points.len();
+    for i in 0..outer_n {
+        if let (Some(&p0), Some(&p1)) = (
+            bridge.outer.points.get(i),
+            bridge.outer.points.get((i + 1) % outer_n),
+        ) {
+            let (x0, y0) = p0.to_mm();
+            let (x1, y1) = p1.to_mm();
+            let dx = x1 - x0;
+            let dy = y1 - y0;
+            if dx.hypot(dy) > 0.25 {
+                push_angle(&mut candidates, dy.atan2(dx));
             }
         }
     }
 
-    let mut best_angle = 0.0;
-    let mut best_span = f64::INFINITY;
-    for step in 0..12 {
-        let angle = (step as f64) * (PI / 12.0);
+    let below_mask = MaskClipIndex::from_regions(below);
+    let bridge_mask = MaskClipIndex::from_regions(std::slice::from_ref(bridge));
+    let anchor_probe_mm = 0.8;
+    let probe_half = 0.5 * anchor_probe_mm;
+
+    let mut evals: Vec<(f64, f64, f64)> = Vec::with_capacity(candidates.len());
+    for angle in &candidates {
         let ca = angle.cos();
         let sa = angle.sin();
+        let nx = -sa;
+        let ny = ca;
         let mut u_min = f64::INFINITY;
         let mut u_max = f64::NEG_INFINITY;
+        let mut v_min = f64::INFINITY;
+        let mut v_max = f64::NEG_INFINITY;
         for pt in &bridge.outer.points {
             let (px, py) = pt.to_mm();
             let u = px * ca + py * sa;
+            let v = px * nx + py * ny;
             u_min = u_min.min(u);
             u_max = u_max.max(u);
+            v_min = v_min.min(v);
+            v_max = v_max.max(v);
         }
-        let span = u_max - u_min;
-        if span < best_span {
-            best_span = span;
+        let u_span = u_max - u_min;
+        let v_span = v_max - v_min;
+        if v_span <= 1e-4 {
+            evals.push((*angle, 0.0, u_span));
+            continue;
+        }
+
+        let mut anchored_end_score = 0usize;
+        let mut span_count = 0usize;
+        let mut span_len_sum = 0.0_f64;
+        for s in 1..=7 {
+            let frac = (s as f64) / 8.0;
+            let v = v_min + frac * v_span;
+            let ax = (u_min - 1.0) * ca + v * nx;
+            let ay = (u_min - 1.0) * sa + v * ny;
+            let bx = (u_max + 1.0) * ca + v * nx;
+            let by = (u_max + 1.0) * sa + v * ny;
+            let (Ok(pa), Ok(pb)) = (Point2::from_mm(ax, ay), Point2::from_mm(bx, by)) else {
+                continue;
+            };
+            for (sa_pt, sb_pt, inside) in bridge_mask.split_segment(pa, pb) {
+                if !inside {
+                    continue;
+                }
+                let span_len = sa_pt.distance_mm(sb_pt);
+                if span_len < 0.1 {
+                    continue;
+                }
+                let (sx0, sy0) = sa_pt.to_mm();
+                let (sx1, sy1) = sb_pt.to_mm();
+                span_count += 1;
+                span_len_sum += span_len;
+                let probe_start = Point2::from_mm(sx0 - probe_half * ca, sy0 - probe_half * sa);
+                let probe_end = Point2::from_mm(sx1 + probe_half * ca, sy1 + probe_half * sa);
+                if probe_start.is_ok_and(|pt| below_mask.contains_point(pt)) {
+                    anchored_end_score += 1;
+                }
+                if probe_end.is_ok_and(|pt| below_mask.contains_point(pt)) {
+                    anchored_end_score += 1;
+                }
+            }
+        }
+        let anchored_frac = if span_count > 0 {
+            (anchored_end_score as f64) / (2.0 * (span_count as f64))
+        } else {
+            0.0
+        };
+        let avg_len = if span_count > 0 {
+            span_len_sum / (span_count as f64)
+        } else {
+            u_span
+        };
+        evals.push((*angle, anchored_frac, avg_len));
+    }
+
+    let best_frac = evals
+        .iter()
+        .map(|(_, frac, _)| *frac)
+        .fold(0.0_f64, f64::max);
+    let mut best_angle = 0.0_f64;
+    let mut best_len = f64::INFINITY;
+    for &(angle, frac, avg_len) in &evals {
+        if frac + 0.05 >= best_frac && avg_len < best_len {
+            best_len = avg_len;
             best_angle = angle;
         }
     }
@@ -3504,6 +4075,143 @@ fn generate_gyroid_infill(
     Ok(paths)
 }
 
+fn apply_small_perimeter_slowdown(
+    paths: &mut [ExtrusionPath],
+    layer_idx: usize,
+    config: &PrintConfig,
+) {
+    if layer_idx == 0 || config.process.small_perimeter_threshold_mm <= 0.0 {
+        return;
+    }
+    let Some(small_speed) = config.process.small_perimeter_speed_mm_s else {
+        return;
+    };
+    let max_len = TAU * config.process.small_perimeter_threshold_mm;
+    for path in paths.iter_mut() {
+        if path.closed
+            && matches!(
+                path.role,
+                ExtrusionRole::OuterWall | ExtrusionRole::InnerWall
+            )
+            && path_length_mm(path) <= max_len + 1e-6
+        {
+            path.speed_mm_s = path.speed_mm_s.min(small_speed);
+        }
+    }
+}
+
+fn build_perimeters_for_bucket(
+    effective_regions: &[ExPolygon],
+    above_regions: &[ExPolygon],
+    layer_idx: usize,
+    layer_height_mm: f64,
+    params: &EffectiveLayerParams,
+    base_cfg: &PrintConfig,
+    bridge_support_below: Option<&[ExPolygon]>,
+) -> Result<(Vec<ExtrusionPath>, Vec<ExPolygon>), SliceError> {
+    let one_wall_top = layer_idx > 0
+        && base_cfg.process.only_one_wall_top
+        && params.top_shell_layers > 0
+        && params.wall_loops > 1
+        && !effective_regions.is_empty();
+    let need_top_override = one_wall_top && above_regions.is_empty();
+    let params_differ = params.wall_loops != base_cfg.process.wall_loops
+        || (params.outer_wall_speed_mm_s - base_cfg.process.outer_wall_speed_mm_s).abs() > 1e-9
+        || (params.inner_wall_speed_mm_s - base_cfg.process.inner_wall_speed_mm_s).abs() > 1e-9;
+
+    let layer_cfg = if params_differ || need_top_override {
+        let mut adjusted = params.clone();
+        if need_top_override {
+            adjusted.wall_loops = 1;
+        }
+        Some(adjusted.to_layer_config(base_cfg))
+    } else {
+        None
+    };
+    let cfg_ref = layer_cfg.as_ref().unwrap_or(base_cfg);
+
+    let (mut walls, mut infill_area) = build_perimeters(
+        effective_regions,
+        layer_idx,
+        layer_height_mm,
+        cfg_ref,
+        bridge_support_below,
+    )?;
+    apply_small_perimeter_slowdown(&mut walls, layer_idx, cfg_ref);
+
+    if one_wall_top && !above_regions.is_empty() {
+        let exposed_top = difference(effective_regions, above_regions)?;
+        if !exposed_top.is_empty() {
+            let join = JoinType::Miter { limit: 2.0 };
+            let keep_inner_polys = offset(above_regions, mm_to_nm(0.02)?, join)?;
+            let keep_inner_mask = MaskClipIndex::from_regions(&keep_inner_polys);
+            let min_inner = 0.25 * cfg_ref.process.inner_wall_width_mm;
+            let min_gap = 0.25 * cfg_ref.process.gap_fill_min_width_mm;
+            let mut filtered_walls = Vec::with_capacity(walls.len());
+            for w in walls {
+                match w.role {
+                    ExtrusionRole::InnerWall => {
+                        if w.closed {
+                            filtered_walls.extend(clip_closed_path_to_support(
+                                w,
+                                &keep_inner_mask,
+                                min_inner,
+                            ));
+                        } else {
+                            filtered_walls.extend(clip_open_path_to_support(
+                                w,
+                                &keep_inner_mask,
+                                min_inner,
+                            ));
+                        }
+                    }
+                    ExtrusionRole::GapFill => {
+                        if w.closed {
+                            filtered_walls.extend(clip_closed_path_to_support(
+                                w,
+                                &keep_inner_mask,
+                                min_gap,
+                            ));
+                        } else {
+                            filtered_walls.extend(clip_open_path_to_support(
+                                w,
+                                &keep_inner_mask,
+                                min_gap,
+                            ));
+                        }
+                    }
+                    _ => filtered_walls.push(w),
+                }
+            }
+            walls = filtered_walls;
+
+            let outer_w = cfg_ref.process.outer_wall_width_mm;
+            let ring0_interior = offset(effective_regions, -mm_to_nm(outer_w)?, join)?;
+            if !ring0_interior.is_empty() {
+                let infill_overlap = cfg_ref.process.infill_wall_overlap_ratio
+                    * cfg_ref.process.solid_infill_width_mm;
+                let ring0_fill = offset(&ring0_interior, mm_to_nm(infill_overlap)?, join)?;
+                let shelf_raw = difference(&ring0_fill, above_regions)?;
+                if !shelf_raw.is_empty() {
+                    let shelf_expanded = if infill_overlap.abs() > 1e-6 {
+                        offset(&shelf_raw, mm_to_nm(infill_overlap)?, join)?
+                    } else {
+                        shelf_raw
+                    };
+                    let shelf_fill = intersection(&shelf_expanded, &ring0_fill)?;
+                    if !shelf_fill.is_empty() {
+                        let mut combined = infill_area;
+                        combined.extend(shelf_fill);
+                        infill_area = union_if_multi(combined)?;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((walls, infill_area))
+}
+
 fn build_perimeters(
     regions: &[ExPolygon],
     layer_idx: usize,
@@ -3862,21 +4570,23 @@ fn poly_contains_any_sample(
     false
 }
 
-fn clip_closed_path_to_support(
+fn clip_path_to_support_impl(
     path: ExtrusionPath,
     support_mask: &MaskClipIndex,
     min_len_mm: f64,
+    is_closed: bool,
 ) -> Vec<ExtrusionPath> {
     let n = path.points.len();
-    if n < 3 || !path.closed {
+    if n < 2 || (is_closed && (n < 3 || !path.closed)) {
         return vec![path];
     }
+    let edge_count = if is_closed { n } else { n.saturating_sub(1) };
     let has_var_w = path.has_variable_width();
     let mut chains: Vec<Vec<(Point2, f64)>> = Vec::new();
     let mut cur_chain: Vec<(Point2, f64)> = Vec::new();
     let mut any_clipped = false;
 
-    for i in 0..n {
+    for i in 0..edge_count {
         let (Some(&a), Some(&b)) = (path.points.get(i), path.points.get((i + 1) % n)) else {
             continue;
         };
@@ -3941,7 +4651,8 @@ fn clip_closed_path_to_support(
     if cur_chain.len() >= 2 {
         chains.push(cur_chain);
     }
-    if chains.len() >= 2
+    if is_closed
+        && chains.len() >= 2
         && let (Some(first_start), Some(last_end)) = (
             chains.first().and_then(|c| c.first()).map(|(p, _)| *p),
             chains.last().and_then(|c| c.last()).map(|(p, _)| *p),
@@ -3990,6 +4701,22 @@ fn clip_closed_path_to_support(
         });
     }
     out
+}
+
+fn clip_closed_path_to_support(
+    path: ExtrusionPath,
+    support_mask: &MaskClipIndex,
+    min_len_mm: f64,
+) -> Vec<ExtrusionPath> {
+    clip_path_to_support_impl(path, support_mask, min_len_mm, true)
+}
+
+fn clip_open_path_to_support(
+    path: ExtrusionPath,
+    support_mask: &MaskClipIndex,
+    min_len_mm: f64,
+) -> Vec<ExtrusionPath> {
+    clip_path_to_support_impl(path, support_mask, min_len_mm, false)
 }
 
 pub(crate) fn group_and_order_perimeter_paths(
@@ -9557,5 +10284,315 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn small_perimeter_slowdown_slows_holes_without_slowing_outer_box() {
+        let p = |x, y| Point2::from_mm(x, y).unwrap();
+        let rect = |x0, y0, x1, y1| Polygon::new(vec![p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y1)]);
+        let outer = rect(60.0, 60.0, 140.0, 140.0);
+        // 4mm x 4mm small square hole: perimeter = 16 mm < TAU * 6.5 (~40.84 mm)
+        let small_hole = rect(98.0, 98.0, 102.0, 102.0);
+        let raw_layers: Vec<RawSliceLayer> = (0..3)
+            .map(|idx| RawSliceLayer {
+                plane: layercraft_mesh::LayerPlane {
+                    index: idx,
+                    z_top_mm: (idx as f64 + 1.0) * 0.2,
+                    z_slice_mm: (idx as f64 + 0.5) * 0.2,
+                    height_mm: 0.2,
+                },
+                regions: vec![ExPolygon::new(outer.clone(), vec![small_hole.clone()])],
+            })
+            .collect();
+
+        for wall_gen in [WallGenerator::Classic, WallGenerator::Arachne] {
+            let mut cfg = PrintConfig::default();
+            cfg.process.wall_generator = wall_gen;
+            cfg.process.wall_loops = 2;
+            cfg.process.outer_wall_speed_mm_s = 120.0;
+            cfg.process.inner_wall_speed_mm_s = 180.0;
+            cfg.filament.max_volumetric_speed_mm3_s = 30.0;
+            cfg.filament.slow_down_layer_time_s = 0.0;
+            cfg.process.small_perimeter_threshold_mm = 6.5;
+            cfg.process.small_perimeter_speed_mm_s = Some(35.0);
+
+            let plate = slice_from_raw_layers(&raw_layers, &cfg).unwrap();
+            let layer1 = &plate.layers[1];
+            let hole_walls: Vec<&ExtrusionPath> = layer1
+                .paths
+                .iter()
+                .filter(|pt| {
+                    pt.closed
+                        && matches!(pt.role, ExtrusionRole::OuterWall | ExtrusionRole::InnerWall)
+                        && pt.points.iter().all(|q| {
+                            let (x, y) = q.to_mm();
+                            x > 85.0 && x < 115.0 && y > 85.0 && y < 115.0
+                        })
+                })
+                .collect();
+            let outer_walls: Vec<&ExtrusionPath> = layer1
+                .paths
+                .iter()
+                .filter(|pt| {
+                    pt.closed
+                        && pt.role == ExtrusionRole::OuterWall
+                        && pt.points.iter().any(|q| q.to_mm().0 < 70.0)
+                })
+                .collect();
+
+            assert!(!hole_walls.is_empty(), "{wall_gen:?}: missing hole walls");
+            assert!(
+                !outer_walls.is_empty(),
+                "{wall_gen:?}: missing outer box walls"
+            );
+            for hw in &hole_walls {
+                assert!(
+                    hw.speed_mm_s <= 35.0 + 1e-6,
+                    "{wall_gen:?}: expected hole wall <= 35 mm/s, got {}",
+                    hw.speed_mm_s
+                );
+            }
+            for ow in &outer_walls {
+                assert!(
+                    ow.speed_mm_s >= 119.0,
+                    "{wall_gen:?}: expected large outer wall ~120 mm/s, got {}",
+                    ow.speed_mm_s
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_one_wall_top_keeps_single_wall_on_top_and_preserves_rising_wall_loops() {
+        let p = |x, y| Point2::from_mm(x, y).unwrap();
+        let rect = |x0, y0, x1, y1| Polygon::new(vec![p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y1)]);
+        let wide = ExPolygon::new(rect(60.0, 60.0, 110.0, 110.0), Vec::new());
+        let narrow = ExPolygon::new(rect(60.0, 60.0, 80.0, 110.0), Vec::new());
+        let mut raw_layers = Vec::new();
+        for idx in 0..8 {
+            let regions = if idx < 4 {
+                vec![wide.clone()]
+            } else {
+                vec![narrow.clone()]
+            };
+            raw_layers.push(RawSliceLayer {
+                plane: layercraft_mesh::LayerPlane {
+                    index: idx,
+                    z_top_mm: (idx as f64 + 1.0) * 0.2,
+                    z_slice_mm: (idx as f64 + 0.5) * 0.2,
+                    height_mm: 0.2,
+                },
+                regions,
+            });
+        }
+
+        let mut cfg = PrintConfig::default();
+        cfg.process.wall_loops = 3;
+        cfg.process.top_shell_layers = 2;
+        cfg.process.only_one_wall_top = true;
+        cfg.process.detect_overhangs = false;
+        cfg.process.detect_bridges = false;
+
+        let plate = slice_from_raw_layers(&raw_layers, &cfg).unwrap();
+
+        // Topmost layer (layer 7) must have OuterWall only and zero InnerWall paths.
+        let top_layer = plate.layers.last().unwrap();
+        assert!(
+            top_layer
+                .paths
+                .iter()
+                .any(|pt| pt.role == ExtrusionRole::OuterWall)
+        );
+        assert!(
+            !top_layer
+                .paths
+                .iter()
+                .any(|pt| pt.role == ExtrusionRole::InnerWall),
+            "expected zero InnerWall on topmost layer with only_one_wall_top"
+        );
+
+        // Stepped shelf layer (layer 3) must keep OuterWall across full width, have zero InnerWall
+        // over the right-hand exposed top shelf (X > 82), and keep InnerWall under rising block (X < 79).
+        let shelf_layer = &plate.layers[3];
+        assert!(
+            !shelf_layer
+                .paths
+                .iter()
+                .filter(|pt| pt.role == ExtrusionRole::InnerWall)
+                .any(|pt| pt.points.iter().any(|q| q.to_mm().0 > 82.0)),
+            "expected InnerWall removed on exposed intermediate shelf (X > 82)"
+        );
+        assert!(
+            shelf_layer
+                .paths
+                .iter()
+                .filter(|pt| pt.role == ExtrusionRole::InnerWall)
+                .any(|pt| pt.points.iter().all(|q| q.to_mm().0 <= 81.0)),
+            "expected InnerWall preserved under rising vertical section"
+        );
+        // Exposed top surface skin must extend over the right shelf (X > 85) with no missing gap.
+        assert!(
+            shelf_layer
+                .paths
+                .iter()
+                .filter(|pt| pt.role == ExtrusionRole::TopSurface)
+                .any(|pt| pt.points.iter().any(|q| q.to_mm().0 > 105.0)),
+            "expected TopSurface skin to reach close to the right OuterWall"
+        );
+    }
+
+    #[test]
+    fn hull_line_smoothing_ramps_outer_wall_speed_and_fan_across_floor_to_wall_transition() {
+        // Large floor slab (layers 0..=4) transitioning abruptly to a tiny thin turret (layers 5..=14).
+        let p = |x, y| Point2::from_mm(x, y).unwrap();
+        let rect = |x0, y0, x1, y1| Polygon::new(vec![p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y1)]);
+        let large_floor = ExPolygon::new(rect(40.0, 40.0, 160.0, 160.0), Vec::new());
+        let thin_tower = ExPolygon::new(rect(95.0, 95.0, 105.0, 105.0), Vec::new());
+
+        let raw_layers: Vec<RawSliceLayer> = (0..15)
+            .map(|idx| RawSliceLayer {
+                plane: layercraft_mesh::LayerPlane {
+                    index: idx,
+                    z_top_mm: (idx as f64 + 1.0) * 0.2,
+                    z_slice_mm: (idx as f64 + 0.5) * 0.2,
+                    height_mm: 0.2,
+                },
+                regions: vec![if idx < 5 {
+                    large_floor.clone()
+                } else {
+                    thin_tower.clone()
+                }],
+            })
+            .collect();
+
+        let mut base = PrintConfig::default();
+        base.process.outer_wall_speed_mm_s = 120.0;
+        base.process.inner_wall_speed_mm_s = 150.0;
+        base.process.infill_speed_mm_s = 150.0;
+        base.process.detect_overhangs = false;
+        base.process.detect_bridges = false;
+        base.filament.max_volumetric_speed_mm3_s = 30.0;
+        base.filament.fan_min_percent = 30;
+        base.filament.fan_max_percent = 100;
+        base.filament.disable_fan_first_layers = 1;
+        base.filament.full_fan_speed_layer = 1;
+        base.filament.slow_down_layer_time_s = 8.0;
+        base.filament.slow_down_min_speed_mm_s = 20.0;
+
+        let mut unsmooth_cfg = base.clone();
+        unsmooth_cfg.process.outer_wall_speed_smoothing = false;
+        let unsmooth = slice_from_raw_layers(&raw_layers, &unsmooth_cfg).unwrap();
+
+        let mut smooth_cfg = base;
+        smooth_cfg.process.outer_wall_speed_smoothing = true;
+        smooth_cfg.process.outer_wall_max_speed_step_mm_s = 15.0;
+        let smooth = slice_from_raw_layers(&raw_layers, &smooth_cfg).unwrap();
+
+        let outer_max_speed = |layer: &SlicedLayer| -> f64 {
+            layer
+                .paths
+                .iter()
+                .filter(|pt| pt.role == ExtrusionRole::OuterWall)
+                .map(|pt| pt.speed_mm_s)
+                .fold(0.0_f64, f64::max)
+        };
+
+        // Without smoothing, floor layer 4 jumps steeply down to thin tower layer 5.
+        let un_l4 = outer_max_speed(&unsmooth.layers[4]);
+        let un_l5 = outer_max_speed(&unsmooth.layers[5]);
+        assert!(
+            un_l4 - un_l5 > 40.0,
+            "expected raw speed cliff: {un_l4} -> {un_l5}"
+        );
+
+        // With smoothing, every adjacent layer delta (1..n) is <= max_step and fan is <= 10%.
+        for pair in smooth.layers[1..].windows(2) {
+            let s0 = outer_max_speed(&pair[0]);
+            let s1 = outer_max_speed(&pair[1]);
+            assert!(
+                (s0 - s1).abs() <= 15.0 + 1e-4,
+                "outer wall speed step too large between layer {} ({s0}) and {} ({s1})",
+                pair[0].index,
+                pair[1].index
+            );
+            let f0 = pair[0].fan_percent as i32;
+            let f1 = pair[1].fan_percent as i32;
+            assert!(
+                (f0 - f1).abs() <= 10,
+                "fan step too large between layer {} ({f0}%) and {} ({f1}%)",
+                pair[0].index,
+                pair[1].index
+            );
+        }
+        // Floor layer immediately below step slows smoothly downward (never speeds up).
+        assert!(outer_max_speed(&smooth.layers[4]) < un_l4);
+        assert!(smooth.layers[4].fan_percent > unsmooth.layers[4].fan_percent);
+    }
+
+    #[test]
+    fn cutout_bridge_anchors_wall_landing_and_picks_anchored_bridge_angle() {
+        // Vertical wall along Y = 80..84 with a 10mm cutout in X = 95..105 bridged across top layers.
+        let p = |x, y| Point2::from_mm(x, y).unwrap();
+        let rect = |x0, y0, x1, y1| Polygon::new(vec![p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y1)]);
+        let pillar_l = ExPolygon::new(rect(80.0, 80.0, 95.0, 84.0), Vec::new());
+        let pillar_r = ExPolygon::new(rect(105.0, 80.0, 120.0, 84.0), Vec::new());
+        let bridged_top = ExPolygon::new(rect(80.0, 80.0, 120.0, 84.0), Vec::new());
+
+        let raw_layers: Vec<RawSliceLayer> = (0..6)
+            .map(|idx| RawSliceLayer {
+                plane: layercraft_mesh::LayerPlane {
+                    index: idx,
+                    z_top_mm: (idx as f64 + 1.0) * 0.2,
+                    z_slice_mm: (idx as f64 + 0.5) * 0.2,
+                    height_mm: 0.2,
+                },
+                regions: if idx < 4 {
+                    vec![pillar_l.clone(), pillar_r.clone()]
+                } else {
+                    vec![bridged_top.clone()]
+                },
+            })
+            .collect();
+
+        let mut cfg = PrintConfig::default();
+        cfg.process.wall_loops = 2;
+        cfg.process.detect_bridges = true;
+        cfg.process.detect_overhangs = true;
+        cfg.process.outer_wall_speed_mm_s = 120.0;
+        cfg.process.bridge_speed_mm_s = 30.0;
+        cfg.process.overhang_speed_mm_s = 25.0;
+
+        let plate = slice_from_raw_layers(&raw_layers, &cfg).unwrap();
+        let bridge_layer = &plate.layers[4];
+
+        // Slow anchor segments (OverhangWall at nominal flow, <= bridge speed) must cover
+        // at least 0.5mm into the supported shoulder around X = 95 and X = 105.
+        let anchor_shoulders: Vec<&ExtrusionPath> = bridge_layer
+            .paths
+            .iter()
+            .filter(|pt| {
+                pt.role == ExtrusionRole::OverhangWall
+                    && (pt.flow_ratio - 1.0).abs() <= 1e-4
+                    && pt.speed_mm_s <= cfg.process.bridge_speed_mm_s + 1e-6
+                    && pt.points.iter().any(|q| {
+                        let x = q.to_mm().0;
+                        x <= 94.6 || x >= 105.4
+                    })
+            })
+            .collect();
+        assert!(
+            !anchor_shoulders.is_empty(),
+            "expected slow nominal-flow anchor shoulder segments extending onto pillars"
+        );
+
+        // Bridge angle on the cutout patch must span X (around 0 rad mod PI, anchored on both pillars),
+        // rather than short-spanning Y (PI/2) from air to air.
+        let bridge_region = ExPolygon::new(rect(95.0, 80.5, 105.0, 83.5), Vec::new());
+        let angle = compute_bridge_angle(&bridge_region, &[pillar_l, pillar_r]).unwrap();
+        let dist_from_x = angle.sin().abs();
+        assert!(
+            dist_from_x < 0.25,
+            "expected X-spanning anchored bridge angle, got {angle} rad (|sin|={dist_from_x})"
+        );
     }
 }

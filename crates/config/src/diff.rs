@@ -229,6 +229,11 @@ fn human_label_for_path(path: &str) -> String {
         "process.overhang_1_4_speed_mm_s" => return "Overhang 10-25% speed".to_owned(),
         "process.overhang_2_4_speed_mm_s" => return "Overhang 25-50% speed".to_owned(),
         "process.overhang_4_4_speed_mm_s" => return "Overhang 75-100% speed".to_owned(),
+        "process.small_perimeter_threshold_mm" => return "Small perimeter radius".to_owned(),
+        "process.small_perimeter_speed_mm_s" => return "Small perimeter speed".to_owned(),
+        "process.only_one_wall_top" => return "One wall on top".to_owned(),
+        "process.outer_wall_speed_smoothing" => return "Smooth wall transitions".to_owned(),
+        "process.outer_wall_max_speed_step_mm_s" => return "Max wall speed step".to_owned(),
         _ => {}
     }
 

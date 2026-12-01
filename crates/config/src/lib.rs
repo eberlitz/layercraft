@@ -716,6 +716,10 @@ fn default_reduce_infill_retraction_max_distance_mm() -> f64 {
     8.0
 }
 
+fn default_outer_wall_max_speed_step_mm_s() -> f64 {
+    15.0
+}
+
 /// Slicing process parameters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -797,6 +801,12 @@ pub struct ProcessConfig {
     pub overhang_1_4_speed_mm_s: Option<f64>,
     pub overhang_2_4_speed_mm_s: Option<f64>,
     pub overhang_4_4_speed_mm_s: Option<f64>,
+    pub small_perimeter_threshold_mm: f64,
+    pub small_perimeter_speed_mm_s: Option<f64>,
+    pub only_one_wall_top: bool,
+    pub outer_wall_speed_smoothing: bool,
+    #[serde(default = "default_outer_wall_max_speed_step_mm_s")]
+    pub outer_wall_max_speed_step_mm_s: f64,
     pub z_events: Vec<LayerZEvent>,
 }
 
@@ -1115,6 +1125,11 @@ impl Default for ProcessConfig {
             overhang_1_4_speed_mm_s: None,
             overhang_2_4_speed_mm_s: None,
             overhang_4_4_speed_mm_s: None,
+            small_perimeter_threshold_mm: 0.0,
+            small_perimeter_speed_mm_s: None,
+            only_one_wall_top: false,
+            outer_wall_speed_smoothing: false,
+            outer_wall_max_speed_step_mm_s: default_outer_wall_max_speed_step_mm_s(),
             z_events: Vec::new(),
         }
     }
@@ -1466,6 +1481,17 @@ impl PrintConfig {
         check_pos(
             "process.overhang_speed_mm_s",
             self.process.overhang_speed_mm_s,
+        )?;
+        check_non_neg(
+            "process.small_perimeter_threshold_mm",
+            self.process.small_perimeter_threshold_mm,
+        )?;
+        if let Some(v) = self.process.small_perimeter_speed_mm_s {
+            check_pos("process.small_perimeter_speed_mm_s", v)?;
+        }
+        check_pos(
+            "process.outer_wall_max_speed_step_mm_s",
+            self.process.outer_wall_max_speed_step_mm_s,
         )?;
         let sup = &self.process.support;
         for (field, val, min, max) in [
@@ -2486,6 +2512,9 @@ mod tests {
             |p: &mut ProcessConfig| p.raft_contact_z_distance_mm = 1.5,
             |p: &mut ProcessConfig| p.raft_first_layer_density = 0.1,
             |p: &mut ProcessConfig| p.brim_object_gap_mm = f64::NAN,
+            |p: &mut ProcessConfig| p.small_perimeter_threshold_mm = -0.1,
+            |p: &mut ProcessConfig| p.small_perimeter_speed_mm_s = Some(0.0),
+            |p: &mut ProcessConfig| p.outer_wall_max_speed_step_mm_s = 0.0,
         ] {
             let mut bad = PrintConfig::default();
             mutate(&mut bad.process);

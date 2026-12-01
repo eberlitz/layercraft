@@ -6128,4 +6128,105 @@ mod tests {
             "expected default 8mm cap to add retractions for long infill jumps: default_cap={default_cap_ret}, unbounded={unbounded_ret}"
         );
     }
+
+    #[test]
+    fn print_quality_v3_enclosure_cutout_and_holes_emit_clean_gcode() {
+        let mut cfg = PrintConfig::default();
+        cfg.process.layer_height_mm = 0.2;
+        cfg.process.first_layer_height_mm = 0.2;
+        cfg.process.wall_loops = 2;
+        cfg.process.top_shell_layers = 2;
+        cfg.process.bottom_shell_layers = 2;
+        cfg.process.outer_wall_speed_mm_s = 120.0;
+        cfg.process.inner_wall_speed_mm_s = 160.0;
+        cfg.process.infill_speed_mm_s = 160.0;
+        cfg.process.bridge_speed_mm_s = 30.0;
+        cfg.process.overhang_speed_mm_s = 25.0;
+        cfg.process.small_perimeter_threshold_mm = 6.5;
+        cfg.process.small_perimeter_speed_mm_s = Some(35.0);
+        cfg.process.only_one_wall_top = true;
+        cfg.process.outer_wall_speed_smoothing = true;
+        cfg.process.outer_wall_max_speed_step_mm_s = 15.0;
+        cfg.filament.max_volumetric_speed_mm3_s = 24.0;
+        cfg.filament.fan_min_percent = 30;
+        cfg.filament.fan_max_percent = 100;
+        cfg.filament.bridge_fan_percent = 100;
+        cfg.filament.slow_down_layer_time_s = 6.0;
+        cfg.filament.slow_down_min_speed_mm_s = 20.0;
+
+        // Build a stepped base slab + bridged cutout arch + small 4x4mm tower.
+        let mut slab = make_box(40.0, 40.0, 0.8);
+        slab.translate(60.0, 60.0, 0.0).unwrap();
+        let mut pillar_l = make_box(6.0, 5.0, 1.0);
+        pillar_l.translate(60.0, 60.0, 0.8).unwrap();
+        let mut pillar_r = make_box(6.0, 5.0, 1.0);
+        pillar_r.translate(76.0, 60.0, 0.8).unwrap();
+        let mut cap = make_box(22.0, 5.0, 0.6);
+        cap.translate(60.0, 60.0, 1.8).unwrap();
+        let mut small_tower = make_box(4.0, 4.0, 2.2);
+        small_tower.translate(120.0, 80.0, 0.0).unwrap();
+        let mesh = TriangleMesh::merge(&[slab, pillar_l, pillar_r, cap, small_tower]).unwrap();
+
+        let plate = layercraft_slice::slice_prepared_mesh(&mesh, &cfg).unwrap();
+        let out = emit_gcode(&plate, &cfg).unwrap();
+        let (rep, _) = evaluate_gcode(
+            &out.gcode,
+            cfg.filament.diameter_mm,
+            cfg.machine.bed_width_mm,
+            cfg.machine.bed_depth_mm,
+        )
+        .unwrap();
+        assert!(rep.safety.is_clean(), "{:?}", rep.safety);
+
+        // Verify small-perimeter wall extrusion moves on the 4x4 tower (120..124, 80..84) at Z >= 0.4
+        // stay <= 35 mm/s (F2100).
+        let mut cur_z = 0.0_f64;
+        let mut is_wall = false;
+        let tower_feeds: Vec<f64> = out
+            .gcode
+            .lines()
+            .filter_map(|line| {
+                if let Some(ty) = line.strip_prefix(";TYPE:") {
+                    let ty = ty.trim();
+                    is_wall = ty == "Outer wall" || ty == "Inner wall";
+                    return None;
+                }
+                let mut x = None;
+                let mut y = None;
+                let mut f = None;
+                for tok in line.split_whitespace() {
+                    if let Some(v) = tok.strip_prefix('Z')
+                        && let Ok(zv) = v.parse::<f64>()
+                    {
+                        cur_z = zv;
+                    } else if let Some(v) = tok.strip_prefix('X') {
+                        x = v.parse::<f64>().ok();
+                    } else if let Some(v) = tok.strip_prefix('Y') {
+                        y = v.parse::<f64>().ok();
+                    } else if let Some(v) = tok.strip_prefix('F') {
+                        f = v.parse::<f64>().ok();
+                    }
+                }
+                if !is_wall || !line.starts_with("G1 ") || !line.contains(" E") || cur_z < 0.35 {
+                    return None;
+                }
+                if let (Some(xv), Some(yv), Some(fv)) = (x, y, f)
+                    && (119.5..=124.5).contains(&xv)
+                    && (79.5..=84.5).contains(&yv)
+                {
+                    return Some(fv);
+                }
+                None
+            })
+            .collect();
+        assert!(!tower_feeds.is_empty());
+        assert!(
+            tower_feeds.iter().all(|&f| f <= 35.0 * 60.0 + 5.0),
+            "expected small-tower wall feedrates <= 2100 mm/min, got {:?}",
+            tower_feeds
+        );
+
+        // Verify Bridge/OverhangWall emit boosted fan M106 S255 around cutout bridge.
+        assert!(out.gcode.contains("M106 S255"));
+    }
 }
