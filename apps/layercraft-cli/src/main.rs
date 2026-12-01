@@ -767,6 +767,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     }],
                     plates: Vec::new(),
                     project_json: None,
+                    project_settings_json: None,
                 };
                 write_3mf_document_bytes(&doc).map_err(|e| e.to_string())?
             } else {

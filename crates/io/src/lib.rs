@@ -417,6 +417,7 @@ pub struct ThreeMfExportDocument {
     pub build_items: Vec<ThreeMfBuildItem>,
     pub plates: Vec<ThreeMfExportPlate>,
     pub project_json: Option<String>,
+    pub project_settings_json: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1581,10 +1582,12 @@ fn quant_vertex_key(p: Point3) -> Result<(i64, i64, i64), IoError> {
 }
 
 fn deterministic_3mf_uuid(kind: u32, id: u32, sub: u32) -> String {
+    let id_lo = id & 0xffff;
     let hi_mid = id & 0x0fff;
     let clock = sub & 0x0fff;
-    let node = (u64::from(kind) << 32) | (u64::from(id) << 16) | u64::from(sub & 0xffff);
-    format!("{kind:08x}-{id:04x}-4{hi_mid:03x}-8{clock:03x}-{node:012x}")
+    let node =
+        (u64::from(kind & 0xffff) << 32) | (u64::from(id_lo) << 16) | u64::from(sub & 0xffff);
+    format!("{kind:08x}-{id_lo:04x}-4{hi_mid:03x}-8{clock:03x}-{node:012x}")
 }
 
 fn write_mesh_xml(out: &mut String, mesh: &TriangleMesh) -> Result<(), IoError> {
@@ -1635,7 +1638,7 @@ pub fn write_3mf_document_bytes(doc: &ThreeMfExportDocument) -> Result<Vec<u8>, 
     let mut zip = ZipWriter::new(cursor);
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
-    let content_types = if doc.plates.is_empty() {
+    let content_types = if doc.plates.is_empty() && doc.project_settings_json.is_none() {
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
@@ -1680,6 +1683,15 @@ pub fn write_3mf_document_bytes(doc: &ThreeMfExportDocument) -> Result<Vec<u8>, 
          \x20 <resources>\n",
     );
 
+    let max_res_id = doc.resources.iter().map(|r| r.id).max().unwrap_or(0);
+    let mut part_ids: HashMap<u32, u32> = HashMap::with_capacity(doc.resources.len());
+    let mut next_part_id = max_res_id.saturating_add(1);
+    for res in &doc.resources {
+        let part_id = next_part_id;
+        next_part_id = next_part_id.saturating_add(1);
+        part_ids.insert(res.id, part_id);
+    }
+
     for (idx, res) in doc.resources.iter().enumerate() {
         let obj_type = if res.object_type.trim().is_empty() {
             "model"
@@ -1690,15 +1702,20 @@ pub fn write_3mf_document_bytes(doc: &ThreeMfExportDocument) -> Result<Vec<u8>, 
         let escaped_name = xml_escape(&res.name);
         let part_path = format!("3D/Objects/object_{}.model", res.id);
         let rel_target = format!("/{part_path}");
+        let part_id = part_ids
+            .get(&res.id)
+            .copied()
+            .unwrap_or_else(|| res.id.saturating_add(1));
+        let part_uuid = deterministic_3mf_uuid(0x4c43_0004, part_id, res.id);
 
         let mut part_xml = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-             <model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\" xmlns:p=\"http://schemas.microsoft.com/3dmanufacturing/production/2015/06\">\n\
+             <model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\" xmlns:p=\"http://schemas.microsoft.com/3dmanufacturing/production/2015/06\" requiredextensions=\"p\">\n\
              \x20 <resources>\n\
-             \x20   <object id=\"1\" type=\"{escaped_type}\">\n"
+             \x20   <object id=\"{part_id}\" p:UUID=\"{part_uuid}\" type=\"{escaped_type}\">\n"
         );
         write_mesh_xml(&mut part_xml, &res.mesh)?;
-        part_xml.push_str("    </object>\n  </resources>\n</model>\n");
+        part_xml.push_str("    </object>\n  </resources>\n  <build/>\n</model>\n");
 
         zip.start_file(&part_path, opts)
             .map_err(|e| IoError::Malformed3mf(format!("zip write error: {e}")))?;
@@ -1728,7 +1745,7 @@ pub fn write_3mf_document_bytes(doc: &ThreeMfExportDocument) -> Result<Vec<u8>, 
         }
         let _ = writeln!(
             model_xml,
-            "      <components>\n        <component p:path=\"{rel_target}\" objectid=\"1\" p:UUID=\"{comp_uuid}\" transform=\"1 0 0 0 1 0 0 0 1 0 0 0\"/>\n      </components>\n    </object>"
+            "      <components>\n        <component p:path=\"{rel_target}\" objectid=\"{part_id}\" p:UUID=\"{comp_uuid}\" transform=\"1 0 0 0 1 0 0 0 1 0 0 0\"/>\n      </components>\n    </object>"
         );
     }
 
@@ -1775,6 +1792,13 @@ pub fn write_3mf_document_bytes(doc: &ThreeMfExportDocument) -> Result<Vec<u8>, 
             .map_err(|e| IoError::Malformed3mf(format!("zip write error: {e}")))?;
     }
 
+    if let Some(project_settings_json) = &doc.project_settings_json {
+        zip.start_file(PROJECT_SETTINGS_PATH, opts)
+            .map_err(|e| IoError::Malformed3mf(format!("zip write error: {e}")))?;
+        zip.write_all(project_settings_json.as_bytes())
+            .map_err(|e| IoError::Malformed3mf(format!("zip write error: {e}")))?;
+    }
+
     if !doc.plates.is_empty() {
         let buildable_ids: std::collections::HashSet<u32> =
             doc.build_items.iter().map(|b| b.object_id).collect();
@@ -1784,6 +1808,10 @@ pub fn write_3mf_document_bytes(doc: &ThreeMfExportDocument) -> Result<Vec<u8>, 
             if !buildable_ids.contains(&res.id) {
                 continue;
             }
+            let part_id = part_ids
+                .get(&res.id)
+                .copied()
+                .unwrap_or_else(|| res.id.saturating_add(1));
             let trimmed = res.name.trim();
             let display_name = if trimmed.is_empty() {
                 format!("Object {}", res.id)
@@ -1796,7 +1824,7 @@ pub fn write_3mf_document_bytes(doc: &ThreeMfExportDocument) -> Result<Vec<u8>, 
                 "  <object id=\"{}\">\n\
                  \x20   <metadata key=\"name\" value=\"{escaped}\"/>\n\
                  \x20   <metadata key=\"extruder\" value=\"1\"/>\n\
-                 \x20   <part id=\"1\" subtype=\"normal_part\">\n\
+                 \x20   <part id=\"{part_id}\" subtype=\"normal_part\">\n\
                  \x20     <metadata key=\"name\" value=\"{escaped}\"/>\n\
                  \x20     <metadata key=\"matrix\" value=\"1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1\"/>\n\
                  \x20   </part>\n\
@@ -2139,6 +2167,7 @@ mod tests {
             ],
             plates: Vec::new(),
             project_json: Some("{\"format_version\":1}".to_owned()),
+            project_settings_json: None,
         };
 
         let bytes = write_3mf_document_bytes(&doc_out).unwrap();
@@ -2294,6 +2323,7 @@ mod tests {
                 },
             ],
             project_json: None,
+            project_settings_json: None,
         };
         let re_bytes = write_3mf_document_bytes(&export).unwrap();
         let re_doc = read_3mf_document_bytes(&re_bytes).unwrap();
@@ -2420,6 +2450,9 @@ mod tests {
                 },
             ],
             project_json: Some("{\"format_version\":1}".to_owned()),
+            project_settings_json: Some(
+                r#"{"printable_area":["0x0","250x0","250x220","0x220"]}"#.to_owned(),
+            ),
         };
 
         let bytes = write_3mf_document_bytes(&export).unwrap();
@@ -2427,6 +2460,51 @@ mod tests {
         assert!(zip.by_name("3D/_rels/3dmodel.model.rels").is_ok());
         assert!(zip.by_name("3D/Objects/object_1.model").is_ok());
         assert!(zip.by_name("3D/Objects/object_2.model").is_ok());
+
+        let assert_rfc4122_uuids = |xml: &str| {
+            let mut rest = xml;
+            let mut count = 0usize;
+            while let Some(pos) = rest.find("p:UUID=\"") {
+                let after = &rest[pos + 8..];
+                let end = after.find('"').expect("closing quote on p:UUID");
+                let uuid = &after[..end];
+                assert_eq!(uuid.len(), 36, "UUID `{uuid}` must be 36 chars");
+                let segs: Vec<&str> = uuid.split('-').collect();
+                assert_eq!(
+                    segs.iter().map(|s| s.len()).collect::<Vec<_>>(),
+                    vec![8, 4, 4, 4, 12],
+                    "UUID `{uuid}` must match 8-4-4-4-12"
+                );
+                assert!(
+                    segs.iter()
+                        .all(|s| s.bytes().all(|b| b.is_ascii_hexdigit())),
+                    "UUID `{uuid}` must contain only hex digits"
+                );
+                count += 1;
+                rest = &after[end + 1..];
+            }
+            assert!(count > 0, "expected at least one p:UUID in XML");
+        };
+
+        let mut sub1_str = String::new();
+        zip.by_name("3D/Objects/object_1.model")
+            .unwrap()
+            .read_to_string(&mut sub1_str)
+            .unwrap();
+        assert!(sub1_str.contains("requiredextensions=\"p\""));
+        assert!(sub1_str.contains("<object id=\"3\""));
+        assert!(sub1_str.contains("<build/>"));
+        assert_rfc4122_uuids(&sub1_str);
+
+        let mut sub2_str = String::new();
+        zip.by_name("3D/Objects/object_2.model")
+            .unwrap()
+            .read_to_string(&mut sub2_str)
+            .unwrap();
+        assert!(sub2_str.contains("requiredextensions=\"p\""));
+        assert!(sub2_str.contains("<object id=\"4\""));
+        assert!(sub2_str.contains("<build/>"));
+        assert_rfc4122_uuids(&sub2_str);
 
         let mut model_str = String::new();
         zip.by_name("3D/3dmodel.model")
@@ -2437,22 +2515,32 @@ mod tests {
         assert!(model_str.contains("p:UUID="));
         assert!(model_str.contains("printable=\"1\""));
         assert!(model_str.contains("p:path=\"/3D/Objects/object_1.model\""));
+        assert!(model_str.contains("objectid=\"3\""));
+        assert!(model_str.contains("objectid=\"4\""));
+        assert_rfc4122_uuids(&model_str);
 
         let mut ms_str = String::new();
         zip.by_name("Metadata/model_settings.config")
             .unwrap()
             .read_to_string(&mut ms_str)
             .unwrap();
-        assert!(ms_str.contains("<part id=\"1\" subtype=\"normal_part\">"));
+        assert!(ms_str.contains("<part id=\"3\" subtype=\"normal_part\">"));
+        assert!(ms_str.contains("<part id=\"4\" subtype=\"normal_part\">"));
         assert!(ms_str.contains("<metadata key=\"name\" value=\"Object 2\"/>"));
         assert!(ms_str.contains("<metadata key=\"identify_id\" value=\"1\"/>"));
         assert!(ms_str.contains("<metadata key=\"identify_id\" value=\"2\"/>"));
 
         // Production Extension archive populates both parts and component-backed resources.
         let prod_doc = read_3mf_document_bytes(&bytes).unwrap();
+        assert!(prod_doc.project_settings_json.is_some());
         assert_eq!(prod_doc.resources.len(), 2);
         assert_eq!(prod_doc.parts.len(), 2);
         assert_eq!(prod_doc.resources[0].mesh.triangles.len(), 12);
+        assert_eq!(prod_doc.resources[1].mesh.triangles.len(), 12);
+        let b0 = prod_doc.resources[0].mesh.aabb().unwrap();
+        let b1 = prod_doc.resources[1].mesh.aabb().unwrap();
+        assert!(((b0.max.x - b0.min.x) - 12.0).abs() < 1e-4);
+        assert!(((b1.max.x - b1.min.x) - 8.0).abs() < 1e-4);
 
         // Legacy inline-mesh 3MF remains readable alongside Production Extension archives.
         let legacy_model = r#"<?xml version="1.0" encoding="UTF-8"?>

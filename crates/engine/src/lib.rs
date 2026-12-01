@@ -2791,11 +2791,26 @@ pub fn export_project_3mf_bytes(session: &Session) -> Result<Vec<u8>, EngineErro
         active_plate_id: Some(session.active_plate_id()),
     };
     let project_json = serde_json::to_string_pretty(&manifest)?;
+    let bed_w = session.config.machine.bed_width_mm;
+    let bed_d = session.config.machine.bed_depth_mm;
+    let bed_h = session.config.machine.bed_height_mm;
+    let project_settings = serde_json::json!({
+        "printable_area": [
+            "0x0",
+            format!("{bed_w}x0"),
+            format!("{bed_w}x{bed_d}"),
+            format!("0x{bed_d}"),
+        ],
+        "printable_height": format!("{bed_h}"),
+        "version": "2.0.0.0",
+    });
+    let project_settings_json = Some(serde_json::to_string_pretty(&project_settings)?);
     let doc = ThreeMfExportDocument {
         resources,
         build_items,
         plates: export_plates,
         project_json: Some(project_json),
+        project_settings_json,
     };
     Ok(write_3mf_document_bytes(&doc)?)
 }
@@ -5075,6 +5090,7 @@ mod tests {
             ],
             plates: Vec::new(),
             project_json: None,
+            project_settings_json: None,
         };
         let bytes = write_3mf_document_bytes(&doc_out).unwrap();
         let mut sess = Session::default();
@@ -5377,6 +5393,7 @@ mod tests {
                 },
             ],
             project_json: None,
+            project_settings_json: None,
         };
         let raw_3mf = write_3mf_document_bytes(&multi_doc).unwrap();
 
@@ -6715,6 +6732,7 @@ mod tests {
                 },
             ],
             project_json: None,
+            project_settings_json: None,
         };
         let src_bytes = write_3mf_document_bytes(&src_doc).unwrap();
         let mut sess = Session::default();
