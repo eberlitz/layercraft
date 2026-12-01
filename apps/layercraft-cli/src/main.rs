@@ -304,6 +304,10 @@ fn load_cli_profile_library(
     profile_files: &[PathBuf],
 ) -> Result<(ProfileLibrary, Vec<ProfileSummary>), String> {
     let mut lib = ProfileLibrary::with_builtin_presets();
+    #[cfg(not(test))]
+    if let Some(user_dir) = layercraft_config::default_user_profiles_dir() {
+        let _ = lib.load_user_profiles_from_dir(&user_dir);
+    }
     for dir in profile_dirs {
         lib.load_dir(dir).map_err(|e| e.to_string())?;
     }

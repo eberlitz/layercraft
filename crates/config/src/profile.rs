@@ -4493,6 +4493,21 @@ fn builtin_preset_documents() -> Vec<ProfileDocument> {
             }),
         ),
         doc_from_parts(
+            "LayerCraft High Speed Matte PETG (0.4mm HF Nozzle)",
+            ProfileKind::Filament,
+            true,
+            vec!["LayerCraft PETG (0.4mm HF Nozzle)".to_owned()],
+            json!({
+                "nozzle_temperature": ["235"],
+                "nozzle_temperature_initial_layer": ["235"],
+                "hot_plate_temp": ["80"],
+                "hot_plate_temp_initial_layer": ["80"],
+                "filament_flow_ratio": ["0.97"],
+                "filament_retraction_length": ["1.0"],
+                "filament_z_hop": ["0.0"]
+            }),
+        ),
+        doc_from_parts(
             "LayerCraft Generic ABS",
             ProfileKind::Filament,
             true,
@@ -4810,7 +4825,7 @@ mod tests {
         let processes = lib.list(Some(ProfileKind::Process), false);
 
         assert_eq!(machines.len(), 4);
-        assert_eq!(filaments.len(), 10);
+        assert_eq!(filaments.len(), 11);
         assert_eq!(processes.len(), 7);
 
         // Abstract bases excluded when include_abstract=false, included when true.
@@ -5373,6 +5388,34 @@ mod tests {
         assert!((petg.config.filament.pressure_advance.unwrap() - 0.047).abs() < 1e-9);
         assert!((petg.config.machine.retraction_length_mm - 0.8).abs() < 1e-9);
         assert!((petg.config.machine.wipe_distance_mm - 2.0).abs() < 1e-9);
+
+        let matte_petg = lib
+            .build_print_config(
+                &PrintConfig::default(),
+                Some("LayerCraft CORE One+ HF 0.4mm"),
+                Some("LayerCraft High Speed Matte PETG (0.4mm HF Nozzle)"),
+                Some("LayerCraft 0.20mm Balanced (0.4mm HF)"),
+            )
+            .unwrap();
+        assert!(matte_petg.config.validate().is_ok());
+        assert!(matte_petg.warnings.is_empty(), "{:?}", matte_petg.warnings);
+        assert!(
+            matte_petg.unmapped_keys.is_empty(),
+            "{:?}",
+            matte_petg.unmapped_keys
+        );
+        assert_eq!(matte_petg.config.filament.nozzle_temp_c, 235);
+        assert_eq!(
+            matte_petg.config.filament.first_layer_nozzle_temp_c,
+            Some(235)
+        );
+        assert_eq!(matte_petg.config.filament.bed_temp_c, 80);
+        assert_eq!(matte_petg.config.filament.first_layer_bed_temp_c, Some(80));
+        assert!((matte_petg.config.filament.flow_ratio - 0.97).abs() < 1e-9);
+        assert!((matte_petg.config.filament.max_volumetric_speed_mm3_s - 18.0).abs() < 1e-9);
+        assert!((matte_petg.config.machine.retraction_length_mm - 1.0).abs() < 1e-9);
+        assert!((matte_petg.config.machine.wipe_distance_mm - 2.0).abs() < 1e-9);
+        assert!((matte_petg.config.machine.z_hop_mm - 0.0).abs() < 1e-9);
     }
 
     #[test]

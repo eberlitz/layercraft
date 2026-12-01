@@ -1176,6 +1176,8 @@ impl McpServer {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let _ = session.load_printers_from_disk();
+            #[cfg(not(test))]
+            let _ = session.load_user_profiles_from_disk();
         }
         Self {
             session,
