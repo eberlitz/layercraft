@@ -302,6 +302,47 @@ pub fn setting_row(ui: &mut Ui, p: &ThemePalette, label: &str, control: impl FnO
     });
 }
 
+/// Key/control row with optional amber modified-from-preset indicator and inline reset button.
+pub fn setting_row_diff(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    label: &str,
+    preset_hint: Option<&str>,
+    control: impl FnOnce(&mut Ui),
+) -> bool {
+    let mut reset_clicked = false;
+    ui.horizontal(|ui| {
+        ui.set_min_height(24.0);
+        if let Some(hint) = preset_hint {
+            let (dot_rect, dot_resp) = ui.allocate_exact_size(vec2(8.0, 14.0), Sense::hover());
+            if ui.is_rect_visible(dot_rect) {
+                ui.painter()
+                    .circle_filled(dot_rect.center(), 2.5, p.warning);
+            }
+            dot_resp.on_hover_text(format!("Modified from preset ({hint})"));
+            ui.label(RichText::new(label).color(p.warning));
+        } else {
+            ui.label(RichText::new(label).color(p.text_secondary));
+        }
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            if let Some(hint) = preset_hint {
+                let reset_resp = ui
+                    .add(
+                        egui::Button::new(RichText::new("↺").size(11.0).color(p.warning))
+                            .frame(false)
+                            .min_size(vec2(16.0, 18.0)),
+                    )
+                    .on_hover_text(format!("Modified from preset ({hint}). Click to reset."));
+                if reset_resp.clicked() {
+                    reset_clicked = true;
+                }
+            }
+            control(ui);
+        });
+    });
+    reset_clicked
+}
+
 /// Compact 20×20 icon-only button for dense list rows.
 pub fn small_icon_button(ui: &mut Ui, p: &ThemePalette, icon: Icon, tooltip: &str) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());

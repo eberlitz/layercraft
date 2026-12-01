@@ -2,9 +2,10 @@
 
 use egui::{Align, CornerRadius, Margin, Popup, RichText, Stroke, StrokeKind, pos2, vec2};
 use layercraft_config::{
-    BrimType, DraftShieldMode, GcodeFlavor, HeightRangeModifier, InfillPattern, IroningType,
-    LayerZEvent, ModifierOverrides, ModifierRole, PrintSequence, ProfileKind, SeamPosition,
-    SupportStyle, SurfacePattern, ThumbnailSize, WallGenerator, WallOrder, ZEventAction, ZHopType,
+    BrimType, ConfigDiffReport, ConfigSection, DraftShieldMode, GcodeFlavor, HeightRangeModifier,
+    InfillPattern, IroningType, LayerZEvent, ModifierOverrides, ModifierRole, PrintConfig,
+    PrintSequence, ProfileKind, SeamPosition, SupportStyle, SurfacePattern, ThumbnailSize,
+    WallGenerator, WallOrder, ZEventAction, ZHopType,
 };
 use layercraft_engine::{PrinterAuth, PrinterProtocol};
 use layercraft_mesh::{ModifierPrimitive, ModifierTransform};
@@ -15,7 +16,7 @@ use crate::icons::{Icon, paint_icon};
 use crate::theme::ThemePalette;
 use crate::ui_kit::{
     badge, card, icon_button, inspector_section, secondary_button, segmented_control, setting_row,
-    small_icon_button, toggle_switch, unit_drag, xy_row, xyz_row,
+    setting_row_diff, small_icon_button, toggle_switch, unit_drag, xy_row, xyz_row,
 };
 
 /// Settings and Plate Outliner inspector tabs.
@@ -62,7 +63,127 @@ impl SidebarTab {
     }
 }
 
+fn tab_has_preset_diff(tab: SidebarTab, diff: &ConfigDiffReport) -> bool {
+    if diff.is_empty() {
+        return false;
+    }
+    match tab {
+        SidebarTab::Plate => false,
+        SidebarTab::Machine => {
+            diff.machine_changed > 0
+                || diff.filament_changed > 0
+                || diff.entries.iter().any(|e| {
+                    matches!(
+                        e.path.as_str(),
+                        "process.reduce_infill_retraction"
+                            | "process.reduce_infill_retraction_max_distance_mm"
+                            | "process.avoid_crossing_perimeters"
+                            | "process.avoid_crossing_perimeters_max_detour_mm"
+                    )
+                })
+        }
+        SidebarTab::Quality => diff.entries.iter().any(|e| {
+            e.path.starts_with("process.adaptive_layer_height.")
+                || e.path.starts_with("process.arachne.")
+                || e.path == "process.height_ranges"
+                || matches!(
+                    e.path.as_str(),
+                    "process.layer_height_mm"
+                        | "process.first_layer_height_mm"
+                        | "process.top_shell_thickness_mm"
+                        | "process.bottom_shell_thickness_mm"
+                        | "process.elephant_foot_compensation_mm"
+                        | "process.xy_contour_compensation_mm"
+                        | "process.xy_hole_compensation_mm"
+                        | "process.wall_order"
+                        | "process.wall_generator"
+                        | "process.seam_position"
+                        | "process.outer_wall_width_mm"
+                        | "process.inner_wall_width_mm"
+                )
+        }),
+        SidebarTab::Strength => diff.entries.iter().any(|e| {
+            matches!(
+                e.path.as_str(),
+                "process.wall_loops"
+                    | "process.top_shell_layers"
+                    | "process.bottom_shell_layers"
+                    | "process.gap_fill_enabled"
+                    | "process.gap_fill_speed_mm_s"
+                    | "process.gap_fill_min_width_mm"
+                    | "process.monotonic_solid_infill"
+                    | "process.top_surface_pattern"
+                    | "process.bottom_surface_pattern"
+                    | "process.sparse_infill_density"
+                    | "process.sparse_infill_pattern"
+                    | "process.solid_infill_width_mm"
+                    | "process.sparse_infill_width_mm"
+                    | "process.infill_wall_overlap_ratio"
+                    | "process.brim_type"
+                    | "process.brim_width_mm"
+                    | "process.brim_object_gap_mm"
+                    | "process.brim_ear_diameter_mm"
+                    | "process.brim_ear_max_angle_deg"
+                    | "process.draft_shield"
+                    | "process.skirt_loops"
+                    | "process.skirt_distance_mm"
+                    | "process.skirt_height_layers"
+                    | "process.raft_layers"
+                    | "process.raft_expansion_mm"
+                    | "process.raft_contact_z_distance_mm"
+                    | "process.raft_first_layer_density"
+            )
+        }),
+        SidebarTab::Speed => diff.entries.iter().any(|e| {
+            matches!(
+                e.path.as_str(),
+                "process.outer_wall_speed_mm_s"
+                    | "process.inner_wall_speed_mm_s"
+                    | "process.infill_speed_mm_s"
+                    | "process.first_layer_speed_mm_s"
+                    | "process.first_layer_infill_speed_mm_s"
+                    | "process.top_surface_speed_mm_s"
+                    | "process.solid_infill_speed_mm_s"
+                    | "process.detect_bridges"
+                    | "process.bridge_speed_mm_s"
+                    | "process.bridge_flow_ratio"
+                    | "filament.bridge_fan_percent"
+                    | "process.detect_overhangs"
+                    | "process.overhang_threshold_deg"
+                    | "process.overhang_speed_mm_s"
+                    | "process.overhang_1_4_speed_mm_s"
+                    | "process.overhang_2_4_speed_mm_s"
+                    | "process.overhang_4_4_speed_mm_s"
+                    | "process.default_acceleration_mm_s2"
+                    | "process.outer_wall_acceleration_mm_s2"
+                    | "process.inner_wall_acceleration_mm_s2"
+                    | "process.first_layer_acceleration_mm_s2"
+                    | "process.travel_acceleration_mm_s2"
+                    | "filament.max_volumetric_speed_mm3_s"
+                    | "filament.fan_min_percent"
+                    | "filament.fan_max_percent"
+                    | "filament.disable_fan_first_layers"
+                    | "filament.slow_down_layer_time_s"
+                    | "filament.slow_down_min_speed_mm_s"
+            )
+        }),
+        SidebarTab::Support => diff
+            .entries
+            .iter()
+            .any(|e| e.path.starts_with("process.support.")),
+        SidebarTab::Finish => diff.entries.iter().any(|e| {
+            e.path.starts_with("process.ironing.")
+                || e.path.starts_with("process.scarf_seam.")
+                || matches!(
+                    e.path.as_str(),
+                    "process.arc_fitting" | "process.arc_tolerance_mm"
+                )
+        }),
+    }
+}
+
 fn draw_inspector_body(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) {
+    app.refresh_preset_diff_if_needed();
     draw_preset_card(app, ui, p);
     ui.add_space(8.0);
 
@@ -230,8 +351,67 @@ pub fn draw_sidebar_overlay(
     }
 }
 
+fn preset_section_tooltip(diff: &ConfigDiffReport, section: ConfigSection) -> String {
+    let mut lines = vec![format!(
+        "Modified {} settings vs active preset:",
+        section.label()
+    )];
+    for e in diff.entries.iter().filter(|e| e.section == section) {
+        lines.push(format!(
+            "• {}: {} → {}",
+            e.label, e.preset_value, e.current_value
+        ));
+    }
+    lines.join("\n")
+}
+
+fn draw_preset_row_diff_controls(
+    diff: &ConfigDiffReport,
+    section: ConfigSection,
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    toggle_list: &mut bool,
+    revert_section: &mut Option<ConfigSection>,
+) {
+    let count = diff.count_for(section);
+    if count == 0 {
+        return;
+    }
+    let reset_resp = ui
+        .add(
+            egui::Button::new(RichText::new("↺").size(11.0).color(p.warning))
+                .frame(false)
+                .min_size(vec2(16.0, 18.0)),
+        )
+        .on_hover_text(format!(
+            "Reset {} settings to active preset",
+            section.label()
+        ));
+    if reset_resp.clicked() {
+        *revert_section = Some(section);
+    }
+    let count_text = format!("+{count}");
+    let pill = ui
+        .add(
+            egui::Button::new(RichText::new(count_text).size(10.5).color(p.warning))
+                .fill(p.accent_muted)
+                .stroke(Stroke::new(1.0, p.warning))
+                .corner_radius(CornerRadius::same(8))
+                .min_size(vec2(22.0, 18.0)),
+        )
+        .on_hover_text(preset_section_tooltip(diff, section));
+    if pill.clicked() {
+        *toggle_list = true;
+    }
+}
+
 fn draw_preset_card(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) {
     let mut apply_requested = false;
+    let mut toggle_diff_list = false;
+    let mut revert_section: Option<ConfigSection> = None;
+    let mut revert_field: Option<String> = None;
+    let mut revert_all = false;
+    let total_changed = app.preset_diff.total_changed();
     let machines = app.session.profiles.list(Some(ProfileKind::Machine), false);
     let filaments = app
         .session
@@ -334,6 +514,24 @@ fn draw_preset_card(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette
                     }
                 });
 
+                if total_changed > 0 {
+                    let mod_lbl = format!("{total_changed} modified");
+                    let mod_resp = ui
+                        .add(
+                            egui::Button::new(RichText::new(mod_lbl).size(10.5).color(p.warning))
+                                .fill(p.accent_muted)
+                                .stroke(Stroke::new(1.0, p.warning))
+                                .corner_radius(CornerRadius::same(9))
+                                .min_size(vec2(0.0, 18.0)),
+                        )
+                        .on_hover_text(
+                            "Click to show/hide settings modified relative to active presets",
+                        );
+                    if mod_resp.clicked() {
+                        toggle_diff_list = true;
+                    }
+                }
+
                 if app.profile_warning_count > 0 {
                     badge(
                         ui,
@@ -346,15 +544,29 @@ fn draw_preset_card(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette
         });
         ui.add_space(4.0);
 
-        let combo_w = (ui.available_width() - 80.0).clamp(120.0, 210.0);
+        let base_combo_w = (ui.available_width() - 80.0).clamp(110.0, 210.0);
 
         setting_row(ui, p, "Printer", |ui| {
+            let m_count = app.preset_diff.count_for(ConfigSection::Machine);
+            let w = if m_count > 0 {
+                (base_combo_w - 50.0).clamp(80.0, 170.0)
+            } else {
+                base_combo_w
+            };
+            draw_preset_row_diff_controls(
+                &app.preset_diff,
+                ConfigSection::Machine,
+                ui,
+                p,
+                &mut toggle_diff_list,
+                &mut revert_section,
+            );
             let m_text = app
                 .selected_machine_profile
                 .as_deref()
                 .unwrap_or("(Default)");
             egui::ComboBox::from_id_salt("prof_machine")
-                .width(combo_w)
+                .width(w)
                 .truncate()
                 .selected_text(m_text)
                 .show_ui(ui, |ui| {
@@ -386,12 +598,26 @@ fn draw_preset_card(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette
         });
 
         setting_row(ui, p, "Filament", |ui| {
+            let f_count = app.preset_diff.count_for(ConfigSection::Filament);
+            let w = if f_count > 0 {
+                (base_combo_w - 50.0).clamp(80.0, 170.0)
+            } else {
+                base_combo_w
+            };
+            draw_preset_row_diff_controls(
+                &app.preset_diff,
+                ConfigSection::Filament,
+                ui,
+                p,
+                &mut toggle_diff_list,
+                &mut revert_section,
+            );
             let f_text = app
                 .selected_filament_profile
                 .as_deref()
                 .unwrap_or("(Default)");
             egui::ComboBox::from_id_salt("prof_filament")
-                .width(combo_w)
+                .width(w)
                 .truncate()
                 .selected_text(f_text)
                 .show_ui(ui, |ui| {
@@ -423,12 +649,26 @@ fn draw_preset_card(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette
         });
 
         setting_row(ui, p, "Process", |ui| {
+            let p_count = app.preset_diff.count_for(ConfigSection::Process);
+            let w = if p_count > 0 {
+                (base_combo_w - 50.0).clamp(80.0, 170.0)
+            } else {
+                base_combo_w
+            };
+            draw_preset_row_diff_controls(
+                &app.preset_diff,
+                ConfigSection::Process,
+                ui,
+                p,
+                &mut toggle_diff_list,
+                &mut revert_section,
+            );
             let p_text = app
                 .selected_process_profile
                 .as_deref()
                 .unwrap_or("(Default)");
             egui::ComboBox::from_id_salt("prof_process")
-                .width(combo_w)
+                .width(w)
                 .truncate()
                 .selected_text(p_text)
                 .show_ui(ui, |ui| {
@@ -458,10 +698,109 @@ fn draw_preset_card(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette
                     }
                 });
         });
+
+        if app.show_preset_diff_list && total_changed > 0 {
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("MODIFIED FROM PRESETS")
+                        .size(10.0)
+                        .strong()
+                        .color(p.warning),
+                );
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if secondary_button(ui, p, None, "Reset All").clicked() {
+                        revert_all = true;
+                    }
+                });
+            });
+            ui.add_space(2.0);
+            egui::ScrollArea::vertical()
+                .id_salt("preset_diff_scroll")
+                .max_height(150.0)
+                .show(ui, |ui| {
+                    for sec in [
+                        ConfigSection::Machine,
+                        ConfigSection::Filament,
+                        ConfigSection::Process,
+                    ] {
+                        let count = app.preset_diff.count_for(sec);
+                        if count == 0 {
+                            continue;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("{} ({count})", sec.label()))
+                                    .size(10.5)
+                                    .strong()
+                                    .color(p.text_primary),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("↺").size(10.5).color(p.warning),
+                                        )
+                                        .frame(false)
+                                        .min_size(vec2(16.0, 16.0)),
+                                    )
+                                    .on_hover_text(format!("Reset all {} overrides", sec.label()))
+                                    .clicked()
+                                {
+                                    revert_section = Some(sec);
+                                }
+                            });
+                        });
+                        for entry in app.preset_diff.entries.iter().filter(|e| e.section == sec) {
+                            ui.horizontal(|ui| {
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(&entry.label).size(10.5).color(p.warning));
+                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("↺").size(10.5).color(p.warning),
+                                            )
+                                            .frame(false)
+                                            .min_size(vec2(16.0, 16.0)),
+                                        )
+                                        .on_hover_text(format!(
+                                            "Reset {} to `{}`",
+                                            entry.label, entry.preset_value
+                                        ))
+                                        .clicked()
+                                    {
+                                        revert_field = Some(entry.path.clone());
+                                    }
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} → {}",
+                                            entry.preset_value, entry.current_value
+                                        ))
+                                        .size(10.0)
+                                        .color(p.text_muted),
+                                    );
+                                });
+                            });
+                        }
+                    }
+                });
+        }
     });
 
+    if toggle_diff_list {
+        app.show_preset_diff_list = !app.show_preset_diff_list;
+    }
     if apply_requested {
         app.apply_selected_profiles();
+    } else if revert_all {
+        app.revert_all_to_presets();
+    } else if let Some(sec) = revert_section {
+        app.revert_section_to_preset(sec);
+    } else if let Some(path) = revert_field {
+        app.revert_setting_to_preset(&path);
     }
 }
 
@@ -501,6 +840,7 @@ fn draw_settings_area(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalet
             ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
             for (tab, label) in SidebarTab::SETTINGS_TABS {
                 let active = app.sidebar_tab == tab;
+                let has_diff = tab_has_preset_diff(tab, &app.preset_diff);
                 let fill = if active { p.accent_muted } else { p.bg_card };
                 let stroke = Stroke::new(1.0, if active { p.accent } else { p.border_subtle });
                 let fg = if active { p.accent } else { p.text_secondary };
@@ -509,8 +849,11 @@ fn draw_settings_area(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalet
                     egui::FontId::new(11.5, egui::FontFamily::Proportional),
                     fg,
                 );
-                let (pill_rect, pill_resp) = ui
-                    .allocate_exact_size(vec2(galley.size().x + 16.0, 23.0), egui::Sense::click());
+                let extra_w = if has_diff { 24.0 } else { 16.0 };
+                let (pill_rect, pill_resp) = ui.allocate_exact_size(
+                    vec2(galley.size().x + extra_w, 23.0),
+                    egui::Sense::click(),
+                );
                 if ui.is_rect_visible(pill_rect) {
                     ui.painter().rect(
                         pill_rect,
@@ -523,14 +866,23 @@ fn draw_settings_area(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalet
                         stroke,
                         StrokeKind::Inside,
                     );
+                    let text_x = if has_diff {
+                        pill_rect.left() + 8.0
+                    } else {
+                        pill_rect.center().x - galley.size().x * 0.5
+                    };
                     ui.painter().galley(
-                        pos2(
-                            pill_rect.center().x - galley.size().x * 0.5,
-                            pill_rect.center().y - galley.size().y * 0.5,
-                        ),
+                        pos2(text_x, pill_rect.center().y - galley.size().y * 0.5),
                         galley,
                         fg,
                     );
+                    if has_diff {
+                        ui.painter().circle_filled(
+                            pos2(pill_rect.right() - 8.0, pill_rect.center().y),
+                            2.5,
+                            p.warning,
+                        );
+                    }
                 }
                 if pill_resp.clicked() {
                     app.sidebar_tab = tab;
@@ -1794,197 +2146,389 @@ fn render_settings_cards_for(
     rendered
 }
 
+fn diff_row(
+    app: &mut LayerCraftApp,
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    label: &str,
+    path: &str,
+    control: impl FnOnce(&mut egui::Ui, &mut PrintConfig),
+) {
+    let hint = app.diff_hint_for(path).map(str::to_owned);
+    if setting_row_diff(ui, p, label, hint.as_deref(), |ui| {
+        control(ui, &mut app.session.config);
+    }) {
+        app.revert_setting_to_preset(path);
+    }
+}
+
 fn sec_quality_layer_shells(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) {
-    let proc_cfg = &mut app.session.config.process;
-    setting_row(ui, p, "Layer height", |ui| {
-        unit_drag(ui, &mut proc_cfg.layer_height_mm, 0.04..=0.80, 0.01, "mm");
-    });
-    setting_row(ui, p, "First layer height", |ui| {
-        unit_drag(
-            ui,
-            &mut proc_cfg.first_layer_height_mm,
-            0.05..=0.80,
-            0.01,
-            "mm",
-        );
-    });
+    diff_row(
+        app,
+        ui,
+        p,
+        "Layer height",
+        "process.layer_height_mm",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.process.layer_height_mm,
+                0.04..=0.80,
+                0.01,
+                "mm",
+            );
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "First layer height",
+        "process.first_layer_height_mm",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.process.first_layer_height_mm,
+                0.05..=0.80,
+                0.01,
+                "mm",
+            );
+        },
+    );
 
-    let mut top_thick = proc_cfg.top_shell_thickness_mm.unwrap_or(0.0);
-    setting_row(ui, p, "Top min thick (0=off)", |ui| {
-        if unit_drag(ui, &mut top_thick, 0.0..=10.0, 0.05, "mm").changed() {
-            proc_cfg.top_shell_thickness_mm = if top_thick <= 1e-4 {
-                None
-            } else {
-                Some(top_thick)
-            };
-        }
-    });
+    diff_row(
+        app,
+        ui,
+        p,
+        "Top min thick (0=off)",
+        "process.top_shell_thickness_mm",
+        |ui, cfg| {
+            let mut top_thick = cfg.process.top_shell_thickness_mm.unwrap_or(0.0);
+            if unit_drag(ui, &mut top_thick, 0.0..=10.0, 0.05, "mm").changed() {
+                cfg.process.top_shell_thickness_mm = if top_thick <= 1e-4 {
+                    None
+                } else {
+                    Some(top_thick)
+                };
+            }
+        },
+    );
 
-    let mut bot_thick = proc_cfg.bottom_shell_thickness_mm.unwrap_or(0.0);
-    setting_row(ui, p, "Bottom min thick (0=off)", |ui| {
-        if unit_drag(ui, &mut bot_thick, 0.0..=10.0, 0.05, "mm").changed() {
-            proc_cfg.bottom_shell_thickness_mm = if bot_thick <= 1e-4 {
-                None
-            } else {
-                Some(bot_thick)
-            };
-        }
-    });
+    diff_row(
+        app,
+        ui,
+        p,
+        "Bottom min thick (0=off)",
+        "process.bottom_shell_thickness_mm",
+        |ui, cfg| {
+            let mut bot_thick = cfg.process.bottom_shell_thickness_mm.unwrap_or(0.0);
+            if unit_drag(ui, &mut bot_thick, 0.0..=10.0, 0.05, "mm").changed() {
+                cfg.process.bottom_shell_thickness_mm = if bot_thick <= 1e-4 {
+                    None
+                } else {
+                    Some(bot_thick)
+                };
+            }
+        },
+    );
 }
 
 fn sec_quality_adaptive(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) {
     let max_nozzle_h = (app.session.config.machine.nozzle_diameter_mm * 1.25).max(0.04);
-    let al = &mut app.session.config.process.adaptive_layer_height;
-    setting_row(ui, p, "Enable adaptive", |ui| {
-        toggle_switch(ui, p, &mut al.enabled);
-    });
+    diff_row(
+        app,
+        ui,
+        p,
+        "Enable adaptive",
+        "process.adaptive_layer_height.enabled",
+        |ui, cfg| {
+            toggle_switch(ui, p, &mut cfg.process.adaptive_layer_height.enabled);
+        },
+    );
 
-    let mut min_v = al.min_layer_height_mm.unwrap_or(0.0);
-    setting_row(ui, p, "Min height (0=auto)", |ui| {
-        if unit_drag(ui, &mut min_v, 0.0..=max_nozzle_h, 0.01, "mm").changed() {
-            al.min_layer_height_mm = if min_v <= 1e-4 {
-                None
-            } else {
-                Some(min_v.clamp(0.02, max_nozzle_h))
-            };
-        }
-    });
+    diff_row(
+        app,
+        ui,
+        p,
+        "Min height (0=auto)",
+        "process.adaptive_layer_height.min_layer_height_mm",
+        |ui, cfg| {
+            let mut min_v = cfg
+                .process
+                .adaptive_layer_height
+                .min_layer_height_mm
+                .unwrap_or(0.0);
+            if unit_drag(ui, &mut min_v, 0.0..=max_nozzle_h, 0.01, "mm").changed() {
+                cfg.process.adaptive_layer_height.min_layer_height_mm = if min_v <= 1e-4 {
+                    None
+                } else {
+                    Some(min_v.clamp(0.02, max_nozzle_h))
+                };
+            }
+        },
+    );
 
-    let mut max_v = al.max_layer_height_mm.unwrap_or(0.0);
-    setting_row(ui, p, "Max height (0=auto)", |ui| {
-        if unit_drag(ui, &mut max_v, 0.0..=max_nozzle_h, 0.01, "mm").changed() {
-            al.max_layer_height_mm = if max_v <= 1e-4 {
-                None
-            } else {
-                Some(max_v.clamp(0.02, max_nozzle_h))
-            };
-        }
-    });
+    diff_row(
+        app,
+        ui,
+        p,
+        "Max height (0=auto)",
+        "process.adaptive_layer_height.max_layer_height_mm",
+        |ui, cfg| {
+            let mut max_v = cfg
+                .process
+                .adaptive_layer_height
+                .max_layer_height_mm
+                .unwrap_or(0.0);
+            if unit_drag(ui, &mut max_v, 0.0..=max_nozzle_h, 0.01, "mm").changed() {
+                cfg.process.adaptive_layer_height.max_layer_height_mm = if max_v <= 1e-4 {
+                    None
+                } else {
+                    Some(max_v.clamp(0.02, max_nozzle_h))
+                };
+            }
+        },
+    );
 
-    setting_row(ui, p, "Quality bias", |ui| {
-        unit_drag(ui, &mut al.quality, 0.0..=1.0, 0.02, "");
-    });
-    setting_row(ui, p, "Smooth radius", |ui| {
-        unit_drag(ui, &mut al.smooth_radius_mm, 0.0..=20.0, 0.1, "mm");
-    });
-    setting_row(ui, p, "Max step ratio", |ui| {
-        unit_drag(ui, &mut al.max_step_ratio, 1.05..=3.0, 0.05, "×");
-    });
+    diff_row(
+        app,
+        ui,
+        p,
+        "Quality bias",
+        "process.adaptive_layer_height.quality",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.process.adaptive_layer_height.quality,
+                0.0..=1.0,
+                0.02,
+                "",
+            );
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Smooth radius",
+        "process.adaptive_layer_height.smooth_radius_mm",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.process.adaptive_layer_height.smooth_radius_mm,
+                0.0..=20.0,
+                0.1,
+                "mm",
+            );
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Max step ratio",
+        "process.adaptive_layer_height.max_step_ratio",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.process.adaptive_layer_height.max_step_ratio,
+                1.05..=3.0,
+                0.05,
+                "×",
+            );
+        },
+    );
 }
 
 fn sec_quality_accuracy(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) {
-    let proc_cfg = &mut app.session.config.process;
-    setting_row(ui, p, "Elephant foot comp", |ui| {
-        unit_drag(
-            ui,
-            &mut proc_cfg.elephant_foot_compensation_mm,
-            0.0..=2.0,
-            0.02,
-            "mm",
-        );
-    });
-    setting_row(ui, p, "XY contour comp", |ui| {
-        unit_drag(
-            ui,
-            &mut proc_cfg.xy_contour_compensation_mm,
-            -2.0..=2.0,
-            0.02,
-            "mm",
-        );
-    });
-    setting_row(ui, p, "XY hole comp", |ui| {
-        unit_drag(
-            ui,
-            &mut proc_cfg.xy_hole_compensation_mm,
-            -2.0..=2.0,
-            0.02,
-            "mm",
-        );
-    });
+    diff_row(
+        app,
+        ui,
+        p,
+        "Elephant foot comp",
+        "process.elephant_foot_compensation_mm",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.process.elephant_foot_compensation_mm,
+                0.0..=2.0,
+                0.02,
+                "mm",
+            );
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "XY contour comp",
+        "process.xy_contour_compensation_mm",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.process.xy_contour_compensation_mm,
+                -2.0..=2.0,
+                0.02,
+                "mm",
+            );
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "XY hole comp",
+        "process.xy_hole_compensation_mm",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.process.xy_hole_compensation_mm,
+                -2.0..=2.0,
+                0.02,
+                "mm",
+            );
+        },
+    );
 }
 
 fn sec_quality_walls_seam(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) {
-    let proc_cfg = &mut app.session.config.process;
-    setting_row(ui, p, "Wall order", |ui| {
+    diff_row(app, ui, p, "Wall order", "process.wall_order", |ui, cfg| {
         egui::ComboBox::from_id_salt("wall_order")
-            .selected_text(proc_cfg.wall_order.label())
+            .selected_text(cfg.process.wall_order.label())
             .show_ui(ui, |ui| {
                 for wo in WallOrder::ALL {
-                    ui.selectable_value(&mut proc_cfg.wall_order, wo, wo.label());
+                    ui.selectable_value(&mut cfg.process.wall_order, wo, wo.label());
                 }
             });
     });
-    setting_row(ui, p, "Wall generator", |ui| {
-        egui::ComboBox::from_id_salt("wall_gen")
-            .selected_text(proc_cfg.wall_generator.label())
-            .show_ui(ui, |ui| {
-                for wg in WallGenerator::ALL {
-                    ui.selectable_value(&mut proc_cfg.wall_generator, wg, wg.label());
+    diff_row(
+        app,
+        ui,
+        p,
+        "Wall generator",
+        "process.wall_generator",
+        |ui, cfg| {
+            egui::ComboBox::from_id_salt("wall_gen")
+                .selected_text(cfg.process.wall_generator.label())
+                .show_ui(ui, |ui| {
+                    for wg in WallGenerator::ALL {
+                        ui.selectable_value(&mut cfg.process.wall_generator, wg, wg.label());
+                    }
+                });
+        },
+    );
+
+    if app.session.config.process.wall_generator == WallGenerator::Arachne {
+        diff_row(
+            app,
+            ui,
+            p,
+            "Min bead width",
+            "process.arachne.min_bead_width_ratio",
+            |ui, cfg| {
+                let mut min_pct = cfg.process.arachne.min_bead_width_ratio * 100.0;
+                if unit_drag(ui, &mut min_pct, 20.0..=100.0, 1.0, "%").changed() {
+                    cfg.process.arachne.min_bead_width_ratio = (min_pct / 100.0).clamp(0.20, 1.00);
                 }
-            });
-    });
+            },
+        );
 
-    if proc_cfg.wall_generator == WallGenerator::Arachne {
-        let mut min_pct = proc_cfg.arachne.min_bead_width_ratio * 100.0;
-        setting_row(ui, p, "Min bead width", |ui| {
-            if unit_drag(ui, &mut min_pct, 20.0..=100.0, 1.0, "%").changed() {
-                proc_cfg.arachne.min_bead_width_ratio = (min_pct / 100.0).clamp(0.20, 1.00);
-            }
-        });
+        diff_row(
+            app,
+            ui,
+            p,
+            "Max bead width",
+            "process.arachne.max_bead_width_ratio",
+            |ui, cfg| {
+                let mut max_pct = cfg.process.arachne.max_bead_width_ratio * 100.0;
+                if unit_drag(ui, &mut max_pct, 100.0..=300.0, 1.0, "%").changed() {
+                    cfg.process.arachne.max_bead_width_ratio = (max_pct / 100.0).clamp(1.00, 3.00);
+                }
+            },
+        );
 
-        let mut max_pct = proc_cfg.arachne.max_bead_width_ratio * 100.0;
-        setting_row(ui, p, "Max bead width", |ui| {
-            if unit_drag(ui, &mut max_pct, 100.0..=300.0, 1.0, "%").changed() {
-                proc_cfg.arachne.max_bead_width_ratio = (max_pct / 100.0).clamp(1.00, 3.00);
-            }
-        });
+        diff_row(
+            app,
+            ui,
+            p,
+            "Min feature size",
+            "process.arachne.min_feature_size_ratio",
+            |ui, cfg| {
+                let mut feat_pct = cfg.process.arachne.min_feature_size_ratio * 100.0;
+                if unit_drag(ui, &mut feat_pct, 5.0..=100.0, 1.0, "%").changed() {
+                    cfg.process.arachne.min_feature_size_ratio =
+                        (feat_pct / 100.0).clamp(0.05, 1.00);
+                }
+            },
+        );
 
-        let mut feat_pct = proc_cfg.arachne.min_feature_size_ratio * 100.0;
-        setting_row(ui, p, "Min feature size", |ui| {
-            if unit_drag(ui, &mut feat_pct, 5.0..=100.0, 1.0, "%").changed() {
-                proc_cfg.arachne.min_feature_size_ratio = (feat_pct / 100.0).clamp(0.05, 1.00);
-            }
-        });
-
-        setting_row(ui, p, "Wall dist count", |ui| {
-            unit_drag(
-                ui,
-                &mut proc_cfg.arachne.wall_distribution_count,
-                1..=8,
-                0.25,
-                "",
-            );
-        });
+        diff_row(
+            app,
+            ui,
+            p,
+            "Wall dist count",
+            "process.arachne.wall_distribution_count",
+            |ui, cfg| {
+                unit_drag(
+                    ui,
+                    &mut cfg.process.arachne.wall_distribution_count,
+                    1..=8,
+                    0.25,
+                    "",
+                );
+            },
+        );
     }
 
-    setting_row(ui, p, "Seam position", |ui| {
-        egui::ComboBox::from_id_salt("seam_pos")
-            .selected_text(proc_cfg.seam_position.label())
-            .show_ui(ui, |ui| {
-                for pos in SeamPosition::ALL {
-                    ui.selectable_value(&mut proc_cfg.seam_position, pos, pos.label());
-                }
-            });
-    });
+    diff_row(
+        app,
+        ui,
+        p,
+        "Seam position",
+        "process.seam_position",
+        |ui, cfg| {
+            egui::ComboBox::from_id_salt("seam_pos")
+                .selected_text(cfg.process.seam_position.label())
+                .show_ui(ui, |ui| {
+                    for pos in SeamPosition::ALL {
+                        ui.selectable_value(&mut cfg.process.seam_position, pos, pos.label());
+                    }
+                });
+        },
+    );
 
-    setting_row(ui, p, "Outer wall width", |ui| {
-        unit_drag(
-            ui,
-            &mut proc_cfg.outer_wall_width_mm,
-            0.10..=1.20,
-            0.01,
-            "mm",
-        );
-    });
-    setting_row(ui, p, "Inner wall width", |ui| {
-        unit_drag(
-            ui,
-            &mut proc_cfg.inner_wall_width_mm,
-            0.10..=1.20,
-            0.01,
-            "mm",
-        );
-    });
+    diff_row(
+        app,
+        ui,
+        p,
+        "Outer wall width",
+        "process.outer_wall_width_mm",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.process.outer_wall_width_mm,
+                0.10..=1.20,
+                0.01,
+                "mm",
+            );
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Inner wall width",
+        "process.inner_wall_width_mm",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.process.inner_wall_width_mm,
+                0.10..=1.20,
+                0.01,
+                "mm",
+            );
+        },
+    );
 }
 
 fn draw_overrides_editor(
@@ -2090,122 +2634,208 @@ fn draw_overrides_editor(
 }
 
 fn sec_strength_walls_solid(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) {
-    let proc_cfg = &mut app.session.config.process;
-    setting_row(ui, p, "Wall loops", |ui| {
-        unit_drag(ui, &mut proc_cfg.wall_loops, 0..=12, 0.25, "");
+    diff_row(app, ui, p, "Wall loops", "process.wall_loops", |ui, cfg| {
+        unit_drag(ui, &mut cfg.process.wall_loops, 0..=12, 0.25, "");
     });
-    setting_row(ui, p, "Top shell layers", |ui| {
-        unit_drag(ui, &mut proc_cfg.top_shell_layers, 0..=20, 0.25, "");
-    });
-    setting_row(ui, p, "Bottom shell layers", |ui| {
-        unit_drag(ui, &mut proc_cfg.bottom_shell_layers, 0..=20, 0.25, "");
-    });
-    setting_row(ui, p, "Gap fill (Classic)", |ui| {
-        toggle_switch(ui, p, &mut proc_cfg.gap_fill_enabled);
-    });
-    if proc_cfg.gap_fill_enabled {
-        let mut gf_speed = proc_cfg.gap_fill_speed_mm_s.unwrap_or(0.0);
-        setting_row(ui, p, "Gap fill speed (0=auto)", |ui| {
-            if unit_drag(ui, &mut gf_speed, 0.0..=300.0, 2.0, "mm/s").changed() {
-                proc_cfg.gap_fill_speed_mm_s = if gf_speed <= 0.0 {
-                    None
-                } else {
-                    Some(gf_speed.max(5.0))
-                };
-            }
-        });
-        setting_row(ui, p, "Min gap width", |ui| {
-            unit_drag(
-                ui,
-                &mut proc_cfg.gap_fill_min_width_mm,
-                0.05..=0.80,
-                0.01,
-                "mm",
-            );
-        });
+    diff_row(
+        app,
+        ui,
+        p,
+        "Top shell layers",
+        "process.top_shell_layers",
+        |ui, cfg| {
+            unit_drag(ui, &mut cfg.process.top_shell_layers, 0..=20, 0.25, "");
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Bottom shell layers",
+        "process.bottom_shell_layers",
+        |ui, cfg| {
+            unit_drag(ui, &mut cfg.process.bottom_shell_layers, 0..=20, 0.25, "");
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Gap fill (Classic)",
+        "process.gap_fill_enabled",
+        |ui, cfg| {
+            toggle_switch(ui, p, &mut cfg.process.gap_fill_enabled);
+        },
+    );
+    if app.session.config.process.gap_fill_enabled {
+        diff_row(
+            app,
+            ui,
+            p,
+            "Gap fill speed (0=auto)",
+            "process.gap_fill_speed_mm_s",
+            |ui, cfg| {
+                let mut gf_speed = cfg.process.gap_fill_speed_mm_s.unwrap_or(0.0);
+                if unit_drag(ui, &mut gf_speed, 0.0..=300.0, 2.0, "mm/s").changed() {
+                    cfg.process.gap_fill_speed_mm_s = if gf_speed <= 0.0 {
+                        None
+                    } else {
+                        Some(gf_speed.max(5.0))
+                    };
+                }
+            },
+        );
+        diff_row(
+            app,
+            ui,
+            p,
+            "Min gap width",
+            "process.gap_fill_min_width_mm",
+            |ui, cfg| {
+                unit_drag(
+                    ui,
+                    &mut cfg.process.gap_fill_min_width_mm,
+                    0.05..=0.80,
+                    0.01,
+                    "mm",
+                );
+            },
+        );
     }
-    setting_row(ui, p, "Monotonic top/bottom", |ui| {
-        toggle_switch(ui, p, &mut proc_cfg.monotonic_solid_infill);
-    });
-    setting_row(ui, p, "Top surface pattern", |ui| {
-        egui::ComboBox::from_id_salt("top_surface_pat")
-            .selected_text(proc_cfg.top_surface_pattern.label())
-            .show_ui(ui, |ui| {
-                for pat in SurfacePattern::ALL {
-                    if ui
-                        .selectable_value(&mut proc_cfg.top_surface_pattern, pat, pat.label())
-                        .changed()
-                    {
-                        proc_cfg.monotonic_solid_infill = proc_cfg.top_surface_pattern
-                            == SurfacePattern::Monotonic
-                            || proc_cfg.bottom_surface_pattern == SurfacePattern::Monotonic;
+    diff_row(
+        app,
+        ui,
+        p,
+        "Monotonic top/bottom",
+        "process.monotonic_solid_infill",
+        |ui, cfg| {
+            toggle_switch(ui, p, &mut cfg.process.monotonic_solid_infill);
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Top surface pattern",
+        "process.top_surface_pattern",
+        |ui, cfg| {
+            egui::ComboBox::from_id_salt("top_surface_pat")
+                .selected_text(cfg.process.top_surface_pattern.label())
+                .show_ui(ui, |ui| {
+                    for pat in SurfacePattern::ALL {
+                        if ui
+                            .selectable_value(
+                                &mut cfg.process.top_surface_pattern,
+                                pat,
+                                pat.label(),
+                            )
+                            .changed()
+                        {
+                            cfg.process.monotonic_solid_infill = cfg.process.top_surface_pattern
+                                == SurfacePattern::Monotonic
+                                || cfg.process.bottom_surface_pattern == SurfacePattern::Monotonic;
+                        }
                     }
-                }
-            });
-    });
-    setting_row(ui, p, "Bottom surface pattern", |ui| {
-        egui::ComboBox::from_id_salt("bot_surface_pat")
-            .selected_text(proc_cfg.bottom_surface_pattern.label())
-            .show_ui(ui, |ui| {
-                for pat in SurfacePattern::ALL {
-                    if ui
-                        .selectable_value(&mut proc_cfg.bottom_surface_pattern, pat, pat.label())
-                        .changed()
-                    {
-                        proc_cfg.monotonic_solid_infill = proc_cfg.top_surface_pattern
-                            == SurfacePattern::Monotonic
-                            || proc_cfg.bottom_surface_pattern == SurfacePattern::Monotonic;
+                });
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Bottom surface pattern",
+        "process.bottom_surface_pattern",
+        |ui, cfg| {
+            egui::ComboBox::from_id_salt("bot_surface_pat")
+                .selected_text(cfg.process.bottom_surface_pattern.label())
+                .show_ui(ui, |ui| {
+                    for pat in SurfacePattern::ALL {
+                        if ui
+                            .selectable_value(
+                                &mut cfg.process.bottom_surface_pattern,
+                                pat,
+                                pat.label(),
+                            )
+                            .changed()
+                        {
+                            cfg.process.monotonic_solid_infill = cfg.process.top_surface_pattern
+                                == SurfacePattern::Monotonic
+                                || cfg.process.bottom_surface_pattern == SurfacePattern::Monotonic;
+                        }
                     }
-                }
-            });
-    });
+                });
+        },
+    );
 }
 
 fn sec_strength_sparse_infill(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) {
-    let proc_cfg = &mut app.session.config.process;
-    let mut pct = proc_cfg.sparse_infill_density * 100.0;
-    setting_row(ui, p, "Infill density", |ui| {
-        if unit_drag(ui, &mut pct, 0.0..=100.0, 1.0, "%").changed() {
-            proc_cfg.sparse_infill_density = (pct / 100.0).clamp(0.0, 1.0);
-        }
-    });
-    setting_row(ui, p, "Infill pattern", |ui| {
-        egui::ComboBox::from_id_salt("infill_pat")
-            .selected_text(proc_cfg.sparse_infill_pattern.label())
-            .show_ui(ui, |ui| {
-                for pat in InfillPattern::ALL {
-                    ui.selectable_value(&mut proc_cfg.sparse_infill_pattern, pat, pat.label());
-                }
-            });
-    });
-    let mut overlap_pct = proc_cfg.infill_wall_overlap_ratio * 100.0;
-    setting_row(ui, p, "Infill–wall overlap", |ui| {
-        if unit_drag(ui, &mut overlap_pct, 0.0..=50.0, 1.0, "%").changed() {
-            proc_cfg.infill_wall_overlap_ratio = (overlap_pct / 100.0).clamp(0.0, 0.5);
-        }
-    });
+    diff_row(
+        app,
+        ui,
+        p,
+        "Infill density",
+        "process.sparse_infill_density",
+        |ui, cfg| {
+            let mut pct = cfg.process.sparse_infill_density * 100.0;
+            if unit_drag(ui, &mut pct, 0.0..=100.0, 1.0, "%").changed() {
+                cfg.process.sparse_infill_density = (pct / 100.0).clamp(0.0, 1.0);
+            }
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Infill pattern",
+        "process.sparse_infill_pattern",
+        |ui, cfg| {
+            egui::ComboBox::from_id_salt("infill_pat")
+                .selected_text(cfg.process.sparse_infill_pattern.label())
+                .show_ui(ui, |ui| {
+                    for pat in InfillPattern::ALL {
+                        ui.selectable_value(
+                            &mut cfg.process.sparse_infill_pattern,
+                            pat,
+                            pat.label(),
+                        );
+                    }
+                });
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Infill–wall overlap",
+        "process.infill_wall_overlap_ratio",
+        |ui, cfg| {
+            let mut overlap_pct = cfg.process.infill_wall_overlap_ratio * 100.0;
+            if unit_drag(ui, &mut overlap_pct, 0.0..=50.0, 1.0, "%").changed() {
+                cfg.process.infill_wall_overlap_ratio = (overlap_pct / 100.0).clamp(0.0, 0.5);
+            }
+        },
+    );
 }
 
 fn sec_strength_bed_adhesion(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) {
-    let proc_cfg = &mut app.session.config.process;
-    let eff_brim = proc_cfg.effective_brim_type();
+    let eff_brim = app.session.config.process.effective_brim_type();
 
-    setting_row(ui, p, "Brim type", |ui| {
+    diff_row(app, ui, p, "Brim type", "process.brim_type", |ui, cfg| {
         egui::ComboBox::from_id_salt("adhesion_brim_type")
             .selected_text(eff_brim.label())
             .show_ui(ui, |ui| {
                 for bt in BrimType::ALL {
                     if ui
-                        .selectable_value(&mut proc_cfg.brim_type, bt, bt.label())
+                        .selectable_value(&mut cfg.process.brim_type, bt, bt.label())
                         .clicked()
                     {
                         match bt {
                             BrimType::NoBrim => {
-                                proc_cfg.brim_width_mm = 0.0;
+                                cfg.process.brim_width_mm = 0.0;
                             }
                             BrimType::OuterOnly | BrimType::InnerOnly | BrimType::OuterAndInner => {
-                                if proc_cfg.brim_width_mm <= 0.0 {
-                                    proc_cfg.brim_width_mm = 5.0;
+                                if cfg.process.brim_width_mm <= 0.0 {
+                                    cfg.process.brim_width_mm = 5.0;
                                 }
                             }
                             BrimType::MouseEars => {}
@@ -2215,42 +2845,91 @@ fn sec_strength_bed_adhesion(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &The
             });
     });
 
-    match proc_cfg.effective_brim_type() {
+    match app.session.config.process.effective_brim_type() {
         BrimType::NoBrim => {}
         BrimType::OuterOnly | BrimType::InnerOnly | BrimType::OuterAndInner => {
-            setting_row(ui, p, "Brim width", |ui| {
-                unit_drag(ui, &mut proc_cfg.brim_width_mm, 0.0..=50.0, 0.2, "mm");
-            });
-            setting_row(ui, p, "Brim-object gap", |ui| {
-                unit_drag(ui, &mut proc_cfg.brim_object_gap_mm, 0.0..=5.0, 0.02, "mm");
-            });
+            diff_row(
+                app,
+                ui,
+                p,
+                "Brim width",
+                "process.brim_width_mm",
+                |ui, cfg| {
+                    unit_drag(ui, &mut cfg.process.brim_width_mm, 0.0..=50.0, 0.2, "mm");
+                },
+            );
+            diff_row(
+                app,
+                ui,
+                p,
+                "Brim-object gap",
+                "process.brim_object_gap_mm",
+                |ui, cfg| {
+                    unit_drag(
+                        ui,
+                        &mut cfg.process.brim_object_gap_mm,
+                        0.0..=5.0,
+                        0.02,
+                        "mm",
+                    );
+                },
+            );
         }
         BrimType::MouseEars => {
-            setting_row(ui, p, "Ear diameter", |ui| {
-                unit_drag(
-                    ui,
-                    &mut proc_cfg.brim_ear_diameter_mm,
-                    2.0..=50.0,
-                    0.5,
-                    "mm",
-                );
-            });
-            setting_row(ui, p, "Max corner angle", |ui| {
-                unit_drag(
-                    ui,
-                    &mut proc_cfg.brim_ear_max_angle_deg,
-                    10.0..=175.0,
-                    1.0,
-                    "°",
-                );
-            });
-            setting_row(ui, p, "Brim-object gap", |ui| {
-                unit_drag(ui, &mut proc_cfg.brim_object_gap_mm, 0.0..=5.0, 0.02, "mm");
-            });
+            diff_row(
+                app,
+                ui,
+                p,
+                "Ear diameter",
+                "process.brim_ear_diameter_mm",
+                |ui, cfg| {
+                    unit_drag(
+                        ui,
+                        &mut cfg.process.brim_ear_diameter_mm,
+                        2.0..=50.0,
+                        0.5,
+                        "mm",
+                    );
+                },
+            );
+            diff_row(
+                app,
+                ui,
+                p,
+                "Max corner angle",
+                "process.brim_ear_max_angle_deg",
+                |ui, cfg| {
+                    unit_drag(
+                        ui,
+                        &mut cfg.process.brim_ear_max_angle_deg,
+                        10.0..=175.0,
+                        1.0,
+                        "°",
+                    );
+                },
+            );
+            diff_row(
+                app,
+                ui,
+                p,
+                "Brim-object gap",
+                "process.brim_object_gap_mm",
+                |ui, cfg| {
+                    unit_drag(
+                        ui,
+                        &mut cfg.process.brim_object_gap_mm,
+                        0.0..=5.0,
+                        0.02,
+                        "mm",
+                    );
+                },
+            );
         }
     }
 
-    if proc_cfg.raft_layers > 0 && proc_cfg.effective_brim_type() != BrimType::NoBrim {
+    if app.session.config.process.raft_layers > 0
+        && app.session.config.process.effective_brim_type() != BrimType::NoBrim
+    {
         ui.label(
             RichText::new("Brim is bypassed while Raft is active.")
                 .size(10.5)
@@ -2258,173 +2937,320 @@ fn sec_strength_bed_adhesion(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &The
         );
     }
 
-    setting_row(ui, p, "Draft shield", |ui| {
-        egui::ComboBox::from_id_salt("adhesion_draft_shield")
-            .selected_text(proc_cfg.draft_shield.label())
-            .show_ui(ui, |ui| {
-                for ds in DraftShieldMode::ALL {
-                    if ui
-                        .selectable_value(&mut proc_cfg.draft_shield, ds, ds.label())
-                        .clicked()
-                    {
-                        match ds {
-                            DraftShieldMode::Disabled => {}
-                            DraftShieldMode::Limited => {
-                                if proc_cfg.skirt_height_layers <= 1 {
-                                    proc_cfg.skirt_height_layers = 10;
+    diff_row(
+        app,
+        ui,
+        p,
+        "Draft shield",
+        "process.draft_shield",
+        |ui, cfg| {
+            egui::ComboBox::from_id_salt("adhesion_draft_shield")
+                .selected_text(cfg.process.draft_shield.label())
+                .show_ui(ui, |ui| {
+                    for ds in DraftShieldMode::ALL {
+                        if ui
+                            .selectable_value(&mut cfg.process.draft_shield, ds, ds.label())
+                            .clicked()
+                        {
+                            match ds {
+                                DraftShieldMode::Disabled => {}
+                                DraftShieldMode::Limited => {
+                                    if cfg.process.skirt_height_layers <= 1 {
+                                        cfg.process.skirt_height_layers = 10;
+                                    }
+                                    if cfg.process.skirt_loops == 0 {
+                                        cfg.process.skirt_loops = 1;
+                                    }
                                 }
-                                if proc_cfg.skirt_loops == 0 {
-                                    proc_cfg.skirt_loops = 1;
-                                }
-                            }
-                            DraftShieldMode::Enabled => {
-                                if proc_cfg.skirt_loops == 0 {
-                                    proc_cfg.skirt_loops = 1;
+                                DraftShieldMode::Enabled => {
+                                    if cfg.process.skirt_loops == 0 {
+                                        cfg.process.skirt_loops = 1;
+                                    }
                                 }
                             }
                         }
                     }
-                }
-            });
-    });
+                });
+        },
+    );
 
-    setting_row(ui, p, "Skirt loops", |ui| {
-        unit_drag(ui, &mut proc_cfg.skirt_loops, 0..=20, 0.25, "");
-    });
-    if proc_cfg.effective_skirt_loops() > 0 {
-        setting_row(ui, p, "Skirt distance", |ui| {
-            unit_drag(ui, &mut proc_cfg.skirt_distance_mm, 0.0..=50.0, 0.2, "mm");
-        });
-        if proc_cfg.draft_shield != DraftShieldMode::Enabled {
-            setting_row(ui, p, "Skirt height", |ui| {
-                unit_drag(ui, &mut proc_cfg.skirt_height_layers, 1..=500, 0.25, "L");
-            });
+    diff_row(
+        app,
+        ui,
+        p,
+        "Skirt loops",
+        "process.skirt_loops",
+        |ui, cfg| {
+            unit_drag(ui, &mut cfg.process.skirt_loops, 0..=20, 0.25, "");
+        },
+    );
+    if app.session.config.process.effective_skirt_loops() > 0 {
+        diff_row(
+            app,
+            ui,
+            p,
+            "Skirt distance",
+            "process.skirt_distance_mm",
+            |ui, cfg| {
+                unit_drag(
+                    ui,
+                    &mut cfg.process.skirt_distance_mm,
+                    0.0..=50.0,
+                    0.2,
+                    "mm",
+                );
+            },
+        );
+        if app.session.config.process.draft_shield != DraftShieldMode::Enabled {
+            diff_row(
+                app,
+                ui,
+                p,
+                "Skirt height",
+                "process.skirt_height_layers",
+                |ui, cfg| {
+                    unit_drag(ui, &mut cfg.process.skirt_height_layers, 1..=500, 0.25, "L");
+                },
+            );
         }
     }
 
-    setting_row(ui, p, "Raft layers", |ui| {
-        unit_drag(ui, &mut proc_cfg.raft_layers, 0..=10, 0.25, "");
-    });
-    if proc_cfg.raft_layers > 0 {
-        setting_row(ui, p, "Raft expansion", |ui| {
-            unit_drag(ui, &mut proc_cfg.raft_expansion_mm, 0.0..=30.0, 0.2, "mm");
-        });
-        setting_row(ui, p, "Raft Z gap", |ui| {
-            unit_drag(
-                ui,
-                &mut proc_cfg.raft_contact_z_distance_mm,
-                0.0..=1.0,
-                0.02,
-                "mm",
-            );
-        });
-        let mut density_pct = proc_cfg.raft_first_layer_density * 100.0;
-        setting_row(ui, p, "Raft density", |ui| {
-            if unit_drag(ui, &mut density_pct, 20.0..=100.0, 1.0, "%").changed() {
-                proc_cfg.raft_first_layer_density = (density_pct / 100.0).clamp(0.20, 1.0);
-            }
-        });
+    diff_row(
+        app,
+        ui,
+        p,
+        "Raft layers",
+        "process.raft_layers",
+        |ui, cfg| {
+            unit_drag(ui, &mut cfg.process.raft_layers, 0..=10, 0.25, "");
+        },
+    );
+    if app.session.config.process.raft_layers > 0 {
+        diff_row(
+            app,
+            ui,
+            p,
+            "Raft expansion",
+            "process.raft_expansion_mm",
+            |ui, cfg| {
+                unit_drag(
+                    ui,
+                    &mut cfg.process.raft_expansion_mm,
+                    0.0..=30.0,
+                    0.2,
+                    "mm",
+                );
+            },
+        );
+        diff_row(
+            app,
+            ui,
+            p,
+            "Raft Z gap",
+            "process.raft_contact_z_distance_mm",
+            |ui, cfg| {
+                unit_drag(
+                    ui,
+                    &mut cfg.process.raft_contact_z_distance_mm,
+                    0.0..=1.0,
+                    0.02,
+                    "mm",
+                );
+            },
+        );
+        diff_row(
+            app,
+            ui,
+            p,
+            "Raft density",
+            "process.raft_first_layer_density",
+            |ui, cfg| {
+                let mut density_pct = cfg.process.raft_first_layer_density * 100.0;
+                if unit_drag(ui, &mut density_pct, 20.0..=100.0, 1.0, "%").changed() {
+                    cfg.process.raft_first_layer_density = (density_pct / 100.0).clamp(0.20, 1.0);
+                }
+            },
+        );
     }
 }
 
 fn sec_speed_print(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) {
-    let proc_cfg = &mut app.session.config.process;
-    setting_row(ui, p, "Outer wall", |ui| {
-        unit_drag(
-            ui,
-            &mut proc_cfg.outer_wall_speed_mm_s,
-            5.0..=500.0,
-            2.0,
-            "mm/s",
-        );
-    });
-    setting_row(ui, p, "Inner wall", |ui| {
-        unit_drag(
-            ui,
-            &mut proc_cfg.inner_wall_speed_mm_s,
-            5.0..=500.0,
-            2.0,
-            "mm/s",
-        );
-    });
-    setting_row(ui, p, "Sparse infill", |ui| {
-        unit_drag(
-            ui,
-            &mut proc_cfg.infill_speed_mm_s,
-            5.0..=600.0,
-            2.0,
-            "mm/s",
-        );
-    });
-    setting_row(ui, p, "First layer", |ui| {
-        unit_drag(
-            ui,
-            &mut proc_cfg.first_layer_speed_mm_s,
-            5.0..=200.0,
-            1.0,
-            "mm/s",
-        );
-    });
+    diff_row(
+        app,
+        ui,
+        p,
+        "Outer wall",
+        "process.outer_wall_speed_mm_s",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.process.outer_wall_speed_mm_s,
+                5.0..=500.0,
+                2.0,
+                "mm/s",
+            );
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Inner wall",
+        "process.inner_wall_speed_mm_s",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.process.inner_wall_speed_mm_s,
+                5.0..=500.0,
+                2.0,
+                "mm/s",
+            );
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Sparse infill",
+        "process.infill_speed_mm_s",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.process.infill_speed_mm_s,
+                5.0..=600.0,
+                2.0,
+                "mm/s",
+            );
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "First layer",
+        "process.first_layer_speed_mm_s",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.process.first_layer_speed_mm_s,
+                5.0..=200.0,
+                1.0,
+                "mm/s",
+            );
+        },
+    );
 }
 
 fn sec_speed_bridges_overhangs(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) {
-    let proc_cfg = &mut app.session.config.process;
-    let f = &mut app.session.config.filament;
-    setting_row(ui, p, "Detect bridges", |ui| {
-        toggle_switch(ui, p, &mut proc_cfg.detect_bridges);
-    });
-    setting_row(ui, p, "Bridge speed", |ui| {
-        unit_drag(
-            ui,
-            &mut proc_cfg.bridge_speed_mm_s,
-            5.0..=150.0,
-            1.0,
-            "mm/s",
-        );
-    });
-    setting_row(ui, p, "Bridge flow ratio", |ui| {
-        unit_drag(ui, &mut proc_cfg.bridge_flow_ratio, 0.5..=1.5, 0.02, "×");
-    });
-    setting_row(ui, p, "Bridge fan", |ui| {
-        unit_drag(ui, &mut f.bridge_fan_percent, 0..=100, 1.0, "%");
-    });
-    setting_row(ui, p, "Detect overhangs", |ui| {
-        toggle_switch(ui, p, &mut proc_cfg.detect_overhangs);
-    });
-    setting_row(ui, p, "Overhang angle", |ui| {
-        unit_drag(
-            ui,
-            &mut proc_cfg.overhang_threshold_deg,
-            10.0..=85.0,
-            1.0,
-            "°",
-        );
-    });
-    setting_row(ui, p, "Overhang speed", |ui| {
-        unit_drag(
-            ui,
-            &mut proc_cfg.overhang_speed_mm_s,
-            5.0..=150.0,
-            1.0,
-            "mm/s",
-        );
-    });
-    for (label, slot) in [
+    diff_row(
+        app,
+        ui,
+        p,
+        "Detect bridges",
+        "process.detect_bridges",
+        |ui, cfg| {
+            toggle_switch(ui, p, &mut cfg.process.detect_bridges);
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Bridge speed",
+        "process.bridge_speed_mm_s",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.process.bridge_speed_mm_s,
+                5.0..=150.0,
+                1.0,
+                "mm/s",
+            );
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Bridge flow ratio",
+        "process.bridge_flow_ratio",
+        |ui, cfg| {
+            unit_drag(ui, &mut cfg.process.bridge_flow_ratio, 0.5..=1.5, 0.02, "×");
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Bridge fan",
+        "filament.bridge_fan_percent",
+        |ui, cfg| {
+            unit_drag(ui, &mut cfg.filament.bridge_fan_percent, 0..=100, 1.0, "%");
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Detect overhangs",
+        "process.detect_overhangs",
+        |ui, cfg| {
+            toggle_switch(ui, p, &mut cfg.process.detect_overhangs);
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Overhang angle",
+        "process.overhang_threshold_deg",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.process.overhang_threshold_deg,
+                10.0..=85.0,
+                1.0,
+                "°",
+            );
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Overhang speed",
+        "process.overhang_speed_mm_s",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.process.overhang_speed_mm_s,
+                5.0..=150.0,
+                1.0,
+                "mm/s",
+            );
+        },
+    );
+    for (label, path, slot_fn) in [
         (
             "Overhang 10–25% (0=off)",
-            &mut proc_cfg.overhang_1_4_speed_mm_s,
+            "process.overhang_1_4_speed_mm_s",
+            (|c: &mut PrintConfig| &mut c.process.overhang_1_4_speed_mm_s)
+                as fn(&mut PrintConfig) -> &mut Option<f64>,
         ),
         (
             "Overhang 25–50% (0=off)",
-            &mut proc_cfg.overhang_2_4_speed_mm_s,
+            "process.overhang_2_4_speed_mm_s",
+            |c: &mut PrintConfig| &mut c.process.overhang_2_4_speed_mm_s,
         ),
         (
             "Overhang 75–100% (0=off)",
-            &mut proc_cfg.overhang_4_4_speed_mm_s,
+            "process.overhang_4_4_speed_mm_s",
+            |c: &mut PrintConfig| &mut c.process.overhang_4_4_speed_mm_s,
         ),
     ] {
-        let mut spd = slot.unwrap_or(0.0);
-        setting_row(ui, p, label, |ui| {
+        diff_row(app, ui, p, label, path, |ui, cfg| {
+            let slot = slot_fn(cfg);
+            let mut spd = slot.unwrap_or(0.0);
             if unit_drag(ui, &mut spd, 0.0..=300.0, 2.0, "mm/s").changed() {
                 *slot = if spd <= 0.0 { None } else { Some(spd.max(5.0)) };
             }
@@ -2433,57 +3259,127 @@ fn sec_speed_bridges_overhangs(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &T
 }
 
 fn sec_speed_cooling_flow(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) {
-    let f = &mut app.session.config.filament;
-    setting_row(ui, p, "Max volumetric flow", |ui| {
-        unit_drag(
-            ui,
-            &mut f.max_volumetric_speed_mm3_s,
-            0.5..=60.0,
-            0.2,
-            "mm³/s",
-        );
-    });
-    setting_row(ui, p, "Fan min", |ui| {
-        if unit_drag(ui, &mut f.fan_min_percent, 0..=100, 1.0, "%").changed()
-            && f.fan_min_percent > f.fan_max_percent
-        {
-            f.fan_max_percent = f.fan_min_percent;
-        }
-    });
-    setting_row(ui, p, "Fan max", |ui| {
-        if unit_drag(ui, &mut f.fan_max_percent, 0..=100, 1.0, "%").changed()
-            && f.fan_max_percent < f.fan_min_percent
-        {
-            f.fan_min_percent = f.fan_max_percent;
-        }
-    });
-    setting_row(ui, p, "Disable fan first layers", |ui| {
-        unit_drag(ui, &mut f.disable_fan_first_layers, 0..=20, 0.25, "");
-    });
-    setting_row(ui, p, "Slowdown layer time", |ui| {
-        unit_drag(ui, &mut f.slow_down_layer_time_s, 0.0..=60.0, 0.2, "s");
-    });
-    setting_row(ui, p, "Min slowdown speed", |ui| {
-        unit_drag(
-            ui,
-            &mut f.slow_down_min_speed_mm_s,
-            1.0..=100.0,
-            0.5,
-            "mm/s",
-        );
-    });
+    diff_row(
+        app,
+        ui,
+        p,
+        "Max volumetric flow",
+        "filament.max_volumetric_speed_mm3_s",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.filament.max_volumetric_speed_mm3_s,
+                0.5..=60.0,
+                0.2,
+                "mm³/s",
+            );
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Fan min",
+        "filament.fan_min_percent",
+        |ui, cfg| {
+            if unit_drag(ui, &mut cfg.filament.fan_min_percent, 0..=100, 1.0, "%").changed()
+                && cfg.filament.fan_min_percent > cfg.filament.fan_max_percent
+            {
+                cfg.filament.fan_max_percent = cfg.filament.fan_min_percent;
+            }
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Fan max",
+        "filament.fan_max_percent",
+        |ui, cfg| {
+            if unit_drag(ui, &mut cfg.filament.fan_max_percent, 0..=100, 1.0, "%").changed()
+                && cfg.filament.fan_max_percent < cfg.filament.fan_min_percent
+            {
+                cfg.filament.fan_min_percent = cfg.filament.fan_max_percent;
+            }
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Disable fan first layers",
+        "filament.disable_fan_first_layers",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.filament.disable_fan_first_layers,
+                0..=20,
+                0.25,
+                "",
+            );
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Slowdown layer time",
+        "filament.slow_down_layer_time_s",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.filament.slow_down_layer_time_s,
+                0.0..=60.0,
+                0.2,
+                "s",
+            );
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Min slowdown speed",
+        "filament.slow_down_min_speed_mm_s",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.filament.slow_down_min_speed_mm_s,
+                1.0..=100.0,
+                0.5,
+                "mm/s",
+            );
+        },
+    );
 }
 
 fn sec_speed_acceleration(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) {
-    let proc_cfg = &mut app.session.config.process;
-    for (label, opt_val) in [
-        ("Default", &mut proc_cfg.default_acceleration_mm_s2),
-        ("Outer wall", &mut proc_cfg.outer_wall_acceleration_mm_s2),
-        ("First layer", &mut proc_cfg.first_layer_acceleration_mm_s2),
-        ("Travel", &mut proc_cfg.travel_acceleration_mm_s2),
+    for (label, path, slot_fn) in [
+        (
+            "Default",
+            "process.default_acceleration_mm_s2",
+            (|c: &mut PrintConfig| &mut c.process.default_acceleration_mm_s2)
+                as fn(&mut PrintConfig) -> &mut Option<f64>,
+        ),
+        (
+            "Outer wall",
+            "process.outer_wall_acceleration_mm_s2",
+            |c: &mut PrintConfig| &mut c.process.outer_wall_acceleration_mm_s2,
+        ),
+        (
+            "First layer",
+            "process.first_layer_acceleration_mm_s2",
+            |c: &mut PrintConfig| &mut c.process.first_layer_acceleration_mm_s2,
+        ),
+        (
+            "Travel",
+            "process.travel_acceleration_mm_s2",
+            |c: &mut PrintConfig| &mut c.process.travel_acceleration_mm_s2,
+        ),
     ] {
-        let mut v = opt_val.unwrap_or(0.0);
-        setting_row(ui, p, label, |ui| {
+        diff_row(app, ui, p, label, path, |ui, cfg| {
+            let opt_val = slot_fn(cfg);
+            let mut v = opt_val.unwrap_or(0.0);
             if unit_drag(ui, &mut v, 0.0..=50_000.0, 50.0, "mm/s²").changed() {
                 *opt_val = if v <= 0.0 { None } else { Some(v.max(10.0)) };
             }
@@ -2492,173 +3388,421 @@ fn sec_speed_acceleration(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemeP
 }
 
 fn sec_support_auto(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) {
-    let sup = &mut app.session.config.process.support;
-    setting_row(ui, p, "Enable supports", |ui| {
-        toggle_switch(ui, p, &mut sup.enabled);
-    });
-    setting_row(ui, p, "Support style", |ui| {
-        egui::ComboBox::from_id_salt("support_style")
-            .selected_text(sup.style.label())
-            .show_ui(ui, |ui| {
-                for st in SupportStyle::ALL {
-                    ui.selectable_value(&mut sup.style, st, st.label());
-                }
-            });
-    });
-    setting_row(ui, p, "On build plate only", |ui| {
-        toggle_switch(ui, p, &mut sup.on_build_plate_only);
-    });
-    setting_row(ui, p, "Threshold angle", |ui| {
-        unit_drag(ui, &mut sup.threshold_angle_deg, 10.0..=85.0, 1.0, "°");
-    });
-    setting_row(ui, p, "Top Z gap", |ui| {
-        unit_drag(ui, &mut sup.top_z_distance_mm, 0.0..=2.0, 0.05, "mm");
-    });
-    setting_row(ui, p, "XY clearance", |ui| {
-        unit_drag(ui, &mut sup.xy_distance_mm, 0.0..=5.0, 0.05, "mm");
-    });
-    setting_row(ui, p, "Pattern spacing", |ui| {
-        unit_drag(ui, &mut sup.base_pattern_spacing_mm, 0.5..=20.0, 0.1, "mm");
-    });
-    setting_row(ui, p, "Interface layers", |ui| {
-        unit_drag(ui, &mut sup.interface_layers, 0..=8, 0.25, "");
-    });
+    diff_row(
+        app,
+        ui,
+        p,
+        "Enable supports",
+        "process.support.enabled",
+        |ui, cfg| {
+            toggle_switch(ui, p, &mut cfg.process.support.enabled);
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Support style",
+        "process.support.style",
+        |ui, cfg| {
+            egui::ComboBox::from_id_salt("support_style")
+                .selected_text(cfg.process.support.style.label())
+                .show_ui(ui, |ui| {
+                    for st in SupportStyle::ALL {
+                        ui.selectable_value(&mut cfg.process.support.style, st, st.label());
+                    }
+                });
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "On build plate only",
+        "process.support.on_build_plate_only",
+        |ui, cfg| {
+            toggle_switch(ui, p, &mut cfg.process.support.on_build_plate_only);
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Threshold angle",
+        "process.support.threshold_angle_deg",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.process.support.threshold_angle_deg,
+                10.0..=85.0,
+                1.0,
+                "°",
+            );
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Top Z gap",
+        "process.support.top_z_distance_mm",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.process.support.top_z_distance_mm,
+                0.0..=2.0,
+                0.05,
+                "mm",
+            );
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "XY clearance",
+        "process.support.xy_distance_mm",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.process.support.xy_distance_mm,
+                0.0..=5.0,
+                0.05,
+                "mm",
+            );
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Pattern spacing",
+        "process.support.base_pattern_spacing_mm",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.process.support.base_pattern_spacing_mm,
+                0.5..=20.0,
+                0.1,
+                "mm",
+            );
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Interface layers",
+        "process.support.interface_layers",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.process.support.interface_layers,
+                0..=8,
+                0.25,
+                "",
+            );
+        },
+    );
 }
 
 fn sec_support_tree(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) {
-    let tr = &mut app.session.config.process.support.tree;
-    setting_row(ui, p, "Max branch angle", |ui| {
-        unit_drag(ui, &mut tr.max_branch_angle_deg, 10.0..=70.0, 1.0, "°");
-    });
-    setting_row(ui, p, "Tip diameter", |ui| {
-        unit_drag(
-            ui,
-            &mut tr.tip_diameter_mm,
-            0.4..=tr.max_trunk_diameter_mm.min(10.0),
-            0.1,
-            "mm",
-        );
-    });
-    setting_row(ui, p, "Branch diameter", |ui| {
-        unit_drag(
-            ui,
-            &mut tr.branch_diameter_mm,
-            0.6..=tr.max_trunk_diameter_mm.min(20.0),
-            0.1,
-            "mm",
-        );
-    });
-    setting_row(ui, p, "Max trunk diameter", |ui| {
-        if unit_drag(ui, &mut tr.max_trunk_diameter_mm, 1.0..=50.0, 0.2, "mm").changed() {
-            tr.tip_diameter_mm = tr.tip_diameter_mm.min(tr.max_trunk_diameter_mm);
-            tr.branch_diameter_mm = tr.branch_diameter_mm.min(tr.max_trunk_diameter_mm);
-        }
-    });
-    setting_row(ui, p, "Branch distance", |ui| {
-        unit_drag(ui, &mut tr.branch_distance_mm, 0.8..=25.0, 0.2, "mm");
-    });
-    setting_row(ui, p, "Branch wall loops", |ui| {
-        unit_drag(ui, &mut tr.branch_wall_loops, 1..=6, 0.25, "");
-    });
-    setting_row(ui, p, "Trunk base flare", |ui| {
-        unit_drag(ui, &mut tr.trunk_base_flare_mm, 0.0..=10.0, 0.1, "mm");
-    });
+    diff_row(
+        app,
+        ui,
+        p,
+        "Max branch angle",
+        "process.support.tree.max_branch_angle_deg",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.process.support.tree.max_branch_angle_deg,
+                10.0..=70.0,
+                1.0,
+                "°",
+            );
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Tip diameter",
+        "process.support.tree.tip_diameter_mm",
+        |ui, cfg| {
+            let max_d = cfg.process.support.tree.max_trunk_diameter_mm.min(10.0);
+            unit_drag(
+                ui,
+                &mut cfg.process.support.tree.tip_diameter_mm,
+                0.4..=max_d,
+                0.1,
+                "mm",
+            );
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Branch diameter",
+        "process.support.tree.branch_diameter_mm",
+        |ui, cfg| {
+            let max_d = cfg.process.support.tree.max_trunk_diameter_mm.min(20.0);
+            unit_drag(
+                ui,
+                &mut cfg.process.support.tree.branch_diameter_mm,
+                0.6..=max_d,
+                0.1,
+                "mm",
+            );
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Max trunk diameter",
+        "process.support.tree.max_trunk_diameter_mm",
+        |ui, cfg| {
+            let tr = &mut cfg.process.support.tree;
+            if unit_drag(ui, &mut tr.max_trunk_diameter_mm, 1.0..=50.0, 0.2, "mm").changed() {
+                tr.tip_diameter_mm = tr.tip_diameter_mm.min(tr.max_trunk_diameter_mm);
+                tr.branch_diameter_mm = tr.branch_diameter_mm.min(tr.max_trunk_diameter_mm);
+            }
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Branch distance",
+        "process.support.tree.branch_distance_mm",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.process.support.tree.branch_distance_mm,
+                0.8..=25.0,
+                0.2,
+                "mm",
+            );
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Branch wall loops",
+        "process.support.tree.branch_wall_loops",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.process.support.tree.branch_wall_loops,
+                1..=6,
+                0.25,
+                "",
+            );
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Trunk base flare",
+        "process.support.tree.trunk_base_flare_mm",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.process.support.tree.trunk_base_flare_mm,
+                0.0..=10.0,
+                0.1,
+                "mm",
+            );
+        },
+    );
 }
 
 fn sec_finish_ironing(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) {
-    let proc_cfg = &mut app.session.config.process;
-    setting_row(ui, p, "Ironing mode", |ui| {
-        egui::ComboBox::from_id_salt("ironing_mode")
-            .selected_text(proc_cfg.ironing.mode.label())
-            .show_ui(ui, |ui| {
-                for mode in IroningType::ALL {
-                    ui.selectable_value(&mut proc_cfg.ironing.mode, mode, mode.label());
-                }
-            });
-    });
-    let mut iron_flow_pct = proc_cfg.ironing.flow_ratio * 100.0;
-    setting_row(ui, p, "Ironing flow", |ui| {
-        if unit_drag(ui, &mut iron_flow_pct, 1.0..=50.0, 0.5, "%").changed() {
-            proc_cfg.ironing.flow_ratio = (iron_flow_pct / 100.0).clamp(0.01, 0.5);
-        }
-    });
-    setting_row(ui, p, "Line spacing", |ui| {
-        unit_drag(
-            ui,
-            &mut proc_cfg.ironing.line_spacing_mm,
-            0.04..=1.0,
-            0.01,
-            "mm",
-        );
-    });
-    setting_row(ui, p, "Perimeter inset", |ui| {
-        unit_drag(ui, &mut proc_cfg.ironing.inset_mm, 0.0..=5.0, 0.02, "mm");
-    });
-    setting_row(ui, p, "Ironing speed", |ui| {
-        unit_drag(
-            ui,
-            &mut proc_cfg.ironing.speed_mm_s,
-            5.0..=200.0,
-            1.0,
-            "mm/s",
-        );
-    });
+    diff_row(
+        app,
+        ui,
+        p,
+        "Ironing mode",
+        "process.ironing.mode",
+        |ui, cfg| {
+            egui::ComboBox::from_id_salt("ironing_mode")
+                .selected_text(cfg.process.ironing.mode.label())
+                .show_ui(ui, |ui| {
+                    for mode in IroningType::ALL {
+                        ui.selectable_value(&mut cfg.process.ironing.mode, mode, mode.label());
+                    }
+                });
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Ironing flow",
+        "process.ironing.flow_ratio",
+        |ui, cfg| {
+            let mut iron_flow_pct = cfg.process.ironing.flow_ratio * 100.0;
+            if unit_drag(ui, &mut iron_flow_pct, 1.0..=50.0, 0.5, "%").changed() {
+                cfg.process.ironing.flow_ratio = (iron_flow_pct / 100.0).clamp(0.01, 0.5);
+            }
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Line spacing",
+        "process.ironing.line_spacing_mm",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.process.ironing.line_spacing_mm,
+                0.04..=1.0,
+                0.01,
+                "mm",
+            );
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Perimeter inset",
+        "process.ironing.inset_mm",
+        |ui, cfg| {
+            unit_drag(ui, &mut cfg.process.ironing.inset_mm, 0.0..=5.0, 0.02, "mm");
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Ironing speed",
+        "process.ironing.speed_mm_s",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.process.ironing.speed_mm_s,
+                5.0..=200.0,
+                1.0,
+                "mm/s",
+            );
+        },
+    );
 }
 
 fn sec_finish_scarf(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) {
-    let proc_cfg = &mut app.session.config.process;
-    setting_row(ui, p, "Enable scarf seams", |ui| {
-        toggle_switch(ui, p, &mut proc_cfg.scarf_seam.enabled);
-    });
-    setting_row(ui, p, "Scarf length", |ui| {
-        unit_drag(
-            ui,
-            &mut proc_cfg.scarf_seam.length_mm,
-            1.0..=200.0,
-            0.5,
-            "mm",
-        );
-    });
-    setting_row(ui, p, "Scarf steps", |ui| {
-        unit_drag(ui, &mut proc_cfg.scarf_seam.steps, 2..=64, 0.5, "");
-    });
-    let mut start_pct = proc_cfg.scarf_seam.start_height_ratio * 100.0;
-    setting_row(ui, p, "Start height", |ui| {
-        if unit_drag(ui, &mut start_pct, 2.0..=50.0, 1.0, "%").changed() {
-            proc_cfg.scarf_seam.start_height_ratio = (start_pct / 100.0).clamp(0.02, 0.50);
-        }
-    });
-    let mut flow_pct = proc_cfg.scarf_seam.flow_ratio * 100.0;
-    setting_row(ui, p, "Scarf flow", |ui| {
-        if unit_drag(ui, &mut flow_pct, 50.0..=150.0, 1.0, "%").changed() {
-            proc_cfg.scarf_seam.flow_ratio = (flow_pct / 100.0).clamp(0.5, 1.5);
-        }
-    });
+    diff_row(
+        app,
+        ui,
+        p,
+        "Enable scarf seams",
+        "process.scarf_seam.enabled",
+        |ui, cfg| {
+            toggle_switch(ui, p, &mut cfg.process.scarf_seam.enabled);
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Scarf length",
+        "process.scarf_seam.length_mm",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.process.scarf_seam.length_mm,
+                1.0..=200.0,
+                0.5,
+                "mm",
+            );
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Scarf steps",
+        "process.scarf_seam.steps",
+        |ui, cfg| {
+            unit_drag(ui, &mut cfg.process.scarf_seam.steps, 2..=64, 0.5, "");
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Start height",
+        "process.scarf_seam.start_height_ratio",
+        |ui, cfg| {
+            let mut start_pct = cfg.process.scarf_seam.start_height_ratio * 100.0;
+            if unit_drag(ui, &mut start_pct, 2.0..=50.0, 1.0, "%").changed() {
+                cfg.process.scarf_seam.start_height_ratio = (start_pct / 100.0).clamp(0.02, 0.50);
+            }
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Scarf flow",
+        "process.scarf_seam.flow_ratio",
+        |ui, cfg| {
+            let mut flow_pct = cfg.process.scarf_seam.flow_ratio * 100.0;
+            if unit_drag(ui, &mut flow_pct, 50.0..=150.0, 1.0, "%").changed() {
+                cfg.process.scarf_seam.flow_ratio = (flow_pct / 100.0).clamp(0.5, 1.5);
+            }
+        },
+    );
 }
 
 fn sec_finish_arc(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) {
-    let proc_cfg = &mut app.session.config.process;
-    setting_row(ui, p, "Enable G2/G3 arcs", |ui| {
-        toggle_switch(ui, p, &mut proc_cfg.arc_fitting);
-    });
-    setting_row(ui, p, "Arc tolerance", |ui| {
-        unit_drag(ui, &mut proc_cfg.arc_tolerance_mm, 0.002..=0.5, 0.005, "mm");
-    });
+    diff_row(
+        app,
+        ui,
+        p,
+        "Enable G2/G3 arcs",
+        "process.arc_fitting",
+        |ui, cfg| {
+            toggle_switch(ui, p, &mut cfg.process.arc_fitting);
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Arc tolerance",
+        "process.arc_tolerance_mm",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.process.arc_tolerance_mm,
+                0.002..=0.5,
+                0.005,
+                "mm",
+            );
+        },
+    );
 }
 
 fn filament_opt_drag_row(
+    app: &mut LayerCraftApp,
     ui: &mut egui::Ui,
     p: &ThemePalette,
     label: &str,
-    fil_opt: &mut Option<f64>,
-    machine_val: &mut f64,
-    range: std::ops::RangeInclusive<f64>,
-    step: f64,
+    path: &str,
+    get_mut: fn(&mut PrintConfig) -> (&mut Option<f64>, &mut f64),
+    (min_v, max_v, step): (f64, f64, f64),
 ) {
-    let mut enabled = fil_opt.is_some();
-    setting_row(ui, p, label, |ui| {
+    diff_row(app, ui, p, label, path, |ui, cfg| {
+        let (fil_opt, machine_val) = get_mut(cfg);
+        let mut enabled = fil_opt.is_some();
         if let Some(val) = fil_opt
-            && unit_drag(ui, val, range, step, "mm").changed()
+            && unit_drag(ui, val, min_v..=max_v, step, "mm").changed()
         {
             *machine_val = *val;
         }
@@ -2679,64 +3823,148 @@ fn draw_machine_tab(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette
         None,
         true,
         |ui| {
-            let m = &mut app.session.config.machine;
-            setting_row(ui, p, "Firmware flavor", |ui| {
-                egui::ComboBox::from_id_salt("flavor_sel")
-                    .selected_text(m.flavor.label())
-                    .show_ui(ui, |ui| {
-                        for fl in GcodeFlavor::ALL {
-                            ui.selectable_value(&mut m.flavor, fl, fl.label());
-                        }
-                    });
-            });
-            setting_row(ui, p, "Nozzle diameter", |ui| {
-                unit_drag(ui, &mut m.nozzle_diameter_mm, 0.15..=1.20, 0.05, "mm");
-            });
-            setting_row(ui, p, "High-flow nozzle", |ui| {
-                toggle_switch(ui, p, &mut m.nozzle_high_flow);
-            });
-            setting_row(ui, p, "Bed width (X)", |ui| {
-                bed_changed |=
-                    unit_drag(ui, &mut m.bed_width_mm, 50.0..=600.0, 1.0, "mm").changed();
-            });
-            setting_row(ui, p, "Bed depth (Y)", |ui| {
-                bed_changed |=
-                    unit_drag(ui, &mut m.bed_depth_mm, 50.0..=600.0, 1.0, "mm").changed();
-            });
-            setting_row(ui, p, "Bed height (Z)", |ui| {
-                unit_drag(ui, &mut m.bed_height_mm, 50.0..=600.0, 1.0, "mm");
-            });
-            setting_row(ui, p, "Relative extrusion", |ui| {
-                toggle_switch(ui, p, &mut m.relative_extrusion);
-            });
-            setting_row(ui, p, "Emit M73 progress", |ui| {
-                toggle_switch(ui, p, &mut m.emit_progress_m73);
-            });
-            setting_row(ui, p, "Binary G-code (.bgcode)", |ui| {
-                toggle_switch(ui, p, &mut m.binary_gcode);
-            });
-            setting_row(ui, p, "Label objects (Cancel-Object)", |ui| {
-                toggle_switch(ui, p, &mut m.label_objects);
-            });
-            let mut thumb_enabled = !m.thumbnails.is_empty();
-            setting_row(ui, p, "Embed G-code thumbnails", |ui| {
-                if toggle_switch(ui, p, &mut thumb_enabled).changed() {
-                    if thumb_enabled {
-                        if m.flavor == GcodeFlavor::MarlinBuddy {
-                            m.thumbnails = vec![
-                                ThumbnailSize::qoi(16, 16),
-                                ThumbnailSize::qoi(313, 173),
-                                ThumbnailSize::qoi(440, 240),
-                                ThumbnailSize::png(160, 120),
-                            ];
+            diff_row(
+                app,
+                ui,
+                p,
+                "Firmware flavor",
+                "machine.flavor",
+                |ui, cfg| {
+                    egui::ComboBox::from_id_salt("flavor_sel")
+                        .selected_text(cfg.machine.flavor.label())
+                        .show_ui(ui, |ui| {
+                            for fl in GcodeFlavor::ALL {
+                                ui.selectable_value(&mut cfg.machine.flavor, fl, fl.label());
+                            }
+                        });
+                },
+            );
+            diff_row(
+                app,
+                ui,
+                p,
+                "Nozzle diameter",
+                "machine.nozzle_diameter_mm",
+                |ui, cfg| {
+                    unit_drag(
+                        ui,
+                        &mut cfg.machine.nozzle_diameter_mm,
+                        0.15..=1.20,
+                        0.05,
+                        "mm",
+                    );
+                },
+            );
+            diff_row(
+                app,
+                ui,
+                p,
+                "High-flow nozzle",
+                "machine.nozzle_high_flow",
+                |ui, cfg| {
+                    toggle_switch(ui, p, &mut cfg.machine.nozzle_high_flow);
+                },
+            );
+            diff_row(
+                app,
+                ui,
+                p,
+                "Bed width (X)",
+                "machine.bed_width_mm",
+                |ui, cfg| {
+                    bed_changed |=
+                        unit_drag(ui, &mut cfg.machine.bed_width_mm, 50.0..=600.0, 1.0, "mm")
+                            .changed();
+                },
+            );
+            diff_row(
+                app,
+                ui,
+                p,
+                "Bed depth (Y)",
+                "machine.bed_depth_mm",
+                |ui, cfg| {
+                    bed_changed |=
+                        unit_drag(ui, &mut cfg.machine.bed_depth_mm, 50.0..=600.0, 1.0, "mm")
+                            .changed();
+                },
+            );
+            diff_row(
+                app,
+                ui,
+                p,
+                "Bed height (Z)",
+                "machine.bed_height_mm",
+                |ui, cfg| {
+                    unit_drag(ui, &mut cfg.machine.bed_height_mm, 50.0..=600.0, 1.0, "mm");
+                },
+            );
+            diff_row(
+                app,
+                ui,
+                p,
+                "Relative extrusion",
+                "machine.relative_extrusion",
+                |ui, cfg| {
+                    toggle_switch(ui, p, &mut cfg.machine.relative_extrusion);
+                },
+            );
+            diff_row(
+                app,
+                ui,
+                p,
+                "Emit M73 progress",
+                "machine.emit_progress_m73",
+                |ui, cfg| {
+                    toggle_switch(ui, p, &mut cfg.machine.emit_progress_m73);
+                },
+            );
+            diff_row(
+                app,
+                ui,
+                p,
+                "Binary G-code (.bgcode)",
+                "machine.binary_gcode",
+                |ui, cfg| {
+                    toggle_switch(ui, p, &mut cfg.machine.binary_gcode);
+                },
+            );
+            diff_row(
+                app,
+                ui,
+                p,
+                "Label objects (Cancel-Object)",
+                "machine.label_objects",
+                |ui, cfg| {
+                    toggle_switch(ui, p, &mut cfg.machine.label_objects);
+                },
+            );
+            diff_row(
+                app,
+                ui,
+                p,
+                "Embed G-code thumbnails",
+                "machine.thumbnails",
+                |ui, cfg| {
+                    let mut thumb_enabled = !cfg.machine.thumbnails.is_empty();
+                    if toggle_switch(ui, p, &mut thumb_enabled).changed() {
+                        if thumb_enabled {
+                            if cfg.machine.flavor == GcodeFlavor::MarlinBuddy {
+                                cfg.machine.thumbnails = vec![
+                                    ThumbnailSize::qoi(16, 16),
+                                    ThumbnailSize::qoi(313, 173),
+                                    ThumbnailSize::qoi(440, 240),
+                                    ThumbnailSize::png(160, 120),
+                                ];
+                            } else {
+                                cfg.machine.thumbnails = vec![ThumbnailSize::png(160, 120)];
+                            }
                         } else {
-                            m.thumbnails = vec![ThumbnailSize::png(160, 120)];
+                            cfg.machine.thumbnails.clear();
                         }
-                    } else {
-                        m.thumbnails.clear();
                     }
-                }
-            });
+                },
+            );
         },
     );
 
@@ -2753,79 +3981,124 @@ fn draw_machine_tab(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette
         None,
         true,
         |ui| {
-            let cfg = &mut app.session.config;
-            setting_row(ui, p, "Nozzle temp", |ui| {
-                unit_drag(ui, &mut cfg.filament.nozzle_temp_c, 150..=340, 1.0, "°C");
-            });
-            setting_row(ui, p, "Bed temp", |ui| {
+            diff_row(
+                app,
+                ui,
+                p,
+                "Nozzle temp",
+                "filament.nozzle_temp_c",
+                |ui, cfg| {
+                    unit_drag(ui, &mut cfg.filament.nozzle_temp_c, 150..=340, 1.0, "°C");
+                },
+            );
+            diff_row(app, ui, p, "Bed temp", "filament.bed_temp_c", |ui, cfg| {
                 unit_drag(ui, &mut cfg.filament.bed_temp_c, 0..=130, 1.0, "°C");
             });
-            setting_row(ui, p, "Flow ratio", |ui| {
-                unit_drag(ui, &mut cfg.filament.flow_ratio, 0.5..=1.5, 0.01, "×");
-            });
-            let mut ch_val = cfg.filament.chamber_temp_c.unwrap_or(0);
-            setting_row(ui, p, "Chamber (0=off)", |ui| {
-                if unit_drag(ui, &mut ch_val, 0..=100, 1.0, "°C").changed() {
-                    cfg.filament.chamber_temp_c = if ch_val == 0 { None } else { Some(ch_val) };
-                }
-            });
-            let mut pa_val = cfg.filament.pressure_advance.unwrap_or(0.0);
-            setting_row(ui, p, "Pressure advance", |ui| {
-                if unit_drag(ui, &mut pa_val, 0.0..=1.0, 0.002, "").changed() {
-                    cfg.filament.pressure_advance = if pa_val <= 0.0 { None } else { Some(pa_val) };
-                }
-            });
+            diff_row(
+                app,
+                ui,
+                p,
+                "Flow ratio",
+                "filament.flow_ratio",
+                |ui, cfg| {
+                    unit_drag(ui, &mut cfg.filament.flow_ratio, 0.5..=1.5, 0.01, "×");
+                },
+            );
+            diff_row(
+                app,
+                ui,
+                p,
+                "Chamber (0=off)",
+                "filament.chamber_temp_c",
+                |ui, cfg| {
+                    let mut ch_val = cfg.filament.chamber_temp_c.unwrap_or(0);
+                    if unit_drag(ui, &mut ch_val, 0..=100, 1.0, "°C").changed() {
+                        cfg.filament.chamber_temp_c = if ch_val == 0 { None } else { Some(ch_val) };
+                    }
+                },
+            );
+            diff_row(
+                app,
+                ui,
+                p,
+                "Pressure advance",
+                "filament.pressure_advance",
+                |ui, cfg| {
+                    let mut pa_val = cfg.filament.pressure_advance.unwrap_or(0.0);
+                    if unit_drag(ui, &mut pa_val, 0.0..=1.0, 0.002, "").changed() {
+                        cfg.filament.pressure_advance =
+                            if pa_val <= 0.0 { None } else { Some(pa_val) };
+                    }
+                },
+            );
             filament_opt_drag_row(
+                app,
                 ui,
                 p,
                 "Retraction override",
-                &mut cfg.filament.retraction_length_mm,
-                &mut cfg.machine.retraction_length_mm,
-                0.0..=15.0,
-                0.05,
+                "filament.retraction_length_mm",
+                |c| {
+                    (
+                        &mut c.filament.retraction_length_mm,
+                        &mut c.machine.retraction_length_mm,
+                    )
+                },
+                (0.0, 15.0, 0.05),
             );
             filament_opt_drag_row(
+                app,
                 ui,
                 p,
                 "Wipe override",
-                &mut cfg.filament.wipe_distance_mm,
-                &mut cfg.machine.wipe_distance_mm,
-                0.0..=10.0,
-                0.1,
+                "filament.wipe_distance_mm",
+                |c| {
+                    (
+                        &mut c.filament.wipe_distance_mm,
+                        &mut c.machine.wipe_distance_mm,
+                    )
+                },
+                (0.0, 10.0, 0.1),
             );
             filament_opt_drag_row(
+                app,
                 ui,
                 p,
                 "Z-hop override",
-                &mut cfg.filament.z_hop_mm,
-                &mut cfg.machine.z_hop_mm,
-                0.0..=5.0,
-                0.05,
+                "filament.z_hop_mm",
+                |c| (&mut c.filament.z_hop_mm, &mut c.machine.z_hop_mm),
+                (0.0, 5.0, 0.05),
             );
-            let mut has_zt = cfg.filament.z_hop_type.is_some();
-            setting_row(ui, p, "Z-hop type override", |ui| {
-                if let Some(zt) = &mut cfg.filament.z_hop_type {
-                    let mut selected = *zt;
-                    egui::ComboBox::from_id_salt("filament_z_hop_type")
-                        .selected_text(selected.label())
-                        .show_ui(ui, |ui| {
-                            for opt in ZHopType::ALL {
-                                ui.selectable_value(&mut selected, opt, opt.label());
-                            }
-                        });
-                    if selected != *zt {
-                        *zt = selected;
-                        cfg.machine.z_hop_type = selected;
+            diff_row(
+                app,
+                ui,
+                p,
+                "Z-hop type override",
+                "filament.z_hop_type",
+                |ui, cfg| {
+                    let mut has_zt = cfg.filament.z_hop_type.is_some();
+                    if let Some(zt) = &mut cfg.filament.z_hop_type {
+                        let mut selected = *zt;
+                        egui::ComboBox::from_id_salt("filament_z_hop_type")
+                            .selected_text(selected.label())
+                            .show_ui(ui, |ui| {
+                                for opt in ZHopType::ALL {
+                                    ui.selectable_value(&mut selected, opt, opt.label());
+                                }
+                            });
+                        if selected != *zt {
+                            *zt = selected;
+                            cfg.machine.z_hop_type = selected;
+                        }
                     }
-                }
-                if toggle_switch(ui, p, &mut has_zt).changed() {
-                    cfg.filament.z_hop_type = if has_zt {
-                        Some(cfg.machine.z_hop_type)
-                    } else {
-                        None
-                    };
-                }
-            });
+                    if toggle_switch(ui, p, &mut has_zt).changed() {
+                        cfg.filament.z_hop_type = if has_zt {
+                            Some(cfg.machine.z_hop_type)
+                        } else {
+                            None
+                        };
+                    }
+                },
+            );
         },
     );
 
@@ -2838,20 +4111,26 @@ fn draw_machine_tab(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette
         None,
         false,
         |ui| {
-            let cfg = &mut app.session.config;
-            setting_row(ui, p, "Retract length", |ui| {
-                unit_drag(
-                    ui,
-                    &mut cfg.machine.retraction_length_mm,
-                    0.0..=15.0,
-                    0.05,
-                    "mm",
-                );
-            });
-            setting_row(ui, p, "Z-hop", |ui| {
+            diff_row(
+                app,
+                ui,
+                p,
+                "Retract length",
+                "machine.retraction_length_mm",
+                |ui, cfg| {
+                    unit_drag(
+                        ui,
+                        &mut cfg.machine.retraction_length_mm,
+                        0.0..=15.0,
+                        0.05,
+                        "mm",
+                    );
+                },
+            );
+            diff_row(app, ui, p, "Z-hop", "machine.z_hop_mm", |ui, cfg| {
                 unit_drag(ui, &mut cfg.machine.z_hop_mm, 0.0..=5.0, 0.05, "mm");
             });
-            setting_row(ui, p, "Z-hop type", |ui| {
+            diff_row(app, ui, p, "Z-hop type", "machine.z_hop_type", |ui, cfg| {
                 egui::ComboBox::from_id_salt("machine_z_hop_type")
                     .selected_text(cfg.machine.z_hop_type.label())
                     .show_ui(ui, |ui| {
@@ -2860,38 +4139,80 @@ fn draw_machine_tab(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette
                         }
                     });
             });
-            setting_row(ui, p, "Wipe on retract", |ui| {
-                toggle_switch(ui, p, &mut cfg.machine.wipe_on_retract);
-            });
-            setting_row(ui, p, "Wipe distance", |ui| {
-                unit_drag(ui, &mut cfg.machine.wipe_distance_mm, 0.0..=10.0, 0.1, "mm");
-            });
-            setting_row(ui, p, "Reduce infill retractions", |ui| {
-                toggle_switch(ui, p, &mut cfg.process.reduce_infill_retraction);
-            });
-            if cfg.process.reduce_infill_retraction {
-                setting_row(ui, p, "Max infill jump (0=∞)", |ui| {
+            diff_row(
+                app,
+                ui,
+                p,
+                "Wipe on retract",
+                "machine.wipe_on_retract",
+                |ui, cfg| {
+                    toggle_switch(ui, p, &mut cfg.machine.wipe_on_retract);
+                },
+            );
+            diff_row(
+                app,
+                ui,
+                p,
+                "Wipe distance",
+                "machine.wipe_distance_mm",
+                |ui, cfg| {
+                    unit_drag(ui, &mut cfg.machine.wipe_distance_mm, 0.0..=10.0, 0.1, "mm");
+                },
+            );
+            diff_row(
+                app,
+                ui,
+                p,
+                "Reduce infill retractions",
+                "process.reduce_infill_retraction",
+                |ui, cfg| {
+                    toggle_switch(ui, p, &mut cfg.process.reduce_infill_retraction);
+                },
+            );
+            if app.session.config.process.reduce_infill_retraction {
+                diff_row(
+                    app,
+                    ui,
+                    p,
+                    "Max infill jump (0=∞)",
+                    "process.reduce_infill_retraction_max_distance_mm",
+                    |ui, cfg| {
+                        unit_drag(
+                            ui,
+                            &mut cfg.process.reduce_infill_retraction_max_distance_mm,
+                            0.0..=100.0,
+                            0.5,
+                            "mm",
+                        );
+                    },
+                );
+            }
+            diff_row(
+                app,
+                ui,
+                p,
+                "Avoid crossing walls",
+                "process.avoid_crossing_perimeters",
+                |ui, cfg| {
+                    toggle_switch(ui, p, &mut cfg.process.avoid_crossing_perimeters);
+                },
+            );
+            diff_row(
+                app,
+                ui,
+                p,
+                "Max detour (0=∞)",
+                "process.avoid_crossing_perimeters_max_detour_mm",
+                |ui, cfg| {
                     unit_drag(
                         ui,
-                        &mut cfg.process.reduce_infill_retraction_max_distance_mm,
-                        0.0..=100.0,
-                        0.5,
+                        &mut cfg.process.avoid_crossing_perimeters_max_detour_mm,
+                        0.0..=500.0,
+                        1.0,
                         "mm",
                     );
-                });
-            }
-            setting_row(ui, p, "Avoid crossing walls", |ui| {
-                toggle_switch(ui, p, &mut cfg.process.avoid_crossing_perimeters);
-            });
-            setting_row(ui, p, "Max detour (0=∞)", |ui| {
-                unit_drag(
-                    ui,
-                    &mut cfg.process.avoid_crossing_perimeters_max_detour_mm,
-                    0.0..=500.0,
-                    1.0,
-                    "mm",
-                );
-            });
+                },
+            );
         },
     );
 
@@ -2910,12 +4231,15 @@ fn draw_machine_tab(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette
         },
         has_custom_macros,
         |ui| {
-            let m = &mut app.session.config.machine;
-            ui.label(
-                RichText::new("Start G-code (empty = built-in):")
-                    .size(11.0)
-                    .color(p.text_secondary),
+            diff_row(
+                app,
+                ui,
+                p,
+                "Start G-code (empty = built-in)",
+                "machine.start_gcode",
+                |_, _| {},
             );
+            let m = &mut app.session.config.machine;
             let mut start_buf = m.start_gcode.clone().unwrap_or_default();
             if ui
                 .add(
@@ -2934,11 +4258,15 @@ fn draw_machine_tab(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette
             }
 
             ui.add_space(6.0);
-            ui.label(
-                RichText::new("End G-code (empty = built-in):")
-                    .size(11.0)
-                    .color(p.text_secondary),
+            diff_row(
+                app,
+                ui,
+                p,
+                "End G-code (empty = built-in)",
+                "machine.end_gcode",
+                |_, _| {},
             );
+            let m = &mut app.session.config.machine;
             let mut end_buf = m.end_gcode.clone().unwrap_or_default();
             if ui
                 .add(

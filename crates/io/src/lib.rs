@@ -1358,21 +1358,33 @@ pub fn read_3mf_document_bytes(bytes: &[u8]) -> Result<ThreeMfDocument, IoError>
 
     let mut resources = Vec::new();
     for obj in root_model.objects.values() {
-        if obj.triangles.is_empty() {
+        let mut tris = Vec::new();
+        if !obj.triangles.is_empty() {
+            tris.reserve(obj.triangles.len());
+            for &(i1, i2, i3) in &obj.triangles {
+                let (Some(&a), Some(&b), Some(&c)) = (
+                    obj.vertices.get(i1),
+                    obj.vertices.get(i2),
+                    obj.vertices.get(i3),
+                ) else {
+                    return Err(IoError::Malformed3mf(
+                        "triangle vertex index out of range".to_owned(),
+                    ));
+                };
+                tris.push(Triangle::new(a, b, c));
+            }
+        } else if !obj.components.is_empty() {
+            let _ = collect_object_triangles(
+                &archive_files,
+                &mut cache,
+                &root_path,
+                obj.id,
+                ThreeMfMatrix::IDENTITY,
+                0,
+                &mut tris,
+            )?;
+        } else {
             continue;
-        }
-        let mut tris = Vec::with_capacity(obj.triangles.len());
-        for &(i1, i2, i3) in &obj.triangles {
-            let (Some(&a), Some(&b), Some(&c)) = (
-                obj.vertices.get(i1),
-                obj.vertices.get(i2),
-                obj.vertices.get(i3),
-            ) else {
-                return Err(IoError::Malformed3mf(
-                    "triangle vertex index out of range".to_owned(),
-                ));
-            };
-            tris.push(Triangle::new(a, b, c));
         }
         if let Ok(mesh) = TriangleMesh::new(tris) {
             let name = if obj.name.trim().is_empty() {
@@ -1568,7 +1580,56 @@ fn quant_vertex_key(p: Point3) -> Result<(i64, i64, i64), IoError> {
     ))
 }
 
-/// Encode a 3MF container (with indexed resources, optional build item transforms, and project JSON) to bytes.
+fn deterministic_3mf_uuid(kind: u32, id: u32, sub: u32) -> String {
+    let hi_mid = id & 0x0fff;
+    let clock = sub & 0x0fff;
+    let node = (u64::from(kind) << 32) | (u64::from(id) << 16) | u64::from(sub & 0xffff);
+    format!("{kind:08x}-{id:04x}-4{hi_mid:03x}-8{clock:03x}-{node:012x}")
+}
+
+fn write_mesh_xml(out: &mut String, mesh: &TriangleMesh) -> Result<(), IoError> {
+    let mut vert_map: HashMap<(i64, i64, i64), usize> = HashMap::new();
+    let mut verts: Vec<Point3> = Vec::new();
+    let mut tri_indices: Vec<(usize, usize, usize)> = Vec::with_capacity(mesh.triangles.len());
+    let mut intern = |p: Point3| -> Result<usize, IoError> {
+        let key = quant_vertex_key(p)?;
+        if let Some(&idx) = vert_map.get(&key) {
+            Ok(idx)
+        } else {
+            let idx = verts.len();
+            verts.push(p);
+            vert_map.insert(key, idx);
+            Ok(idx)
+        }
+    };
+
+    for tri in &mesh.triangles {
+        let i1 = intern(tri.a)?;
+        let i2 = intern(tri.b)?;
+        let i3 = intern(tri.c)?;
+        tri_indices.push((i1, i2, i3));
+    }
+
+    out.push_str("      <mesh>\n        <vertices>\n");
+    for v in &verts {
+        let _ = writeln!(
+            out,
+            "          <vertex x=\"{:.7}\" y=\"{:.7}\" z=\"{:.7}\"/>",
+            v.x, v.y, v.z
+        );
+    }
+    out.push_str("        </vertices>\n        <triangles>\n");
+    for (i1, i2, i3) in tri_indices {
+        let _ = writeln!(
+            out,
+            "          <triangle v1=\"{i1}\" v2=\"{i2}\" v3=\"{i3}\"/>"
+        );
+    }
+    out.push_str("        </triangles>\n      </mesh>\n");
+    Ok(())
+}
+
+/// Encode a 3MF Production-Extension container (component sub-models, build transforms, and project JSON) to bytes.
 pub fn write_3mf_document_bytes(doc: &ThreeMfExportDocument) -> Result<Vec<u8>, IoError> {
     let cursor = Cursor::new(Vec::new());
     let mut zip = ZipWriter::new(cursor);
@@ -1607,14 +1668,19 @@ pub fn write_3mf_document_bytes(doc: &ThreeMfExportDocument) -> Result<Vec<u8>, 
     zip.write_all(rels.as_bytes())
         .map_err(|e| IoError::Malformed3mf(format!("zip write error: {e}")))?;
 
+    let mut model_rels = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n",
+    );
+
     let mut model_xml = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         <model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n\
+         <model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\" xmlns:p=\"http://schemas.microsoft.com/3dmanufacturing/production/2015/06\" requiredextensions=\"p\">\n\
          \x20 <metadata name=\"Application\">LayerCraft</metadata>\n\
          \x20 <resources>\n",
     );
 
-    for res in &doc.resources {
+    for (idx, res) in doc.resources.iter().enumerate() {
         let obj_type = if res.object_type.trim().is_empty() {
             "model"
         } else {
@@ -1622,72 +1688,77 @@ pub fn write_3mf_document_bytes(doc: &ThreeMfExportDocument) -> Result<Vec<u8>, 
         };
         let escaped_type = xml_escape(obj_type);
         let escaped_name = xml_escape(&res.name);
+        let part_path = format!("3D/Objects/object_{}.model", res.id);
+        let rel_target = format!("/{part_path}");
+
+        let mut part_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\" xmlns:p=\"http://schemas.microsoft.com/3dmanufacturing/production/2015/06\">\n\
+             \x20 <resources>\n\
+             \x20   <object id=\"1\" type=\"{escaped_type}\">\n"
+        );
+        write_mesh_xml(&mut part_xml, &res.mesh)?;
+        part_xml.push_str("    </object>\n  </resources>\n</model>\n");
+
+        zip.start_file(&part_path, opts)
+            .map_err(|e| IoError::Malformed3mf(format!("zip write error: {e}")))?;
+        zip.write_all(part_xml.as_bytes())
+            .map_err(|e| IoError::Malformed3mf(format!("zip write error: {e}")))?;
+
+        let rel_idx = idx + 1;
+        let _ = writeln!(
+            model_rels,
+            "  <Relationship Target=\"{rel_target}\" Id=\"rel-{rel_idx}\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/>"
+        );
+
+        let obj_uuid = deterministic_3mf_uuid(0x4c43_0001, res.id, 1);
+        let comp_uuid = deterministic_3mf_uuid(0x4c43_0002, res.id, 1);
         if escaped_name.is_empty() {
             let _ = writeln!(
                 model_xml,
-                "    <object id=\"{}\" type=\"{escaped_type}\">",
+                "    <object id=\"{}\" p:UUID=\"{obj_uuid}\" type=\"{escaped_type}\">",
                 res.id
             );
         } else {
             let _ = writeln!(
                 model_xml,
-                "    <object id=\"{}\" type=\"{escaped_type}\" name=\"{escaped_name}\">",
+                "    <object id=\"{}\" p:UUID=\"{obj_uuid}\" type=\"{escaped_type}\" name=\"{escaped_name}\">",
                 res.id
             );
         }
-
-        let mut vert_map: HashMap<(i64, i64, i64), usize> = HashMap::new();
-        let mut verts: Vec<Point3> = Vec::new();
-        let mut tri_indices: Vec<(usize, usize, usize)> =
-            Vec::with_capacity(res.mesh.triangles.len());
-        let mut intern = |p: Point3| -> Result<usize, IoError> {
-            let key = quant_vertex_key(p)?;
-            if let Some(&idx) = vert_map.get(&key) {
-                Ok(idx)
-            } else {
-                let idx = verts.len();
-                verts.push(p);
-                vert_map.insert(key, idx);
-                Ok(idx)
-            }
-        };
-
-        for tri in &res.mesh.triangles {
-            let i1 = intern(tri.a)?;
-            let i2 = intern(tri.b)?;
-            let i3 = intern(tri.c)?;
-            tri_indices.push((i1, i2, i3));
-        }
-
-        model_xml.push_str("      <mesh>\n        <vertices>\n");
-        for v in &verts {
-            let _ = writeln!(
-                model_xml,
-                "          <vertex x=\"{:.7}\" y=\"{:.7}\" z=\"{:.7}\"/>",
-                v.x, v.y, v.z
-            );
-        }
-        model_xml.push_str("        </vertices>\n        <triangles>\n");
-        for (i1, i2, i3) in tri_indices {
-            let _ = writeln!(
-                model_xml,
-                "          <triangle v1=\"{i1}\" v2=\"{i2}\" v3=\"{i3}\"/>"
-            );
-        }
-        model_xml.push_str("        </triangles>\n      </mesh>\n    </object>\n");
+        let _ = writeln!(
+            model_xml,
+            "      <components>\n        <component p:path=\"{rel_target}\" objectid=\"1\" p:UUID=\"{comp_uuid}\" transform=\"1 0 0 0 1 0 0 0 1 0 0 0\"/>\n      </components>\n    </object>"
+        );
     }
 
-    model_xml.push_str("  </resources>\n  <build>\n");
-    for item in &doc.build_items {
+    model_rels.push_str("</Relationships>\n");
+    zip.start_file("3D/_rels/3dmodel.model.rels", opts)
+        .map_err(|e| IoError::Malformed3mf(format!("zip write error: {e}")))?;
+    zip.write_all(model_rels.as_bytes())
+        .map_err(|e| IoError::Malformed3mf(format!("zip write error: {e}")))?;
+
+    let build_uuid = deterministic_3mf_uuid(0x4c43_0000, 0, 1);
+    let _ = writeln!(
+        model_xml,
+        "  </resources>\n  <build p:UUID=\"{build_uuid}\">"
+    );
+    for (idx, item) in doc.build_items.iter().enumerate() {
+        let item_sub = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+        let item_uuid = deterministic_3mf_uuid(0x4c43_0003, item.object_id, item_sub);
         if let Some(mat) = item.transform {
             let xf_str = ThreeMfMatrix(mat).format_attr();
             let _ = writeln!(
                 model_xml,
-                "    <item objectid=\"{}\" transform=\"{xf_str}\"/>",
+                "    <item objectid=\"{}\" p:UUID=\"{item_uuid}\" transform=\"{xf_str}\" printable=\"1\"/>",
                 item.object_id
             );
         } else {
-            let _ = writeln!(model_xml, "    <item objectid=\"{}\"/>", item.object_id);
+            let _ = writeln!(
+                model_xml,
+                "    <item objectid=\"{}\" p:UUID=\"{item_uuid}\" printable=\"1\"/>",
+                item.object_id
+            );
         }
     }
     model_xml.push_str("  </build>\n</model>\n");
@@ -1705,20 +1776,35 @@ pub fn write_3mf_document_bytes(doc: &ThreeMfExportDocument) -> Result<Vec<u8>, 
     }
 
     if !doc.plates.is_empty() {
+        let buildable_ids: std::collections::HashSet<u32> =
+            doc.build_items.iter().map(|b| b.object_id).collect();
         let mut settings_xml =
             String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config>\n");
         for res in &doc.resources {
-            let trimmed = res.name.trim();
-            if trimmed.is_empty() {
+            if !buildable_ids.contains(&res.id) {
                 continue;
             }
-            let escaped = xml_escape(trimmed);
+            let trimmed = res.name.trim();
+            let display_name = if trimmed.is_empty() {
+                format!("Object {}", res.id)
+            } else {
+                trimmed.to_owned()
+            };
+            let escaped = xml_escape(&display_name);
             let _ = writeln!(
                 settings_xml,
-                "  <object id=\"{}\">\n    <metadata key=\"name\" value=\"{escaped}\"/>\n  </object>",
+                "  <object id=\"{}\">\n\
+                 \x20   <metadata key=\"name\" value=\"{escaped}\"/>\n\
+                 \x20   <metadata key=\"extruder\" value=\"1\"/>\n\
+                 \x20   <part id=\"1\" subtype=\"normal_part\">\n\
+                 \x20     <metadata key=\"name\" value=\"{escaped}\"/>\n\
+                 \x20     <metadata key=\"matrix\" value=\"1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1\"/>\n\
+                 \x20   </part>\n\
+                 \x20 </object>",
                 res.id
             );
         }
+        let mut next_identify_id: u32 = 1;
         for plate in &doc.plates {
             let escaped_name = xml_escape(&plate.name);
             let _ = writeln!(
@@ -1727,9 +1813,11 @@ pub fn write_3mf_document_bytes(doc: &ThreeMfExportDocument) -> Result<Vec<u8>, 
                 plate.id
             );
             for &(object_id, instance_id) in &plate.instances {
+                let identify_id = next_identify_id;
+                next_identify_id = next_identify_id.saturating_add(1);
                 let _ = writeln!(
                     settings_xml,
-                    "    <model_instance>\n      <metadata key=\"object_id\" value=\"{object_id}\"/>\n      <metadata key=\"instance_id\" value=\"{instance_id}\"/>\n    </model_instance>"
+                    "    <model_instance>\n      <metadata key=\"object_id\" value=\"{object_id}\"/>\n      <metadata key=\"instance_id\" value=\"{instance_id}\"/>\n      <metadata key=\"identify_id\" value=\"{identify_id}\"/>\n    </model_instance>"
                 );
             }
             settings_xml.push_str("  </plate>\n");
@@ -2290,5 +2378,110 @@ mod tests {
         assert_eq!(doc.modifier_parts[0].role, ThreeMfPartRole::NegativePart);
         assert_eq!(doc.modifier_parts[0].name, "CenterVoid");
         assert!(doc.project_settings_json.is_some());
+    }
+
+    #[test]
+    fn write_3mf_emits_production_extension_and_roundtrips_legacy_and_component_resources() {
+        let export = ThreeMfExportDocument {
+            resources: vec![
+                ThreeMfResourceMesh {
+                    id: 1,
+                    name: "Alpha".to_owned(),
+                    object_type: "model".to_owned(),
+                    mesh: unit_cube_mesh(12.0),
+                },
+                ThreeMfResourceMesh {
+                    id: 2,
+                    name: String::new(),
+                    object_type: "model".to_owned(),
+                    mesh: unit_cube_mesh(8.0),
+                },
+            ],
+            build_items: vec![
+                ThreeMfBuildItem {
+                    object_id: 1,
+                    transform: None,
+                },
+                ThreeMfBuildItem {
+                    object_id: 2,
+                    transform: None,
+                },
+            ],
+            plates: vec![
+                ThreeMfExportPlate {
+                    id: 1,
+                    name: "First".to_owned(),
+                    instances: vec![(1, 0)],
+                },
+                ThreeMfExportPlate {
+                    id: 2,
+                    name: "Second".to_owned(),
+                    instances: vec![(2, 0)],
+                },
+            ],
+            project_json: Some("{\"format_version\":1}".to_owned()),
+        };
+
+        let bytes = write_3mf_document_bytes(&export).unwrap();
+        let mut zip = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        assert!(zip.by_name("3D/_rels/3dmodel.model.rels").is_ok());
+        assert!(zip.by_name("3D/Objects/object_1.model").is_ok());
+        assert!(zip.by_name("3D/Objects/object_2.model").is_ok());
+
+        let mut model_str = String::new();
+        zip.by_name("3D/3dmodel.model")
+            .unwrap()
+            .read_to_string(&mut model_str)
+            .unwrap();
+        assert!(model_str.contains("requiredextensions=\"p\""));
+        assert!(model_str.contains("p:UUID="));
+        assert!(model_str.contains("printable=\"1\""));
+        assert!(model_str.contains("p:path=\"/3D/Objects/object_1.model\""));
+
+        let mut ms_str = String::new();
+        zip.by_name("Metadata/model_settings.config")
+            .unwrap()
+            .read_to_string(&mut ms_str)
+            .unwrap();
+        assert!(ms_str.contains("<part id=\"1\" subtype=\"normal_part\">"));
+        assert!(ms_str.contains("<metadata key=\"name\" value=\"Object 2\"/>"));
+        assert!(ms_str.contains("<metadata key=\"identify_id\" value=\"1\"/>"));
+        assert!(ms_str.contains("<metadata key=\"identify_id\" value=\"2\"/>"));
+
+        // Production Extension archive populates both parts and component-backed resources.
+        let prod_doc = read_3mf_document_bytes(&bytes).unwrap();
+        assert_eq!(prod_doc.resources.len(), 2);
+        assert_eq!(prod_doc.parts.len(), 2);
+        assert_eq!(prod_doc.resources[0].mesh.triangles.len(), 12);
+
+        // Legacy inline-mesh 3MF remains readable alongside Production Extension archives.
+        let legacy_model = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources>
+    <object id="1" type="model" name="LegacyCube">
+      <mesh>
+        <vertices>
+          <vertex x="0" y="0" z="0"/><vertex x="10" y="0" z="0"/>
+          <vertex x="10" y="10" z="0"/><vertex x="0" y="10" z="0"/>
+          <vertex x="0" y="0" z="10"/><vertex x="10" y="0" z="10"/>
+          <vertex x="10" y="10" z="10"/><vertex x="0" y="10" z="10"/>
+        </vertices>
+        <triangles>
+          <triangle v1="0" v2="2" v3="1"/><triangle v1="0" v2="3" v3="2"/>
+          <triangle v1="4" v2="5" v3="6"/><triangle v1="4" v2="6" v3="7"/>
+          <triangle v1="0" v2="1" v3="5"/><triangle v1="0" v2="5" v3="4"/>
+          <triangle v1="1" v2="2" v3="6"/><triangle v1="1" v2="6" v3="5"/>
+          <triangle v1="2" v2="3" v3="7"/><triangle v1="2" v2="7" v3="6"/>
+          <triangle v1="3" v2="0" v3="4"/><triangle v1="3" v2="4" v3="7"/>
+        </triangles>
+      </mesh>
+    </object>
+  </resources>
+  <build><item objectid="1"/></build>
+</model>"#;
+        let legacy_bytes = make_zip(&[("3D/3dmodel.model", legacy_model)]);
+        let legacy_doc = read_3mf_document_bytes(&legacy_bytes).unwrap();
+        assert_eq!(legacy_doc.resources.len(), 1);
+        assert_eq!(legacy_doc.parts.len(), 1);
     }
 }

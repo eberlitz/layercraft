@@ -16,8 +16,9 @@ use std::sync::mpsc;
 
 use egui::{Align, Margin, RichText, Stroke, pos2};
 use layercraft_config::{
-    BrimType, ModifierOverrides, ModifierRole, PrintConfig, ProfileApplyResult, ProfileKind,
-    ProfileSummary, SupportStyle,
+    ActiveProfiles, BrimType, ConfigDiffReport, ConfigSection, ModifierOverrides, ModifierRole,
+    PrintConfig, ProfileApplyResult, ProfileKind, ProfileSummary, SupportStyle, diff_print_configs,
+    revert_config_field, revert_config_section,
 };
 #[cfg(target_arch = "wasm32")]
 use layercraft_engine::worker_protocol::{SliceJobEvent, SliceJobObject, SliceJobRequest};
@@ -310,6 +311,12 @@ pub struct LayerCraftApp {
     pub(crate) selected_filament_profile: Option<String>,
     pub(crate) selected_process_profile: Option<String>,
     pub(crate) profile_warning_count: usize,
+    pub(crate) preset_baseline: PrintConfig,
+    pub(crate) preset_diff: ConfigDiffReport,
+    pub(crate) preset_diff_config_snapshot: PrintConfig,
+    pub(crate) preset_diff_profiles_snapshot: ActiveProfiles,
+    pub(crate) preset_diff_dirty: bool,
+    pub(crate) show_preset_diff_list: bool,
     pub(crate) status_message: String,
     pub(crate) last_error: Option<String>,
     pub(crate) scene_revision: u64,
@@ -480,6 +487,10 @@ impl LayerCraftApp {
         let applied_machine = session.active_profiles.machine.clone();
         let applied_filament = session.active_profiles.filament.clone();
         let applied_process = session.active_profiles.process.clone();
+        let initial_baseline = session.preset_baseline_config();
+        let initial_diff = diff_print_configs(&initial_baseline, &session.config);
+        let initial_cfg_snap = session.config.clone();
+        let initial_prof_snap = session.active_profiles.clone();
 
         let initial_printer_draft = session
             .printers
@@ -509,6 +520,12 @@ impl LayerCraftApp {
             selected_filament_profile: applied_filament,
             selected_process_profile: applied_process,
             profile_warning_count: initial_warnings,
+            preset_baseline: initial_baseline,
+            preset_diff: initial_diff,
+            preset_diff_config_snapshot: initial_cfg_snap,
+            preset_diff_profiles_snapshot: initial_prof_snap,
+            preset_diff_dirty: false,
+            show_preset_diff_list: false,
             status_message: "Drop an .stl or .3mf onto the window, or load a sample part."
                 .to_owned(),
             last_error: None,
@@ -2524,12 +2541,13 @@ impl LayerCraftApp {
                 return;
             }
         };
+        let filename = sanitized_project_filename(&self.active_project_title());
 
         #[cfg(not(target_arch = "wasm32"))]
         {
             if let Some(path) = rfd::FileDialog::new()
                 .set_title("Save LayerCraft Project (.3mf)")
-                .set_file_name("layercraft_project.3mf")
+                .set_file_name(&filename)
                 .add_filter("3MF Project", &["3mf", "3MF"])
                 .save_file()
             {
@@ -2552,18 +2570,13 @@ impl LayerCraftApp {
 
         #[cfg(target_arch = "wasm32")]
         {
-            match trigger_browser_download_bytes(
-                "layercraft_project.3mf",
-                &bytes,
-                "application/vnd.ms-package.3dmanufacturing-3dmodel+xml",
-            ) {
+            match trigger_browser_download_bytes(&filename, &bytes, "application/octet-stream") {
                 Ok(()) => {
                     self.last_error = None;
                     self.project_dirty = false;
                     let title = self.active_project_title();
                     self.record_recent_browser(&title, "3mf");
-                    self.status_message =
-                        "Triggered browser download `layercraft_project.3mf`.".to_owned();
+                    self.status_message = format!("Triggered browser download `{filename}`.");
                 }
                 Err(e) => {
                     self.last_error = Some(format!("Download failed: {e}"));
@@ -4220,6 +4233,7 @@ impl LayerCraftApp {
             }
             ProfileKind::MachineModel => {}
         }
+        self.preset_diff_dirty = true;
         self.last_error = None;
         #[cfg(target_arch = "wasm32")]
         {
@@ -4228,6 +4242,87 @@ impl LayerCraftApp {
         self.sync_and_save_prefs();
         self.status_message = format!("Saved custom preset `{}`.", res.summary.name);
         Ok(res.summary.name)
+    }
+
+    pub(crate) fn refresh_preset_diff_if_needed(&mut self) {
+        if !self.preset_diff_dirty
+            && self.session.config == self.preset_diff_config_snapshot
+            && self.session.active_profiles == self.preset_diff_profiles_snapshot
+        {
+            return;
+        }
+        self.preset_baseline = self.session.preset_baseline_config();
+        self.preset_diff = diff_print_configs(&self.preset_baseline, &self.session.config);
+        self.preset_diff_config_snapshot = self.session.config.clone();
+        self.preset_diff_profiles_snapshot = self.session.active_profiles.clone();
+        self.preset_diff_dirty = false;
+    }
+
+    pub(crate) fn diff_hint_for(&self, path: &str) -> Option<&str> {
+        self.preset_diff
+            .entries
+            .iter()
+            .find(|e| e.path == path)
+            .map(|e| e.preset_value.as_str())
+    }
+
+    pub(crate) fn revert_setting_to_preset(&mut self, path: &str) {
+        let prev_cfg = self.session.config.clone();
+        let mut next_cfg = prev_cfg.clone();
+        match revert_config_field(&mut next_cfg, &self.preset_baseline, path) {
+            Ok(true) => {
+                self.session.config = next_cfg;
+                self.session
+                    .push_config_undo_snapshot("Revert setting to preset", prev_cfg);
+                self.session.sliced = None;
+                self.session.last_gcode = None;
+                self.printability_report = None;
+                self.project_dirty = true;
+                self.preset_diff_dirty = true;
+                if matches!(path, "machine.bed_width_mm" | "machine.bed_depth_mm") {
+                    self.rebuild_scene();
+                }
+                self.status_message = "Reverted setting to active preset.".to_owned();
+            }
+            Ok(false) => {}
+            Err(e) => {
+                self.last_error = Some(format!("Failed reverting `{path}`: {e}"));
+            }
+        }
+    }
+
+    pub(crate) fn revert_section_to_preset(&mut self, section: ConfigSection) {
+        let prev_cfg = self.session.config.clone();
+        revert_config_section(&mut self.session.config, &self.preset_baseline, section);
+        if self.session.config != prev_cfg {
+            self.session
+                .push_config_undo_snapshot(format!("Revert {} preset", section.label()), prev_cfg);
+            self.session.sliced = None;
+            self.session.last_gcode = None;
+            self.printability_report = None;
+            self.project_dirty = true;
+            self.preset_diff_dirty = true;
+            if section == ConfigSection::Machine {
+                self.rebuild_scene();
+            }
+            self.status_message = format!("Reset {} settings to active preset.", section.label());
+        }
+    }
+
+    pub(crate) fn revert_all_to_presets(&mut self) {
+        let prev_cfg = self.session.config.clone();
+        self.session.config = self.preset_baseline.clone();
+        if self.session.config != prev_cfg {
+            self.session
+                .push_config_undo_snapshot("Revert all settings to presets", prev_cfg);
+            self.session.sliced = None;
+            self.session.last_gcode = None;
+            self.printability_report = None;
+            self.project_dirty = true;
+            self.preset_diff_dirty = true;
+            self.rebuild_scene();
+            self.status_message = "Reset all settings to active presets.".to_owned();
+        }
     }
 
     pub fn delete_user_preset_action(&mut self, kind: ProfileKind, name: &str) {
@@ -4439,6 +4534,28 @@ impl eframe::App for LayerCraftApp {
     }
 }
 
+fn sanitized_project_filename(title: &str) -> String {
+    let slug: String = title
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = slug.trim_matches(|c| matches!(c, '_' | '.'));
+    if trimmed.is_empty() {
+        "layercraft_project.3mf".to_owned()
+    } else if trimmed.to_ascii_lowercase().ends_with(".3mf") {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}.3mf")
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 fn trigger_browser_download(filename: &str, contents: &str) -> Result<(), String> {
     trigger_browser_download_bytes(filename, contents.as_bytes(), "text/plain;charset=utf-8")
@@ -4481,7 +4598,13 @@ fn trigger_browser_download_bytes(
     let _ = body.append_child(&anchor);
     anchor.click();
     let _ = body.remove_child(&anchor);
-    let _ = web_sys::Url::revoke_object_url(&url);
+
+    let revoke_cb = wasm_bindgen::closure::Closure::once_into_js(move || {
+        let _ = web_sys::Url::revoke_object_url(&url);
+    });
+    if let Some(func) = revoke_cb.dyn_ref::<js_sys::Function>() {
+        let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(func, 1000);
+    }
     Ok(())
 }
 
@@ -5132,5 +5255,51 @@ mod tests {
         assert_eq!(LayerCraftApp::format_estimated_time(3599.9), "1h 00m");
         assert_eq!(LayerCraftApp::format_estimated_time(19_386.0), "5h 23m");
         assert_eq!(LayerCraftApp::format_estimated_time(93_780.0), "1d 2h 03m");
+    }
+
+    #[test]
+    fn preset_diff_indicators_and_reverts_track_edits_and_render_cleanly() {
+        let mut app = LayerCraftApp::new(None);
+        app.refresh_preset_diff_if_needed();
+        assert!(app.preset_diff.is_empty());
+
+        app.session.config.machine.z_hop_type = layercraft_config::ZHopType::Spiral;
+        app.session.config.filament.nozzle_temp_c = 248;
+        app.session.config.process.wall_loops = 6;
+        app.refresh_preset_diff_if_needed();
+        assert_eq!(app.preset_diff.machine_changed, 1);
+        assert_eq!(app.preset_diff.filament_changed, 1);
+        assert_eq!(app.preset_diff.process_changed, 1);
+        assert_eq!(app.preset_diff.total_changed(), 3);
+
+        app.show_preset_diff_list = true;
+        app.sidebar_tab = SidebarTab::Quality;
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw_input, |ui| app.render_ui(ui));
+        out.textures_delta.clear();
+
+        // Single-field revert clears only that diff entry.
+        app.revert_setting_to_preset("process.wall_loops");
+        app.refresh_preset_diff_if_needed();
+        assert_eq!(app.preset_diff.process_changed, 0);
+        assert_eq!(app.preset_diff.total_changed(), 2);
+
+        // Per-section revert clears Machine without touching Filament.
+        app.revert_section_to_preset(ConfigSection::Machine);
+        app.refresh_preset_diff_if_needed();
+        assert_eq!(app.preset_diff.machine_changed, 0);
+        assert_eq!(app.preset_diff.filament_changed, 1);
+
+        // Reset All clears remaining diffs.
+        app.revert_all_to_presets();
+        app.refresh_preset_diff_if_needed();
+        assert!(app.preset_diff.is_empty());
     }
 }

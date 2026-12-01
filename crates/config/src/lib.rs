@@ -1,6 +1,8 @@
 //! Typed and validated machine, filament, and print-process configuration.
 
+pub mod diff;
 pub mod profile;
+pub use diff::*;
 pub use profile::*;
 
 use schemars::JsonSchema;

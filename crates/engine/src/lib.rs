@@ -7,9 +7,9 @@ use base64::Engine as _;
 #[cfg(not(target_arch = "wasm32"))]
 use layercraft_config::ProfileDirLoadReport;
 use layercraft_config::{
-    ActiveProfiles, ConfigError, MachineConfig, ModifierOverrides, ModifierRole, PrintConfig,
-    ProfileApplyResult, ProfileDocument, ProfileError, ProfileKind, ProfileLibrary, ProfileSummary,
-    ResolvedProfile, profile_document_from_config,
+    ActiveProfiles, ConfigDiffReport, ConfigError, MachineConfig, ModifierOverrides, ModifierRole,
+    PrintConfig, ProfileApplyResult, ProfileDocument, ProfileError, ProfileKind, ProfileLibrary,
+    ProfileSummary, ResolvedProfile, diff_print_configs, profile_document_from_config,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use layercraft_config::{
@@ -569,6 +569,24 @@ impl Default for Session {
 }
 
 impl Session {
+    /// Resolve the active profiles into a baseline [`PrintConfig`] for diffing and reverts.
+    pub fn preset_baseline_config(&self) -> PrintConfig {
+        self.profiles
+            .build_print_config(
+                &PrintConfig::default(),
+                self.active_profiles.machine.as_deref(),
+                self.active_profiles.filament.as_deref(),
+                self.active_profiles.process.as_deref(),
+            )
+            .map(|r| r.config)
+            .unwrap_or_else(|_| PrintConfig::default())
+    }
+
+    /// Compare `self.config` against [`Self::preset_baseline_config`].
+    pub fn diff_against_presets(&self) -> ConfigDiffReport {
+        diff_print_configs(&self.preset_baseline_config(), &self.config)
+    }
+
     /// Total number of logical build plates in this session (always at least 1).
     pub fn plate_count(&self) -> usize {
         self.plate_slots.len()
@@ -1894,6 +1912,12 @@ pub fn command_registry() -> Vec<CommandDescriptor> {
             result_schema: schema_val::<PrintConfig>(),
         },
         CommandDescriptor {
+            name: "config.diff_presets",
+            summary: "Compare the active PrintConfig against the currently selected Printer, Filament, and Process presets.",
+            params_schema: schema_val::<EmptyParams>(),
+            result_schema: schema_val::<ConfigDiffReport>(),
+        },
+        CommandDescriptor {
             name: "plate.analyze_printability",
             summary: "Run Printability / DFM diagnostics (overhangs, floating islands, thin walls, adhesion, feature breakdown).",
             params_schema: schema_val::<AnalyzePrintabilityParams>(),
@@ -2320,7 +2344,8 @@ fn build_centered_plate_objects(
     let mut part_entries: Vec<PartPrep> = Vec::with_capacity(parts.len());
 
     for part in parts {
-        let Some(bb) = part.mesh.aabb() else {
+        let mut mesh = part.mesh;
+        let Some(bb) = mesh.aabb() else {
             continue;
         };
         min_x = min_x.min(bb.min.x);
@@ -2328,11 +2353,12 @@ fn build_centered_plate_objects(
         max_x = max_x.max(bb.max.x);
         max_y = max_y.max(bb.max.y);
         let c = bb.center();
+        mesh.translate(-c.x, -c.y, -bb.min.z)?;
         part_entries.push(PartPrep {
             object_id: part.object_id,
             instance_id: part.instance_id,
             name: part.name,
-            mesh: part.mesh,
+            mesh,
             raw_aabb: bb,
             center_xy: [c.x, c.y],
         });
@@ -2412,9 +2438,13 @@ fn add_3mf_document_objects(
                 .unwrap_or(2);
             session.modifiers.clear();
         }
-        if let Some(part) = parts.pop() {
+        if let Some(mut part) = parts.pop() {
             let parent_key = (part.object_id, part.instance_id);
             let raw_bb = part.mesh.aabb();
+            if let Some(bb) = raw_bb {
+                let c = bb.center();
+                part.mesh.translate(-c.x, -c.y, -bb.min.z)?;
+            }
             let label = name_override
                 .as_deref()
                 .map(str::trim)
@@ -2669,6 +2699,13 @@ pub fn export_project_3mf_bytes(session: &Session) -> Result<Vec<u8>, EngineErro
             (slot.objects.as_slice(), slot.modifiers.as_slice())
         };
 
+        let col = idx % 3;
+        let row = idx / 3;
+        let col_step = (session.config.machine.bed_width_mm * 1.2).max(240.0);
+        let row_step = (session.config.machine.bed_depth_mm * 1.2).max(240.0);
+        let plate_ox = (col as f64) * col_step;
+        let plate_oy = -(row as f64) * row_step;
+
         let mut plate_obj_records = Vec::with_capacity(objs.len());
         let mut plate_instances = Vec::with_capacity(objs.len());
         for obj in objs {
@@ -2680,7 +2717,13 @@ pub fn export_project_3mf_bytes(session: &Session) -> Result<Vec<u8>, EngineErro
                 object_type: "model".to_owned(),
                 mesh: TriangleMesh::clone(&obj.raw_mesh),
             });
-            let mat = object_transform_3mf_matrix(&obj.raw_mesh, obj.transform)?;
+            let mut mat = object_transform_3mf_matrix(&obj.raw_mesh, obj.transform)?;
+            if let Some(tx) = mat.get_mut(9) {
+                *tx += plate_ox;
+            }
+            if let Some(ty) = mat.get_mut(10) {
+                *ty += plate_oy;
+            }
             build_items.push(ThreeMfBuildItem {
                 object_id: res_id,
                 transform: Some(mat),
@@ -3653,6 +3696,14 @@ fn execute_inner(session: &mut Session, name: &str, params: Value) -> Result<Val
             let new_cfg = apply_config_patch_value(&session.config, &patch_val)?;
             apply_session_config(session, new_cfg)?;
             Ok(serde_json::to_value(&session.config)?)
+        }
+        "config.diff_presets" => {
+            let _: EmptyParams = if params.is_null() {
+                EmptyParams {}
+            } else {
+                serde_json::from_value(params)?
+            };
+            Ok(serde_json::to_value(session.diff_against_presets())?)
         }
         "profile.list" => {
             let p: ListProfilesParams = if params.is_null() {
@@ -6618,5 +6669,146 @@ mod tests {
         assert!(exported.json.contains("filament_wipe_distance"));
         assert!(exported.json.contains("filament_z_hop"));
         assert!(exported.json.contains("filament_z_hop_types"));
+    }
+
+    #[test]
+    fn multiplate_3mf_export_assigns_non_overlapping_plate_world_offsets_and_centers_raw_meshes() {
+        let cube = build_sample_shape(SampleShape::Cube20).unwrap();
+        let mut offset_cube = cube.clone();
+        offset_cube.translate(700.0, -250.0, 12.0).unwrap();
+
+        let src_doc = ThreeMfExportDocument {
+            resources: vec![
+                ThreeMfResourceMesh {
+                    id: 1,
+                    name: "PlateOnePart".to_owned(),
+                    object_type: "model".to_owned(),
+                    mesh: cube,
+                },
+                ThreeMfResourceMesh {
+                    id: 2,
+                    name: "PlateTwoFarPart".to_owned(),
+                    object_type: "model".to_owned(),
+                    mesh: offset_cube,
+                },
+            ],
+            build_items: vec![
+                ThreeMfBuildItem {
+                    object_id: 1,
+                    transform: None,
+                },
+                ThreeMfBuildItem {
+                    object_id: 2,
+                    transform: None,
+                },
+            ],
+            plates: vec![
+                ThreeMfExportPlate {
+                    id: 1,
+                    name: "One".to_owned(),
+                    instances: vec![(1, 0)],
+                },
+                ThreeMfExportPlate {
+                    id: 2,
+                    name: "Two".to_owned(),
+                    instances: vec![(2, 0)],
+                },
+            ],
+            project_json: None,
+        };
+        let src_bytes = write_3mf_document_bytes(&src_doc).unwrap();
+        let mut sess = Session::default();
+        load_project_3mf_bytes(&mut sess, &src_bytes, None).unwrap();
+
+        // Imported raw_mesh is origin-centered even when the source had far Bambu coordinates.
+        let p1_raw_bb = sess.objects[0].raw_mesh.aabb().unwrap();
+        assert!(p1_raw_bb.center().x.abs() < 1e-5);
+        assert!(p1_raw_bb.min.z.abs() < 1e-5);
+        execute(
+            &mut sess,
+            "plates.select",
+            serde_json::json!({ "index": 1 }),
+        )
+        .unwrap();
+        let p2_raw_bb = sess.objects[0].raw_mesh.aabb().unwrap();
+        assert!(p2_raw_bb.center().x.abs() < 1e-5);
+        assert!(p2_raw_bb.center().y.abs() < 1e-5);
+        assert!(p2_raw_bb.min.z.abs() < 1e-5);
+
+        // Exported .3mf places plate 2 at an offset X >= 240mm while LayerCraft reload keeps plate-local XY.
+        let exported_bytes = export_project_3mf_bytes(&sess).unwrap();
+        let parsed = layercraft_io::read_3mf_document_bytes(&exported_bytes).unwrap();
+        assert_eq!(parsed.parts.len(), 2);
+        let xf0 = parsed.parts[0].item_transform.unwrap();
+        let xf1 = parsed.parts[1].item_transform.unwrap();
+        assert!(
+            xf1[9] - xf0[9] >= 240.0,
+            "expected plate 2 X world offset >= 240mm, got plate0={}, plate1={}",
+            xf0[9],
+            xf1[9]
+        );
+
+        let mut reloaded = Session::default();
+        load_project_3mf_bytes(&mut reloaded, &exported_bytes, None).unwrap();
+        assert_eq!(reloaded.plate_count(), 2);
+        assert!((reloaded.objects[0].transform.position_xy_mm[0] - 125.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn config_diff_presets_tracks_changes_and_clears_on_reapply() {
+        let mut sess = Session::default();
+        execute(
+            &mut sess,
+            "profile.apply",
+            serde_json::json!({
+                "machine": "LayerCraft CORE One+ HF 0.4mm",
+                "filament": "LayerCraft High Speed Matte PETG (0.4mm HF Nozzle)",
+                "process": "LayerCraft 0.20mm Balanced (0.4mm HF)",
+                "reset_to_defaults": true
+            }),
+        )
+        .unwrap();
+
+        let clean: ConfigDiffReport =
+            serde_json::from_value(execute(&mut sess, "config.diff_presets", Value::Null).unwrap())
+                .unwrap();
+        assert!(clean.is_empty(), "{clean:?}");
+
+        execute(
+            &mut sess,
+            "config.patch",
+            serde_json::json!({
+                "patch": {
+                    "machine": { "z_hop_type": "spiral" },
+                    "filament": { "nozzle_temp_c": 242 },
+                    "process": { "wall_loops": 4 }
+                }
+            }),
+        )
+        .unwrap();
+        let dirty: ConfigDiffReport =
+            serde_json::from_value(execute(&mut sess, "config.diff_presets", Value::Null).unwrap())
+                .unwrap();
+        assert_eq!(dirty.machine_changed, 1);
+        assert_eq!(dirty.filament_changed, 1);
+        assert_eq!(dirty.process_changed, 1);
+        assert_eq!(dirty.total_changed(), 3);
+
+        // Re-applying active presets resets back to zero diff.
+        execute(
+            &mut sess,
+            "profile.apply",
+            serde_json::json!({
+                "machine": "LayerCraft CORE One+ HF 0.4mm",
+                "filament": "LayerCraft High Speed Matte PETG (0.4mm HF Nozzle)",
+                "process": "LayerCraft 0.20mm Balanced (0.4mm HF)",
+                "reset_to_defaults": true
+            }),
+        )
+        .unwrap();
+        let after_reset: ConfigDiffReport =
+            serde_json::from_value(execute(&mut sess, "config.diff_presets", Value::Null).unwrap())
+                .unwrap();
+        assert!(after_reset.is_empty(), "{after_reset:?}");
     }
 }
