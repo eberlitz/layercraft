@@ -1194,86 +1194,110 @@ mod native {
         }
     }
 
+    fn is_transient_transport_error(msg: &str) -> bool {
+        let lower = msg.to_ascii_lowercase();
+        [
+            "broken pipe",
+            "connection reset",
+            "unexpected eof",
+            "eof",
+            "timed out",
+            "timeout",
+            "connection aborted",
+            "incomplete message",
+            "closed before message completed",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    }
+
+    fn send_no_body_with_auth(
+        agent: &Agent,
+        profile: &PrinterProfile,
+        is_delete: bool,
+        url: &str,
+        cached_digest: &mut Option<DigestChallenge>,
+    ) -> Result<(u16, String), PrinterError> {
+        let method_str = if is_delete { "DELETE" } else { "GET" };
+        let uri = extract_uri_path_and_query(url);
+        for attempt in 0..2 {
+            let mut req = if is_delete {
+                agent.delete(url)
+            } else {
+                agent.get(url)
+            };
+            match &profile.auth {
+                PrinterAuth::None => {}
+                PrinterAuth::ApiKey { api_key } => {
+                    if !api_key.is_empty() {
+                        req = req.header("X-Api-Key", api_key.as_str());
+                    }
+                }
+                PrinterAuth::Bearer { token } => {
+                    if !token.is_empty() {
+                        req = req.header("Authorization", &format!("Bearer {token}"));
+                    }
+                }
+                PrinterAuth::Digest { username, password } => {
+                    if let Some(ch) = cached_digest.as_ref() {
+                        let nc = DIGEST_NC.fetch_add(1, Ordering::Relaxed);
+                        let auth_hdr = build_digest_authorization(
+                            method_str,
+                            &uri,
+                            username,
+                            password,
+                            ch,
+                            nc,
+                            &next_cnonce(),
+                        )?;
+                        req = req.header("Authorization", &auth_hdr);
+                    }
+                }
+            }
+
+            let resp = req
+                .call()
+                .map_err(|e| PrinterError::Transport(e.to_string()))?;
+            let (status, www_auth, body) = read_resp_body(resp)?;
+            if status == 401
+                && attempt == 0
+                && let PrinterAuth::Digest { .. } = &profile.auth
+                && let Some(hdr) = www_auth.as_deref()
+                && let Some(ch) = parse_digest_challenge(hdr)
+            {
+                *cached_digest = Some(ch);
+                continue;
+            }
+            if status == 401 {
+                return Err(PrinterError::AuthFailed(format!(
+                    "HTTP 401: {}",
+                    truncate_body(&body)
+                )));
+            }
+            return Ok((status, body));
+        }
+
+        Err(PrinterError::AuthFailed(
+            "HTTP Digest authentication did not succeed".to_owned(),
+        ))
+    }
+
     fn get_with_auth(
         agent: &Agent,
         profile: &PrinterProfile,
         url: &str,
         cached_digest: &mut Option<DigestChallenge>,
     ) -> Result<(u16, String), PrinterError> {
-        let uri = extract_uri_path_and_query(url);
-        let mut req = agent.get(url);
-        match &profile.auth {
-            PrinterAuth::None => {}
-            PrinterAuth::ApiKey { api_key } => {
-                if !api_key.is_empty() {
-                    req = req.header("X-Api-Key", api_key.as_str());
-                }
-            }
-            PrinterAuth::Bearer { token } => {
-                if !token.is_empty() {
-                    req = req.header("Authorization", &format!("Bearer {token}"));
-                }
-            }
-            PrinterAuth::Digest { username, password } => {
-                if let Some(ch) = cached_digest.as_ref() {
-                    let nc = DIGEST_NC.fetch_add(1, Ordering::Relaxed);
-                    let auth_hdr = build_digest_authorization(
-                        "GET",
-                        &uri,
-                        username,
-                        password,
-                        ch,
-                        nc,
-                        &next_cnonce(),
-                    )?;
-                    req = req.header("Authorization", &auth_hdr);
-                }
-            }
-        }
+        send_no_body_with_auth(agent, profile, false, url, cached_digest)
+    }
 
-        let resp = req
-            .call()
-            .map_err(|e| PrinterError::Transport(e.to_string()))?;
-        let (status, www_auth, body) = read_resp_body(resp)?;
-        if status == 401
-            && let PrinterAuth::Digest { username, password } = &profile.auth
-            && let Some(hdr) = www_auth.as_deref()
-            && let Some(ch) = parse_digest_challenge(hdr)
-        {
-            let nc = DIGEST_NC.fetch_add(1, Ordering::Relaxed);
-            let auth_hdr = build_digest_authorization(
-                "GET",
-                &uri,
-                username,
-                password,
-                &ch,
-                nc,
-                &next_cnonce(),
-            )?;
-            *cached_digest = Some(ch);
-            let retry = agent
-                .get(url)
-                .header("Authorization", &auth_hdr)
-                .call()
-                .map_err(|e| PrinterError::Transport(e.to_string()))?;
-            let (st2, _, body2) = read_resp_body(retry)?;
-            if st2 == 401 {
-                return Err(PrinterError::AuthFailed(format!(
-                    "HTTP 401: {}",
-                    truncate_body(&body2)
-                )));
-            }
-            return Ok((st2, body2));
-        }
-
-        if status == 401 {
-            return Err(PrinterError::AuthFailed(format!(
-                "HTTP 401: {}",
-                truncate_body(&body)
-            )));
-        }
-
-        Ok((status, body))
+    fn delete_with_auth(
+        agent: &Agent,
+        profile: &PrinterProfile,
+        url: &str,
+        cached_digest: &mut Option<DigestChallenge>,
+    ) -> Result<(u16, String), PrinterError> {
+        send_no_body_with_auth(agent, profile, true, url, cached_digest)
     }
 
     struct ProgressReader<'a> {
@@ -1329,20 +1353,19 @@ mod native {
             p.set_total_bytes(payload.len());
         }
 
-        for attempt in 0..2 {
+        let mut digest_retried = false;
+        let mut transport_retries = 0u8;
+        let mut active_agent: Option<Agent> = None;
+
+        loop {
             if progress.is_some_and(UploadProgress::is_cancelled) {
                 return Err(PrinterError::Cancelled);
             }
-            if count_progress
-                && attempt > 0
-                && let Some(p) = progress
-            {
-                p.reset_sent();
-            }
+            let cur_agent = active_agent.as_ref().unwrap_or(agent);
             let mut req = if is_put {
-                agent.put(url)
+                cur_agent.put(url)
             } else {
-                agent.post(url)
+                cur_agent.post(url)
             };
             req = req.header("Content-Length", &payload.len().to_string());
             for &(k, v) in extra_headers {
@@ -1383,21 +1406,47 @@ mod native {
                 progress,
                 count_bytes: count_progress,
             };
-            let resp = req.send(SendBody::from_reader(&mut reader)).map_err(|e| {
-                if progress.is_some_and(UploadProgress::is_cancelled) {
-                    PrinterError::Cancelled
-                } else {
-                    PrinterError::Transport(e.to_string())
+            let outcome = req
+                .send(SendBody::from_reader(&mut reader))
+                .map_err(|e| {
+                    if progress.is_some_and(UploadProgress::is_cancelled) {
+                        PrinterError::Cancelled
+                    } else {
+                        PrinterError::Transport(e.to_string())
+                    }
+                })
+                .and_then(read_resp_body);
+
+            let (status, www_auth, body) = match outcome {
+                Ok(v) => v,
+                Err(PrinterError::Cancelled) => return Err(PrinterError::Cancelled),
+                Err(PrinterError::Transport(msg))
+                    if is_transient_transport_error(&msg) && transport_retries < 2 =>
+                {
+                    transport_retries += 1;
+                    if count_progress && let Some(p) = progress {
+                        p.reset_sent();
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    if progress.is_some_and(UploadProgress::is_cancelled) {
+                        return Err(PrinterError::Cancelled);
+                    }
+                    active_agent = Some(build_agent(profile));
+                    continue;
                 }
-            })?;
-            let (status, www_auth, body) = read_resp_body(resp)?;
+                Err(err) => return Err(err),
+            };
             if status == 401
-                && attempt == 0
+                && !digest_retried
                 && let PrinterAuth::Digest { .. } = &profile.auth
                 && let Some(hdr) = www_auth.as_deref()
                 && let Some(ch) = parse_digest_challenge(hdr)
             {
+                digest_retried = true;
                 *cached_digest = Some(ch);
+                if count_progress && let Some(p) = progress {
+                    p.reset_sent();
+                }
                 continue;
             }
             if status == 401 || status == 403 {
@@ -1408,10 +1457,6 @@ mod native {
             }
             return Ok((status, body));
         }
-
-        Err(PrinterError::AuthFailed(
-            "HTTP Digest authentication did not succeed".to_owned(),
-        ))
     }
 
     /// Query printer info, state, temperatures, and storage volumes.
@@ -1731,7 +1776,7 @@ mod native {
                 let print_flag = if opts.start_print { "?1" } else { "?0" };
                 let overwrite_flag = if opts.overwrite { "?1" } else { "?0" };
                 let put_url = format!("{base_url}/api/v1/files/{storage_enc}/{encoded_rel}");
-                let (status, body) = send_with_body(
+                let (mut status, mut body) = send_with_body(
                     &agent,
                     profile,
                     true,
@@ -1746,6 +1791,46 @@ mod native {
                     progress,
                     true,
                 )?;
+                if status == 500 && opts.overwrite && opts.start_print {
+                    let _ = delete_with_auth(&agent, profile, &put_url, &mut digest_cache);
+                    if let Some(p) = progress {
+                        p.reset_sent();
+                    }
+                    let (st_put, body_put) = send_with_body(
+                        &agent,
+                        profile,
+                        true,
+                        &put_url,
+                        &[
+                            ("Content-Type", "application/octet-stream"),
+                            ("Print-After-Upload", "?0"),
+                            ("Overwrite", "?1"),
+                        ],
+                        payload,
+                        &mut digest_cache,
+                        progress,
+                        true,
+                    )?;
+                    if !(200..300).contains(&st_put) {
+                        return Err(PrinterError::HttpStatus {
+                            status: st_put,
+                            body: truncate_body(&body_put),
+                        });
+                    }
+                    let (st_start, body_start) = send_with_body(
+                        &agent,
+                        profile,
+                        false,
+                        &put_url,
+                        &[],
+                        &[],
+                        &mut digest_cache,
+                        progress,
+                        false,
+                    )?;
+                    status = st_start;
+                    body = body_start;
+                }
                 if !(200..300).contains(&status) {
                     return Err(PrinterError::HttpStatus {
                         status,
@@ -2516,6 +2601,127 @@ mod tests {
                 native::load_printer_profiles_with_backend(&path, &backend).unwrap();
             assert_eq!(hydrated_again, profiles);
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn send_with_body_retries_on_transient_transport_drop() {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = thread::spawn(move || {
+                // First connection closes immediately without HTTP response to simulate EOF/reset.
+                let (stream1, _) = listener.accept().unwrap();
+                drop(stream1);
+
+                // Second connection reads the retried upload and replies 201 Created.
+                let (mut stream2, _) = listener.accept().unwrap();
+                let req = read_http_request(&mut stream2).unwrap();
+                assert_eq!(req.method, "PUT");
+                assert_eq!(req.body, b"GCDE-RETRY");
+                stream2
+                    .write_all(
+                        b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                let _ = stream2.flush();
+            });
+
+            let prof = PrinterProfile {
+                protocol: PrinterProtocol::PrusaLink,
+                base_url: format!("http://{addr}"),
+                ..PrinterProfile::default()
+            };
+            let progress = UploadProgress::new();
+            let res = upload_to_printer_with_progress(
+                &prof,
+                b"GCDE-RETRY",
+                &UploadOptions {
+                    remote_path: "retry.bgcode".to_owned(),
+                    storage: None,
+                    start_print: false,
+                    overwrite: true,
+                },
+                Some(&progress),
+            )
+            .unwrap();
+            assert_eq!(res.http_status, 201);
+            assert_eq!(res.bytes_uploaded, 10);
+            assert_eq!(progress.snapshot(), (10, 10));
+            handle.join().unwrap();
+        }
+
+        #[test]
+        fn prusalink_http_500_overwrite_start_recovers_via_delete_put_post() {
+            let (url, recorded, handle) = spawn_mock_server(4, |idx, req| match idx {
+                0 => {
+                    assert_eq!(req.method, "PUT");
+                    assert!(
+                        req.headers
+                            .iter()
+                            .any(|(k, v)| k == "print-after-upload" && v == "?1")
+                    );
+                    assert!(
+                        req.headers
+                            .iter()
+                            .any(|(k, v)| k == "overwrite" && v == "?1")
+                    );
+                    (500, vec![], "Internal Server Error".to_owned())
+                }
+                1 => {
+                    assert_eq!(req.method, "DELETE");
+                    (204, vec![], String::new())
+                }
+                2 => {
+                    assert_eq!(req.method, "PUT");
+                    assert!(
+                        req.headers
+                            .iter()
+                            .any(|(k, v)| k == "print-after-upload" && v == "?0")
+                    );
+                    assert!(
+                        req.headers
+                            .iter()
+                            .any(|(k, v)| k == "overwrite" && v == "?1")
+                    );
+                    assert_eq!(req.body, b"GCDE-500");
+                    (201, vec![], String::new())
+                }
+                _ => {
+                    assert_eq!(req.method, "POST");
+                    assert!(req.body.is_empty());
+                    (204, vec![], String::new())
+                }
+            });
+
+            let prof = PrinterProfile {
+                protocol: PrinterProtocol::PrusaLink,
+                base_url: url,
+                ..PrinterProfile::default()
+            };
+            let progress = UploadProgress::new();
+            let res = upload_to_printer_with_progress(
+                &prof,
+                b"GCDE-500",
+                &UploadOptions {
+                    remote_path: "recover.bgcode".to_owned(),
+                    storage: None,
+                    start_print: true,
+                    overwrite: true,
+                },
+                Some(&progress),
+            )
+            .unwrap();
+            assert_eq!(res.http_status, 204);
+            assert!(res.start_print_requested);
+            assert_eq!(progress.snapshot(), (8, 8));
+            handle.join().unwrap();
+
+            let methods: Vec<String> = recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| r.method.clone())
+                .collect();
+            assert_eq!(methods, vec!["PUT", "DELETE", "PUT", "POST"]);
         }
     }
 }

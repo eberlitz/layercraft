@@ -10,7 +10,7 @@ use thiserror::Error;
 use crate::{
     BrimType, ConfigError, DraftShieldMode, GcodeFlavor, InfillPattern, IroningType, PrintConfig,
     SeamPosition, SupportStyle, SurfacePattern, ThumbnailFormat, ThumbnailSize, WallGenerator,
-    WallOrder,
+    WallOrder, ZHopType,
 };
 
 /// Maximum inheritance chain length allowed when resolving profiles.
@@ -1055,6 +1055,46 @@ fn parse_surface_pattern_val(
     Ok(pat)
 }
 
+fn parse_z_hop_type_val(
+    key: &str,
+    val: &Value,
+    profile_name: &str,
+    ctx: &mut MapperCtx,
+) -> Result<ZHopType, ProfileError> {
+    let raw = parse_string_val(key, val)?;
+    let norm = raw.trim().to_ascii_lowercase();
+    let kind = match norm.as_str() {
+        "normal" | "normal lift" | "normal_lift" | "normal-lift" => ZHopType::Normal,
+        "slope" | "slope lift" | "slope_lift" | "slope-lift" => ZHopType::Slope,
+        "spiral" | "spiral lift" | "spiral_lift" | "spiral-lift" => ZHopType::Spiral,
+        "auto" => {
+            ctx.warn(
+                profile_name,
+                key,
+                "Z-hop type `auto` approximated using `normal`",
+            );
+            ZHopType::Normal
+        }
+        _ => {
+            ctx.warn(
+                profile_name,
+                key,
+                format!("Z-hop type `{raw}` approximated using `normal`"),
+            );
+            ZHopType::Normal
+        }
+    };
+    Ok(kind)
+}
+
+const fn fmt_z_hop_type(kind: ZHopType) -> &'static str {
+    match kind {
+        ZHopType::Normal => "Normal Lift",
+        ZHopType::Slope => "Slope Lift",
+        ZHopType::Spiral => "Spiral Lift",
+    }
+}
+
 fn parse_u16_val(key: &str, val: &Value) -> Result<u16, ProfileError> {
     let f = parse_f64_val(key, val)?;
     let rounded = f.round();
@@ -1526,6 +1566,13 @@ fn apply_machine_settings(
         ctx.mark_applied(k);
     }
 
+    if let Some((k, v)) = ctx.get_primary(s, &["z_hop_types", "z_hop_type"])
+        && !is_nil_value(v)
+    {
+        cfg.machine.z_hop_type = parse_z_hop_type_val(k, v, &machine.name, ctx)?;
+        ctx.mark_applied(k);
+    }
+
     if let Some((k, v)) = ctx.get_primary(s, &["z_hop_speed", "machine_max_speed_z"])
         && !is_nil_value(v)
     {
@@ -1825,11 +1872,15 @@ fn apply_filament_settings(
         ctx.mark_applied(k);
     }
 
-    // Filament-level machine retraction / travel overrides (non-nil only).
-    if let Some((k, v)) = ctx.get_primary(s, &["filament_retraction_length"])
-        && !is_nil_value(v)
-    {
-        cfg.machine.retraction_length_mm = parse_f64_val(k, v)?;
+    // Filament-level machine retraction / travel overrides (non-nil mirrors onto machine, `"nil"` clears filament override).
+    if let Some((k, v)) = ctx.get_primary(s, &["filament_retraction_length"]) {
+        if is_nil_value(v) {
+            cfg.filament.retraction_length_mm = None;
+        } else {
+            let len = parse_f64_val(k, v)?;
+            cfg.filament.retraction_length_mm = Some(len);
+            cfg.machine.retraction_length_mm = len;
+        }
         ctx.mark_applied(k);
     }
     if let Some((k, v)) = ctx.get_primary(s, &["filament_retraction_speed"])
@@ -1838,10 +1889,24 @@ fn apply_filament_settings(
         cfg.machine.retraction_speed_mm_s = parse_f64_val(k, v)?;
         ctx.mark_applied(k);
     }
-    if let Some((k, v)) = ctx.get_primary(s, &["filament_z_hop"])
-        && !is_nil_value(v)
-    {
-        cfg.machine.z_hop_mm = parse_f64_val(k, v)?;
+    if let Some((k, v)) = ctx.get_primary(s, &["filament_z_hop"]) {
+        if is_nil_value(v) {
+            cfg.filament.z_hop_mm = None;
+        } else {
+            let hop = parse_f64_val(k, v)?;
+            cfg.filament.z_hop_mm = Some(hop);
+            cfg.machine.z_hop_mm = hop;
+        }
+        ctx.mark_applied(k);
+    }
+    if let Some((k, v)) = ctx.get_primary(s, &["filament_z_hop_types", "filament_z_hop_type"]) {
+        if is_nil_value(v) {
+            cfg.filament.z_hop_type = None;
+        } else {
+            let kind = parse_z_hop_type_val(k, v, &filament.name, ctx)?;
+            cfg.filament.z_hop_type = Some(kind);
+            cfg.machine.z_hop_type = kind;
+        }
         ctx.mark_applied(k);
     }
     if let Some((k, v)) = ctx.get_primary(s, &["filament_wipe"])
@@ -1850,10 +1915,14 @@ fn apply_filament_settings(
         cfg.machine.wipe_on_retract = parse_bool_val(k, v)?;
         ctx.mark_applied(k);
     }
-    if let Some((k, v)) = ctx.get_primary(s, &["filament_wipe_distance"])
-        && !is_nil_value(v)
-    {
-        cfg.machine.wipe_distance_mm = parse_f64_val(k, v)?;
+    if let Some((k, v)) = ctx.get_primary(s, &["filament_wipe_distance"]) {
+        if is_nil_value(v) {
+            cfg.filament.wipe_distance_mm = None;
+        } else {
+            let wipe = parse_f64_val(k, v)?;
+            cfg.filament.wipe_distance_mm = Some(wipe);
+            cfg.machine.wipe_distance_mm = wipe;
+        }
         ctx.mark_applied(k);
     }
     if let Some((k, v)) = ctx.get_primary(s, &["filament_retraction_minimum_travel"])
@@ -2340,6 +2409,12 @@ fn apply_process_settings_pass1(
         && !is_nil_value(v)
     {
         cfg.process.reduce_infill_retraction = parse_bool_val(k, v)?;
+        ctx.mark_applied(k);
+    }
+    if let Some((k, v)) = ctx.get_primary(s, &["reduce_infill_retraction_max_distance"])
+        && !is_nil_value(v)
+    {
+        cfg.process.reduce_infill_retraction_max_distance_mm = parse_f64_val(k, v)?;
         ctx.mark_applied(k);
     }
 
@@ -3210,6 +3285,7 @@ fn populate_machine_profile_settings(
         fmt_profile_f64(m.travel_speed_mm_s),
     );
     insert_scalar_arr(settings, "z_hop", fmt_profile_f64(m.z_hop_mm));
+    insert_scalar_arr(settings, "z_hop_types", fmt_z_hop_type(m.z_hop_type));
     insert_scalar_arr(settings, "z_hop_speed", fmt_profile_f64(m.z_hop_speed_mm_s));
     insert_bool_flag(settings, "wipe", m.wipe_on_retract);
     insert_scalar_arr(
@@ -3318,6 +3394,22 @@ fn populate_filament_profile_settings(
         "overhang_fan_speed",
         f.bridge_fan_percent.to_string(),
     );
+    if let Some(retract) = f.retraction_length_mm {
+        insert_scalar_arr(
+            settings,
+            "filament_retraction_length",
+            fmt_profile_f64(retract),
+        );
+    }
+    if let Some(wipe) = f.wipe_distance_mm {
+        insert_scalar_arr(settings, "filament_wipe_distance", fmt_profile_f64(wipe));
+    }
+    if let Some(zhop) = f.z_hop_mm {
+        insert_scalar_arr(settings, "filament_z_hop", fmt_profile_f64(zhop));
+    }
+    if let Some(zhop_type) = f.z_hop_type {
+        insert_scalar_arr(settings, "filament_z_hop_types", fmt_z_hop_type(zhop_type));
+    }
 }
 
 fn surface_pattern_str(pat: SurfacePattern) -> &'static str {
@@ -3473,6 +3565,11 @@ fn populate_process_profile_settings(
         settings,
         "reduce_infill_retraction",
         p.reduce_infill_retraction,
+    );
+    insert_scalar_arr(
+        settings,
+        "reduce_infill_retraction_max_distance",
+        fmt_profile_f64(p.reduce_infill_retraction_max_distance_mm),
     );
     insert_str(
         settings,
@@ -5929,5 +6026,137 @@ mod tests {
                     < 1e-6
             );
         }
+    }
+
+    #[test]
+    fn z_hop_type_filament_overrides_and_infill_cap_roundtrip() {
+        let mut lib = ProfileLibrary::new();
+        lib.load_json_str(
+            r#"[
+              {
+                "type": "machine",
+                "name": "ZHopMachine",
+                "gcode_flavor": "klipper",
+                "printable_area": ["0x0", "250x0", "250x220", "0x220"],
+                "z_hop": ["0.3"],
+                "z_hop_types": ["Slope Lift"],
+                "retraction_length": ["0.8"],
+                "wipe_distance": ["1.5"]
+              },
+              {
+                "type": "filament",
+                "name": "ZHopFilament",
+                "nozzle_temperature": ["240"],
+                "hot_plate_temp": ["80"],
+                "filament_retraction_length": ["1.4"],
+                "filament_wipe_distance": ["2.5"],
+                "filament_z_hop": ["0.4"],
+                "filament_z_hop_types": ["Spiral Lift"]
+              },
+              {
+                "type": "filament",
+                "name": "ZHopFilamentNil",
+                "inherits": "ZHopFilament",
+                "filament_retraction_length": ["nil"],
+                "filament_wipe_distance": ["nil"],
+                "filament_z_hop": ["nil"],
+                "filament_z_hop_types": ["nil"]
+              },
+              {
+                "type": "process",
+                "name": "InfillCapProcess",
+                "layer_height": "0.2",
+                "reduce_infill_retraction": "1",
+                "reduce_infill_retraction_max_distance": ["12.5"]
+              }
+            ]"#,
+        )
+        .unwrap();
+
+        let applied = lib
+            .build_print_config(
+                &PrintConfig::default(),
+                Some("ZHopMachine"),
+                Some("ZHopFilament"),
+                Some("InfillCapProcess"),
+            )
+            .unwrap();
+        assert!(applied.warnings.is_empty(), "{:?}", applied.warnings);
+        assert!(
+            applied.unmapped_keys.is_empty(),
+            "{:?}",
+            applied.unmapped_keys
+        );
+        assert_eq!(applied.config.machine.z_hop_type, ZHopType::Spiral);
+        assert_eq!(applied.config.filament.z_hop_type, Some(ZHopType::Spiral));
+        assert!((applied.config.filament.retraction_length_mm.unwrap() - 1.4).abs() < 1e-6);
+        assert!((applied.config.filament.wipe_distance_mm.unwrap() - 2.5).abs() < 1e-6);
+        assert!((applied.config.filament.z_hop_mm.unwrap() - 0.4).abs() < 1e-6);
+        assert!((applied.config.machine.retraction_length_mm - 1.4).abs() < 1e-6);
+        assert!((applied.config.machine.wipe_distance_mm - 2.5).abs() < 1e-6);
+        assert!((applied.config.machine.z_hop_mm - 0.4).abs() < 1e-6);
+        assert!(
+            (applied
+                .config
+                .process
+                .reduce_infill_retraction_max_distance_mm
+                - 12.5)
+                .abs()
+                < 1e-6
+        );
+
+        let machine_doc =
+            profile_document_from_config(ProfileKind::Machine, "MachineRT", &applied.config)
+                .unwrap();
+        let filament_doc =
+            profile_document_from_config(ProfileKind::Filament, "FilamentRT", &applied.config)
+                .unwrap();
+        let process_doc =
+            profile_document_from_config(ProfileKind::Process, "ProcessRT", &applied.config)
+                .unwrap();
+        lib.upsert_user_profile(machine_doc).unwrap();
+        lib.upsert_user_profile(filament_doc).unwrap();
+        lib.upsert_user_profile(process_doc).unwrap();
+
+        let rt = lib
+            .build_print_config(
+                &PrintConfig::default(),
+                Some("MachineRT"),
+                Some("FilamentRT"),
+                Some("ProcessRT"),
+            )
+            .unwrap();
+        assert!(rt.warnings.is_empty(), "{:?}", rt.warnings);
+        assert!(rt.unmapped_keys.is_empty(), "{:?}", rt.unmapped_keys);
+        assert_eq!(rt.config.machine.z_hop_type, ZHopType::Spiral);
+        assert_eq!(rt.config.filament.z_hop_type, Some(ZHopType::Spiral));
+        assert!((rt.config.filament.retraction_length_mm.unwrap() - 1.4).abs() < 1e-6);
+        assert!((rt.config.filament.wipe_distance_mm.unwrap() - 2.5).abs() < 1e-6);
+        assert!((rt.config.filament.z_hop_mm.unwrap() - 0.4).abs() < 1e-6);
+        assert!((rt.config.process.reduce_infill_retraction_max_distance_mm - 12.5).abs() < 1e-6);
+
+        // Explicit `"nil"` clears filament overrides while leaving machine settings intact.
+        let cleared = lib
+            .build_print_config(
+                &PrintConfig::default(),
+                Some("ZHopMachine"),
+                Some("ZHopFilamentNil"),
+                Some("InfillCapProcess"),
+            )
+            .unwrap();
+        assert!(cleared.warnings.is_empty(), "{:?}", cleared.warnings);
+        assert!(
+            cleared.unmapped_keys.is_empty(),
+            "{:?}",
+            cleared.unmapped_keys
+        );
+        assert_eq!(cleared.config.filament.retraction_length_mm, None);
+        assert_eq!(cleared.config.filament.wipe_distance_mm, None);
+        assert_eq!(cleared.config.filament.z_hop_mm, None);
+        assert_eq!(cleared.config.filament.z_hop_type, None);
+        assert_eq!(cleared.config.machine.z_hop_type, ZHopType::Slope);
+        assert!((cleared.config.machine.retraction_length_mm - 0.8).abs() < 1e-6);
+        assert!((cleared.config.machine.wipe_distance_mm - 1.5).abs() < 1e-6);
+        assert!((cleared.config.machine.z_hop_mm - 0.3).abs() < 1e-6);
     }
 }

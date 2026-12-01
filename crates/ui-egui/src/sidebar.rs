@@ -4,7 +4,7 @@ use egui::{Align, CornerRadius, Margin, Popup, RichText, Stroke, StrokeKind, pos
 use layercraft_config::{
     BrimType, DraftShieldMode, GcodeFlavor, HeightRangeModifier, InfillPattern, IroningType,
     LayerZEvent, ModifierOverrides, ModifierRole, PrintSequence, ProfileKind, SeamPosition,
-    SupportStyle, SurfacePattern, ThumbnailSize, WallGenerator, WallOrder, ZEventAction,
+    SupportStyle, SurfacePattern, ThumbnailSize, WallGenerator, WallOrder, ZEventAction, ZHopType,
 };
 use layercraft_engine::{PrinterAuth, PrinterProtocol};
 use layercraft_mesh::{ModifierPrimitive, ModifierTransform};
@@ -2646,6 +2646,28 @@ fn sec_finish_arc(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) 
     });
 }
 
+fn filament_opt_drag_row(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    label: &str,
+    fil_opt: &mut Option<f64>,
+    machine_val: &mut f64,
+    range: std::ops::RangeInclusive<f64>,
+    step: f64,
+) {
+    let mut enabled = fil_opt.is_some();
+    setting_row(ui, p, label, |ui| {
+        if let Some(val) = fil_opt
+            && unit_drag(ui, val, range, step, "mm").changed()
+        {
+            *machine_val = *val;
+        }
+        if toggle_switch(ui, p, &mut enabled).changed() {
+            *fil_opt = if enabled { Some(*machine_val) } else { None };
+        }
+    });
+}
+
 fn draw_machine_tab(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) {
     let mut bed_changed = false;
 
@@ -2731,26 +2753,77 @@ fn draw_machine_tab(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette
         None,
         true,
         |ui| {
-            let f = &mut app.session.config.filament;
+            let cfg = &mut app.session.config;
             setting_row(ui, p, "Nozzle temp", |ui| {
-                unit_drag(ui, &mut f.nozzle_temp_c, 150..=340, 1.0, "°C");
+                unit_drag(ui, &mut cfg.filament.nozzle_temp_c, 150..=340, 1.0, "°C");
             });
             setting_row(ui, p, "Bed temp", |ui| {
-                unit_drag(ui, &mut f.bed_temp_c, 0..=130, 1.0, "°C");
+                unit_drag(ui, &mut cfg.filament.bed_temp_c, 0..=130, 1.0, "°C");
             });
             setting_row(ui, p, "Flow ratio", |ui| {
-                unit_drag(ui, &mut f.flow_ratio, 0.5..=1.5, 0.01, "×");
+                unit_drag(ui, &mut cfg.filament.flow_ratio, 0.5..=1.5, 0.01, "×");
             });
-            let mut ch_val = f.chamber_temp_c.unwrap_or(0);
+            let mut ch_val = cfg.filament.chamber_temp_c.unwrap_or(0);
             setting_row(ui, p, "Chamber (0=off)", |ui| {
                 if unit_drag(ui, &mut ch_val, 0..=100, 1.0, "°C").changed() {
-                    f.chamber_temp_c = if ch_val == 0 { None } else { Some(ch_val) };
+                    cfg.filament.chamber_temp_c = if ch_val == 0 { None } else { Some(ch_val) };
                 }
             });
-            let mut pa_val = f.pressure_advance.unwrap_or(0.0);
+            let mut pa_val = cfg.filament.pressure_advance.unwrap_or(0.0);
             setting_row(ui, p, "Pressure advance", |ui| {
                 if unit_drag(ui, &mut pa_val, 0.0..=1.0, 0.002, "").changed() {
-                    f.pressure_advance = if pa_val <= 0.0 { None } else { Some(pa_val) };
+                    cfg.filament.pressure_advance = if pa_val <= 0.0 { None } else { Some(pa_val) };
+                }
+            });
+            filament_opt_drag_row(
+                ui,
+                p,
+                "Retraction override",
+                &mut cfg.filament.retraction_length_mm,
+                &mut cfg.machine.retraction_length_mm,
+                0.0..=15.0,
+                0.05,
+            );
+            filament_opt_drag_row(
+                ui,
+                p,
+                "Wipe override",
+                &mut cfg.filament.wipe_distance_mm,
+                &mut cfg.machine.wipe_distance_mm,
+                0.0..=10.0,
+                0.1,
+            );
+            filament_opt_drag_row(
+                ui,
+                p,
+                "Z-hop override",
+                &mut cfg.filament.z_hop_mm,
+                &mut cfg.machine.z_hop_mm,
+                0.0..=5.0,
+                0.05,
+            );
+            let mut has_zt = cfg.filament.z_hop_type.is_some();
+            setting_row(ui, p, "Z-hop type override", |ui| {
+                if let Some(zt) = &mut cfg.filament.z_hop_type {
+                    let mut selected = *zt;
+                    egui::ComboBox::from_id_salt("filament_z_hop_type")
+                        .selected_text(selected.label())
+                        .show_ui(ui, |ui| {
+                            for opt in ZHopType::ALL {
+                                ui.selectable_value(&mut selected, opt, opt.label());
+                            }
+                        });
+                    if selected != *zt {
+                        *zt = selected;
+                        cfg.machine.z_hop_type = selected;
+                    }
+                }
+                if toggle_switch(ui, p, &mut has_zt).changed() {
+                    cfg.filament.z_hop_type = if has_zt {
+                        Some(cfg.machine.z_hop_type)
+                    } else {
+                        None
+                    };
                 }
             });
         },
@@ -2778,6 +2851,15 @@ fn draw_machine_tab(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette
             setting_row(ui, p, "Z-hop", |ui| {
                 unit_drag(ui, &mut cfg.machine.z_hop_mm, 0.0..=5.0, 0.05, "mm");
             });
+            setting_row(ui, p, "Z-hop type", |ui| {
+                egui::ComboBox::from_id_salt("machine_z_hop_type")
+                    .selected_text(cfg.machine.z_hop_type.label())
+                    .show_ui(ui, |ui| {
+                        for opt in ZHopType::ALL {
+                            ui.selectable_value(&mut cfg.machine.z_hop_type, opt, opt.label());
+                        }
+                    });
+            });
             setting_row(ui, p, "Wipe on retract", |ui| {
                 toggle_switch(ui, p, &mut cfg.machine.wipe_on_retract);
             });
@@ -2787,6 +2869,17 @@ fn draw_machine_tab(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette
             setting_row(ui, p, "Reduce infill retractions", |ui| {
                 toggle_switch(ui, p, &mut cfg.process.reduce_infill_retraction);
             });
+            if cfg.process.reduce_infill_retraction {
+                setting_row(ui, p, "Max infill jump (0=∞)", |ui| {
+                    unit_drag(
+                        ui,
+                        &mut cfg.process.reduce_infill_retraction_max_distance_mm,
+                        0.0..=100.0,
+                        0.5,
+                        "mm",
+                    );
+                });
+            }
             setting_row(ui, p, "Avoid crossing walls", |ui| {
                 toggle_switch(ui, p, &mut cfg.process.avoid_crossing_perimeters);
             });

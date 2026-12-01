@@ -181,6 +181,30 @@ impl ThumbnailSize {
     }
 }
 
+/// Vertical lift strategy used during retracted travel moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ZHopType {
+    #[default]
+    Normal,
+    Slope,
+    Spiral,
+}
+
+impl ZHopType {
+    /// All supported Z-hop lift styles.
+    pub const ALL: [Self; 3] = [Self::Normal, Self::Slope, Self::Spiral];
+
+    /// Human-readable display label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::Slope => "Slope",
+            Self::Spiral => "Spiral",
+        }
+    }
+}
+
 /// Machine hardware parameters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -200,6 +224,8 @@ pub struct MachineConfig {
     pub retraction_speed_mm_s: f64,
     pub travel_speed_mm_s: f64,
     pub z_hop_mm: f64,
+    #[serde(default)]
+    pub z_hop_type: ZHopType,
     pub z_hop_speed_mm_s: f64,
     pub wipe_on_retract: bool,
     pub wipe_distance_mm: f64,
@@ -229,6 +255,7 @@ impl Default for MachineConfig {
             retraction_speed_mm_s: 35.0,
             travel_speed_mm_s: 150.0,
             z_hop_mm: 0.0,
+            z_hop_type: ZHopType::Normal,
             z_hop_speed_mm_s: 15.0,
             wipe_on_retract: false,
             wipe_distance_mm: 2.0,
@@ -264,6 +291,14 @@ pub struct FilamentConfig {
     pub slow_down_layer_time_s: f64,
     pub slow_down_min_speed_mm_s: f64,
     pub bridge_fan_percent: u8,
+    #[serde(default)]
+    pub retraction_length_mm: Option<f64>,
+    #[serde(default)]
+    pub wipe_distance_mm: Option<f64>,
+    #[serde(default)]
+    pub z_hop_mm: Option<f64>,
+    #[serde(default)]
+    pub z_hop_type: Option<ZHopType>,
 }
 
 impl Default for FilamentConfig {
@@ -288,6 +323,10 @@ impl Default for FilamentConfig {
             slow_down_layer_time_s: 8.0,
             slow_down_min_speed_mm_s: 15.0,
             bridge_fan_percent: 100,
+            retraction_length_mm: None,
+            wipe_distance_mm: None,
+            z_hop_mm: None,
+            z_hop_type: None,
         }
     }
 }
@@ -671,6 +710,10 @@ impl Default for HeightRangeModifier {
     }
 }
 
+fn default_reduce_infill_retraction_max_distance_mm() -> f64 {
+    8.0
+}
+
 /// Slicing process parameters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -693,6 +736,8 @@ pub struct ProcessConfig {
     pub avoid_crossing_perimeters: bool,
     pub avoid_crossing_perimeters_max_detour_mm: f64,
     pub reduce_infill_retraction: bool,
+    #[serde(default = "default_reduce_infill_retraction_max_distance_mm")]
+    pub reduce_infill_retraction_max_distance_mm: f64,
     pub adaptive_layer_height: AdaptiveLayerConfig,
     pub height_ranges: Vec<HeightRangeModifier>,
     /// Fraction in `0.0..=1.0` (e.g. `0.20` for 20%).
@@ -1010,6 +1055,8 @@ impl Default for ProcessConfig {
             avoid_crossing_perimeters: false,
             avoid_crossing_perimeters_max_detour_mm: 0.0,
             reduce_infill_retraction: true,
+            reduce_infill_retraction_max_distance_mm:
+                default_reduce_infill_retraction_max_distance_mm(),
             adaptive_layer_height: AdaptiveLayerConfig::default(),
             height_ranges: Vec::new(),
             sparse_infill_density: 0.20,
@@ -1310,6 +1357,30 @@ impl PrintConfig {
             return Err(ConfigError::Invalid {
                 field: "filament.bridge_fan_percent",
                 reason: "must be <= 100",
+            });
+        }
+        if let Some(rl) = self.filament.retraction_length_mm
+            && (!rl.is_finite() || !(0.0..=20.0).contains(&rl))
+        {
+            return Err(ConfigError::Invalid {
+                field: "filament.retraction_length_mm",
+                reason: "must be finite and within 0.0..=20.0",
+            });
+        }
+        if let Some(wd) = self.filament.wipe_distance_mm
+            && (!wd.is_finite() || !(0.0..=20.0).contains(&wd))
+        {
+            return Err(ConfigError::Invalid {
+                field: "filament.wipe_distance_mm",
+                reason: "must be finite and within 0.0..=20.0",
+            });
+        }
+        if let Some(zh) = self.filament.z_hop_mm
+            && (!zh.is_finite() || !(0.0..=10.0).contains(&zh))
+        {
+            return Err(ConfigError::Invalid {
+                field: "filament.z_hop_mm",
+                reason: "must be finite and within 0.0..=10.0",
             });
         }
 
@@ -1619,6 +1690,17 @@ impl PrintConfig {
             "process.avoid_crossing_perimeters_max_detour_mm",
             self.process.avoid_crossing_perimeters_max_detour_mm,
         )?;
+        if !self
+            .process
+            .reduce_infill_retraction_max_distance_mm
+            .is_finite()
+            || !(0.0..=500.0).contains(&self.process.reduce_infill_retraction_max_distance_mm)
+        {
+            return Err(ConfigError::Invalid {
+                field: "process.reduce_infill_retraction_max_distance_mm",
+                reason: "must be within 0.0..=500.0",
+            });
+        }
 
         let ir = &self.process.ironing;
         for (field, val, min, max) in [

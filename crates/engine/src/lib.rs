@@ -3086,7 +3086,40 @@ pub fn apply_config_patch_value(
     }
     let mut val = serde_json::to_value(base)?;
     merge_json_patch(&mut val, patch);
-    let cfg: PrintConfig = serde_json::from_value(val)?;
+    let mut cfg: PrintConfig = serde_json::from_value(val)?;
+    if let Some(fil_patch) = patch.get("filament").and_then(Value::as_object) {
+        let machine_patch = patch.get("machine").and_then(Value::as_object);
+        let machine_has =
+            |key: &str| machine_patch.is_some_and(|m| m.get(key).is_some_and(|v| !v.is_null()));
+        if fil_patch
+            .get("retraction_length_mm")
+            .is_some_and(|v| !v.is_null())
+            && !machine_has("retraction_length_mm")
+            && let Some(v) = cfg.filament.retraction_length_mm
+        {
+            cfg.machine.retraction_length_mm = v;
+        }
+        if fil_patch
+            .get("wipe_distance_mm")
+            .is_some_and(|v| !v.is_null())
+            && !machine_has("wipe_distance_mm")
+            && let Some(v) = cfg.filament.wipe_distance_mm
+        {
+            cfg.machine.wipe_distance_mm = v;
+        }
+        if fil_patch.get("z_hop_mm").is_some_and(|v| !v.is_null())
+            && !machine_has("z_hop_mm")
+            && let Some(v) = cfg.filament.z_hop_mm
+        {
+            cfg.machine.z_hop_mm = v;
+        }
+        if fil_patch.get("z_hop_type").is_some_and(|v| !v.is_null())
+            && !machine_has("z_hop_type")
+            && let Some(v) = cfg.filament.z_hop_type
+        {
+            cfg.machine.z_hop_type = v;
+        }
+    }
     cfg.validate()?;
     Ok(cfg)
 }
@@ -6499,5 +6532,91 @@ mod tests {
         assert!(rep_multi.object_label_commands_count >= 4);
         assert!(multi_gcode.contains("M486 T2"));
         assert!(multi_gcode.contains("M486 A"));
+    }
+
+    #[test]
+    fn config_patch_mirrors_filament_overrides_and_save_user_persists_them() {
+        let mut sess = Session::default();
+        execute(
+            &mut sess,
+            "config.patch",
+            serde_json::json!({
+                "patch": {
+                    "filament": {
+                        "retraction_length_mm": 1.35,
+                        "wipe_distance_mm": 2.4,
+                        "z_hop_mm": 0.45,
+                        "z_hop_type": "spiral"
+                    }
+                }
+            }),
+        )
+        .unwrap();
+
+        assert!((sess.config.filament.retraction_length_mm.unwrap() - 1.35).abs() < 1e-6);
+        assert!((sess.config.filament.wipe_distance_mm.unwrap() - 2.4).abs() < 1e-6);
+        assert!((sess.config.filament.z_hop_mm.unwrap() - 0.45).abs() < 1e-6);
+        assert_eq!(
+            sess.config.filament.z_hop_type,
+            Some(layercraft_config::ZHopType::Spiral)
+        );
+        // Mirrored onto machine.* when machine.* is not explicitly overridden in the same patch.
+        assert!((sess.config.machine.retraction_length_mm - 1.35).abs() < 1e-6);
+        assert!((sess.config.machine.wipe_distance_mm - 2.4).abs() < 1e-6);
+        assert!((sess.config.machine.z_hop_mm - 0.45).abs() < 1e-6);
+        assert_eq!(
+            sess.config.machine.z_hop_type,
+            layercraft_config::ZHopType::Spiral
+        );
+
+        // Explicit machine.* in same patch wins over mirroring while keeping filament.* field.
+        execute(
+            &mut sess,
+            "config.patch",
+            serde_json::json!({
+                "patch": {
+                    "filament": { "z_hop_type": "slope" },
+                    "machine": { "z_hop_type": "normal" }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            sess.config.filament.z_hop_type,
+            Some(layercraft_config::ZHopType::Slope)
+        );
+        assert_eq!(
+            sess.config.machine.z_hop_type,
+            layercraft_config::ZHopType::Normal
+        );
+
+        // profile.save_user persists all four filament override keys cleanly.
+        execute(
+            &mut sess,
+            "profile.save_user",
+            serde_json::json!({
+                "kind": "filament",
+                "name": "Track1 Custom PETG",
+                "activate": true,
+                "persist": false
+            }),
+        )
+        .unwrap();
+        let exported: ExportProfileJsonResult = serde_json::from_value(
+            execute(
+                &mut sess,
+                "profile.export_json",
+                serde_json::json!({
+                    "kind": "filament",
+                    "name": "Track1 Custom PETG"
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(exported.json.contains("filament_retraction_length"));
+        assert!(exported.json.contains("filament_wipe_distance"));
+        assert!(exported.json.contains("filament_z_hop"));
+        assert!(exported.json.contains("filament_z_hop_types"));
     }
 }

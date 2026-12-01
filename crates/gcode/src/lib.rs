@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use base64::Engine as _;
 use combing::CombingLayer;
 use layercraft_config::{
-    GcodeFlavor, PrintConfig, PrintSequence, SeamPosition, ThumbnailFormat, ZEventAction,
+    GcodeFlavor, PrintConfig, PrintSequence, SeamPosition, ThumbnailFormat, ZEventAction, ZHopType,
 };
 use layercraft_geom::{ExPolygon, Point2};
 pub use layercraft_slice::{
@@ -761,14 +761,14 @@ pub fn emit_gcode(plate: &SlicedPlate, config: &PrintConfig) -> Result<GcodeOutp
             } else if let Some((next_role, next_xy, next_scarf)) =
                 estimate_next_layer_first_start(next_layer, cur_x, cur_y, &prev_layer_seams, config)
             {
-                let skip_infill = config.process.reduce_infill_retraction
-                    && prev_role.is_some_and(is_internal_infill)
-                    && is_internal_infill(next_role)
-                    && travel_stays_inside_same_island(
-                        &next_layer.slice_regions,
-                        (cur_x, cur_y),
-                        next_xy,
-                    );
+                let skip_infill = should_skip_infill_retraction(
+                    config,
+                    prev_role,
+                    next_role,
+                    &next_layer.slice_regions,
+                    (cur_x, cur_y),
+                    next_xy,
+                );
                 !skip_infill
                     && ((next_xy.0 - cur_x).hypot(next_xy.1 - cur_y)
                         > config.machine.min_travel_for_retract_mm
@@ -1153,6 +1153,10 @@ fn emit_object_end(
 const RETRACT_BEFORE_WIPE_RATIO: f64 = 0.70;
 const MAX_WIPE_SPEED_MM_S: f64 = 80.0;
 const SCARF_PHASE_C_MIN_FLOW_FRAC: f64 = 0.12;
+const SPIRAL_Z_HOP_RADIUS_MM: f64 = 0.5;
+const SPIRAL_Z_HOP_SEGMENTS: usize = 8;
+const SLOPE_Z_HOP_MAX_LEN_MM: f64 = 4.0;
+const SLOPE_Z_HOP_MIN_FIRST_SEG_MM: f64 = 0.1;
 
 fn is_internal_infill(role: ExtrusionRole) -> bool {
     matches!(
@@ -1161,6 +1165,188 @@ fn is_internal_infill(role: ExtrusionRole) -> bool {
             | ExtrusionRole::InternalSolidInfill
             | ExtrusionRole::InternalBridge
     )
+}
+
+fn should_skip_infill_retraction(
+    config: &PrintConfig,
+    prev_role: Option<ExtrusionRole>,
+    next_role: ExtrusionRole,
+    slice_regions: &[ExPolygon],
+    from: (f64, f64),
+    to: (f64, f64),
+) -> bool {
+    if !config.process.reduce_infill_retraction {
+        return false;
+    }
+    if !prev_role.is_some_and(is_internal_infill) || !is_internal_infill(next_role) {
+        return false;
+    }
+    let dist = (to.0 - from.0).hypot(to.1 - from.1);
+    let max_d = config.process.reduce_infill_retraction_max_distance_mm;
+    if max_d > 1e-6 && dist > max_d {
+        return false;
+    }
+    travel_stays_inside_same_island(slice_regions, from, to)
+}
+
+fn coordinated_travel_feedrate_mm_s(
+    xy_dist: f64,
+    dz_abs: f64,
+    max_xy_speed_mm_s: f64,
+    max_z_speed_mm_s: f64,
+    travel_accel: f64,
+) -> (f64, f64) {
+    let d3 = xy_dist.hypot(dz_abs);
+    if d3 <= 1e-9 {
+        return ((max_z_speed_mm_s * 60.0).floor().max(1.0), 0.0);
+    }
+    let xy_cap = if xy_dist > 1e-9 {
+        max_xy_speed_mm_s * (d3 / xy_dist)
+    } else {
+        f64::INFINITY
+    };
+    let z_cap = if dz_abs > 1e-9 {
+        max_z_speed_mm_s * (d3 / dz_abs)
+    } else {
+        f64::INFINITY
+    };
+    let v3d = xy_cap.min(z_cap).max(1e-3);
+    let feed = (v3d * 60.0).floor().max(1.0);
+    let actual_v3d = feed / 60.0;
+    let vx = actual_v3d * (xy_dist / d3);
+    let vz = actual_v3d * (dz_abs / d3);
+    let t_xy = if xy_dist > 1e-9 {
+        estimate_trapezoid_move_time_s(xy_dist, vx, travel_accel)
+    } else {
+        0.0
+    };
+    let t_z = if dz_abs > 1e-9 {
+        estimate_trapezoid_move_time_s(dz_abs, vz, DEFAULT_Z_ACCEL_MM_S2)
+    } else {
+        0.0
+    };
+    (feed, t_xy.max(t_z))
+}
+
+fn emit_z_hop_lift(
+    st: &mut LayerEmitState<'_>,
+    sx: f64,
+    sy: f64,
+    combing_waypoints: Option<&[(f64, f64)]>,
+) -> Result<(), GcodeError> {
+    let config = st.config;
+    let z_hop = config.machine.z_hop_mm;
+    let hop_z = *st.cur_z + z_hop;
+    let min_x = 0.5;
+    let max_x = config.machine.bed_width_mm - 0.5;
+    let min_y = 0.5;
+    let max_y = config.machine.bed_depth_mm - 0.5;
+
+    match config.machine.z_hop_type {
+        ZHopType::Spiral if max_x - min_x >= 2.0 && max_y - min_y >= 2.0 && z_hop >= 0.02 => {
+            let r = SPIRAL_Z_HOP_RADIUS_MM;
+            let x0 = *st.cur_x;
+            let y0 = *st.cur_y;
+            let z0 = *st.cur_z;
+            let dx_c = config.machine.bed_width_mm * 0.5 - x0;
+            let dy_c = config.machine.bed_depth_mm * 0.5 - y0;
+            let angle_to_center = if dx_c.hypot(dy_c) > 1e-6 {
+                dy_c.atan2(dx_c)
+            } else {
+                0.0
+            };
+            let cx = (x0 + r * angle_to_center.cos()).clamp(min_x + r, max_x - r);
+            let cy = (y0 + r * angle_to_center.sin()).clamp(min_y + r, max_y - r);
+            let start_angle = (y0 - cy).atan2(x0 - cx);
+
+            for step in 1..=SPIRAL_Z_HOP_SEGMENTS {
+                let frac = step as f64 / SPIRAL_Z_HOP_SEGMENTS as f64;
+                let theta = start_angle + TAU * frac;
+                let wx = round3((cx + r * theta.cos()).clamp(min_x, max_x));
+                let wy = round3((cy + r * theta.sin()).clamp(min_y, max_y));
+                let wz = if step == SPIRAL_Z_HOP_SEGMENTS {
+                    hop_z
+                } else {
+                    round3(z0 + z_hop * frac)
+                };
+                let xy_d = (wx - *st.cur_x).hypot(wy - *st.cur_y);
+                let dz = (wz - *st.cur_z).abs();
+                let (feed, dt) = coordinated_travel_feedrate_mm_s(
+                    xy_d,
+                    dz,
+                    config.machine.travel_speed_mm_s,
+                    config.machine.z_hop_speed_mm_s,
+                    st.travel_accel,
+                );
+                writeln!(st.out, "G0 X{wx:.3} Y{wy:.3} Z{wz:.3} F{feed:.0}")
+                    .map_err(|_| GcodeError::FormatError)?;
+                *st.total_travel_mm += xy_d;
+                *st.total_time_s += dt;
+                *st.cur_x = wx;
+                *st.cur_y = wy;
+                *st.cur_z = wz;
+            }
+            *st.z_hopped = true;
+            return Ok(());
+        }
+        ZHopType::Slope if max_x > min_x && max_y > min_y => {
+            let first_target = combing_waypoints
+                .unwrap_or(&[])
+                .iter()
+                .copied()
+                .map(|(wx, wy)| (round3(wx), round3(wy)))
+                .find(|&(wx, wy)| (wx - *st.cur_x).hypot(wy - *st.cur_y) > 1e-4)
+                .unwrap_or((sx, sy));
+            let first_seg_dist = (first_target.0 - *st.cur_x).hypot(first_target.1 - *st.cur_y);
+            if first_seg_dist > SLOPE_Z_HOP_MIN_FIRST_SEG_MM {
+                let ramp_dist = (z_hop * 5.0)
+                    .clamp(1.0, SLOPE_Z_HOP_MAX_LEN_MM)
+                    .min(first_seg_dist);
+                let frac = (ramp_dist / first_seg_dist).clamp(0.0, 1.0);
+                let raw_rx = (*st.cur_x + (first_target.0 - *st.cur_x) * frac).clamp(min_x, max_x);
+                let raw_ry = (*st.cur_y + (first_target.1 - *st.cur_y) * frac).clamp(min_y, max_y);
+                let reaches_exact_dest = combing_waypoints.is_none()
+                    && (frac - 1.0).abs() < 1e-9
+                    && (raw_rx - sx).abs() < 1e-6
+                    && (raw_ry - sy).abs() < 1e-6;
+                let (rx, ry) = if reaches_exact_dest {
+                    (sx, sy)
+                } else {
+                    (round3(raw_rx), round3(raw_ry))
+                };
+                let xy_d = (rx - *st.cur_x).hypot(ry - *st.cur_y);
+                if xy_d > SLOPE_Z_HOP_MIN_FIRST_SEG_MM {
+                    let (feed, dt) = coordinated_travel_feedrate_mm_s(
+                        xy_d,
+                        z_hop,
+                        config.machine.travel_speed_mm_s,
+                        config.machine.z_hop_speed_mm_s,
+                        st.travel_accel,
+                    );
+                    writeln!(st.out, "G0 X{rx:.3} Y{ry:.3} Z{hop_z:.3} F{feed:.0}")
+                        .map_err(|_| GcodeError::FormatError)?;
+                    *st.total_travel_mm += xy_d;
+                    *st.total_time_s += dt;
+                    *st.cur_x = rx;
+                    *st.cur_y = ry;
+                    *st.cur_z = hop_z;
+                    *st.z_hopped = true;
+                    return Ok(());
+                }
+            }
+        }
+        _ => {}
+    }
+
+    writeln!(st.out, "G0 Z{hop_z:.3} F{:.0}", st.zhop_f).map_err(|_| GcodeError::FormatError)?;
+    *st.total_time_s += estimate_trapezoid_move_time_s(
+        z_hop,
+        config.machine.z_hop_speed_mm_s,
+        DEFAULT_Z_ACCEL_MM_S2,
+    );
+    *st.cur_z = hop_z;
+    *st.z_hopped = true;
+    Ok(())
 }
 
 fn is_post_seam_reorderable(path: &ExtrusionPath) -> bool {
@@ -1521,10 +1707,14 @@ fn emit_single_layer_path(
         config,
     );
 
-    let skip_infill_retract = config.process.reduce_infill_retraction
-        && st.prev_role.is_some_and(is_internal_infill)
-        && is_internal_infill(path.role)
-        && travel_stays_inside_same_island(&layer.slice_regions, (*st.cur_x, *st.cur_y), (sx, sy));
+    let skip_infill_retract = should_skip_infill_retraction(
+        config,
+        *st.prev_role,
+        path.role,
+        &layer.slice_regions,
+        (*st.cur_x, *st.cur_y),
+        (sx, sy),
+    );
 
     let mut travel_dist = (sx - *st.cur_x).hypot(sy - *st.cur_y);
     if !skip_infill_retract
@@ -1551,27 +1741,25 @@ fn emit_single_layer_path(
         travel_dist = (sx - *st.cur_x).hypot(sy - *st.cur_y);
     }
 
-    if *st.retracted && config.machine.z_hop_mm > 0.0 && !*st.z_hopped {
-        let hop_z = *st.cur_z + config.machine.z_hop_mm;
-        writeln!(st.out, "G0 Z{hop_z:.3} F{:.0}", st.zhop_f)
-            .map_err(|_| GcodeError::FormatError)?;
-        *st.total_time_s += estimate_trapezoid_move_time_s(
-            config.machine.z_hop_mm,
-            config.machine.z_hop_speed_mm_s,
-            DEFAULT_Z_ACCEL_MM_S2,
-        );
-        *st.cur_z = hop_z;
-        *st.z_hopped = true;
-    }
-
-    if travel_dist > 1e-4 {
-        if let Some(waypoints) = st.combing.and_then(|c| {
+    let combing_waypoints = if travel_dist > 1e-4 {
+        st.combing.and_then(|c| {
             c.plan_travel(
                 (*st.cur_x, *st.cur_y),
                 (sx, sy),
                 config.process.avoid_crossing_perimeters_max_detour_mm,
             )
-        }) {
+        })
+    } else {
+        None
+    };
+
+    if *st.retracted && config.machine.z_hop_mm > 0.0 && !*st.z_hopped {
+        emit_z_hop_lift(st, sx, sy, combing_waypoints.as_deref())?;
+        travel_dist = (sx - *st.cur_x).hypot(sy - *st.cur_y);
+    }
+
+    if travel_dist > 1e-4 {
+        if let Some(waypoints) = combing_waypoints {
             writeln!(st.out, ";COMBING_START").map_err(|_| GcodeError::FormatError)?;
             let mut combed_pts = Vec::with_capacity(waypoints.len() + 2);
             combed_pts.push((*st.cur_x, *st.cur_y));
@@ -3062,6 +3250,7 @@ pub fn evaluate_gcode(
     let mut max_fan_pwm = 0u8;
     let mut first_layer_max_fan_pwm = 0u8;
     let mut z_hop_count = 0usize;
+    let mut in_z_hop_lift = false;
     let mut wipe_moves_count = 0usize;
     let mut accel_commands_count = 0usize;
     let mut pressure_advance_commands_count = 0usize;
@@ -3310,15 +3499,19 @@ pub fn evaluate_gcode(
                 };
                 let is_custom = current_feature.eq_ignore_ascii_case("Custom");
 
-                if !is_custom
-                    && xy_dist <= 1e-5
+                let rising_hop = !is_custom
                     && de_raw.abs() <= 1e-7
                     && next_z.is_some()
                     && tz > cur_z + 1e-4
                     && current_declared_layer_z.is_none_or(|lz| tz > lz + 1e-4)
-                    && retraction_debt_mm > 1e-4
-                {
-                    z_hop_count += 1;
+                    && retraction_debt_mm > 1e-4;
+                if rising_hop {
+                    if !in_z_hop_lift {
+                        z_hop_count += 1;
+                        in_z_hop_lift = true;
+                    }
+                } else {
+                    in_z_hop_lift = false;
                 }
 
                 if de_raw < -1e-7 {
@@ -4948,6 +5141,8 @@ mod tests {
         base.machine.wipe_distance_mm = 1.5;
         base.process.sparse_infill_pattern = layercraft_config::InfillPattern::Cubic;
         base.process.sparse_infill_density = 0.20;
+        // Exercise unbounded same-island suppression (separate test covers the 8 mm distance cap).
+        base.process.reduce_infill_retraction_max_distance_mm = 0.0;
 
         let cube = make_box(20.0, 20.0, 6.0);
         let mut reduced = base.clone();
@@ -5834,5 +6029,103 @@ mod tests {
         )
         .unwrap();
         assert!(tube_rep.safety.is_clean(), "{:?}", tube_rep.safety);
+    }
+
+    #[test]
+    fn slope_and_spiral_z_hop_emit_clean_multi_axis_lifts() {
+        let b1 = make_box(10.0, 10.0, 2.0);
+        let mut b2 = make_box(10.0, 10.0, 2.0);
+        b2.translate(30.0, 0.0, 0.0).unwrap();
+        let mesh = TriangleMesh::merge(&[b1, b2]).unwrap();
+
+        let mut base = PrintConfig::default();
+        base.machine.retraction_length_mm = 0.8;
+        base.machine.z_hop_mm = 0.4;
+        let plate = slice_single_mesh(&mesh, &base).unwrap();
+
+        let mut cfg_slope = base.clone();
+        cfg_slope.machine.z_hop_type = ZHopType::Slope;
+        let out_slope = emit_gcode(&plate, &cfg_slope).unwrap();
+        let (rep_slope, _) = evaluate_gcode(
+            &out_slope.gcode,
+            cfg_slope.filament.diameter_mm,
+            cfg_slope.machine.bed_width_mm,
+            cfg_slope.machine.bed_depth_mm,
+        )
+        .unwrap();
+        assert!(rep_slope.safety.is_clean(), "{:?}", rep_slope.safety);
+        assert!(rep_slope.z_hop_count > 0);
+        assert!(
+            out_slope
+                .gcode
+                .lines()
+                .any(|l| l.starts_with("G0 X") && l.contains(" Y") && l.contains(" Z"))
+        );
+
+        let mut cfg_spiral = base.clone();
+        cfg_spiral.machine.z_hop_type = ZHopType::Spiral;
+        let out_spiral = emit_gcode(&plate, &cfg_spiral).unwrap();
+        let (rep_spiral, _) = evaluate_gcode(
+            &out_spiral.gcode,
+            cfg_spiral.filament.diameter_mm,
+            cfg_spiral.machine.bed_width_mm,
+            cfg_spiral.machine.bed_depth_mm,
+        )
+        .unwrap();
+        assert!(rep_spiral.safety.is_clean(), "{:?}", rep_spiral.safety);
+        assert_eq!(rep_spiral.z_hop_count, rep_slope.z_hop_count);
+        let spiral_z_moves = out_spiral
+            .gcode
+            .lines()
+            .filter(|l| l.starts_with("G0 X") && l.contains(" Y") && l.contains(" Z"))
+            .count();
+        assert!(spiral_z_moves >= SPIRAL_Z_HOP_SEGMENTS);
+
+        // Tiny bed safely falls back to normal vertical Z-hop without clamping failure.
+        let mut cfg_tiny = base;
+        cfg_tiny.machine.bed_width_mm = 1.5;
+        cfg_tiny.machine.bed_depth_mm = 1.5;
+        cfg_tiny.machine.z_hop_type = ZHopType::Spiral;
+        let tiny_box = make_box(1.0, 1.0, 0.8);
+        let tiny_plate = slice_single_mesh(&tiny_box, &cfg_tiny).unwrap();
+        let out_tiny = emit_gcode(&tiny_plate, &cfg_tiny).unwrap();
+        let (rep_tiny, _) = evaluate_gcode(
+            &out_tiny.gcode,
+            cfg_tiny.filament.diameter_mm,
+            cfg_tiny.machine.bed_width_mm,
+            cfg_tiny.machine.bed_depth_mm,
+        )
+        .unwrap();
+        assert!(rep_tiny.safety.is_clean(), "{:?}", rep_tiny.safety);
+    }
+
+    #[test]
+    fn reduce_infill_retraction_max_distance_caps_unretracted_jumps() {
+        let box_mesh = make_box(40.0, 40.0, 6.0);
+        let mut cfg_unbounded = PrintConfig::default();
+        cfg_unbounded.machine.relative_extrusion = true;
+        cfg_unbounded.machine.retraction_length_mm = 0.8;
+        cfg_unbounded.process.reduce_infill_retraction = true;
+        cfg_unbounded
+            .process
+            .reduce_infill_retraction_max_distance_mm = 0.0;
+        cfg_unbounded.process.sparse_infill_pattern = layercraft_config::InfillPattern::Cubic;
+        cfg_unbounded.process.sparse_infill_density = 0.20;
+        let plate = slice_single_mesh(&box_mesh, &cfg_unbounded).unwrap();
+
+        let out_unbounded = emit_gcode(&plate, &cfg_unbounded).unwrap();
+
+        let mut cfg_default_cap = cfg_unbounded.clone();
+        cfg_default_cap
+            .process
+            .reduce_infill_retraction_max_distance_mm = 8.0;
+        let out_default_cap = emit_gcode(&plate, &cfg_default_cap).unwrap();
+
+        let unbounded_ret = count_retract_events(&out_unbounded.gcode);
+        let default_cap_ret = count_retract_events(&out_default_cap.gcode);
+        assert!(
+            default_cap_ret > unbounded_ret,
+            "expected default 8mm cap to add retractions for long infill jumps: default_cap={default_cap_ret}, unbounded={unbounded_ret}"
+        );
     }
 }
