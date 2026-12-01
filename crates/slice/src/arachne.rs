@@ -312,6 +312,7 @@ pub(crate) fn build_perimeters_arachne(
     let mut all_paths = Vec::new();
     let mut all_infill = Vec::new();
     let mut support_mask_cache: Option<Option<crate::spatial::MaskClipIndex>> = None;
+    let mut odd_air_supported_cache: Option<Vec<ExPolygon>> = None;
 
     for region in regions {
         let single = std::slice::from_ref(region);
@@ -399,6 +400,10 @@ pub(crate) fn build_perimeters_arachne(
                 }
             }
         }
+
+        // Emitted odd center-bead chains (nm), only tracked when the layer below is known so
+        // single-bead transitions hanging over air can be detected after generation.
+        let mut odd_chains_nm: Vec<Vec<Point2>> = Vec::new();
 
         // Odd medial center beads indexed by wall ring `m`.
         for m in 0..n {
@@ -506,7 +511,45 @@ pub(crate) fn build_perimeters_arachne(
                 if (!closed && len < min_piece_len) || pts.len() < 2 {
                     continue;
                 }
+                if bridge_support_below.is_some() {
+                    let mut chain: Vec<Point2> = pts
+                        .iter()
+                        .filter_map(|&(x, y)| Point2::from_mm(x, y).ok())
+                        .collect();
+                    if closed && let Some(&first) = chain.first() {
+                        chain.push(first);
+                    }
+                    if chain.len() >= 2 {
+                        odd_chains_nm.push(chain);
+                    }
+                }
                 emit_polyline_with_widths(&pts, &widths, closed, role, layer_height_mm, speed, dst);
+            }
+        }
+
+        // A single-bead (odd) transition printed over air cannot be anchored: the paired loop
+        // U-turns on either side of the thin neck and the center bead floats between them, which
+        // droops. Straight classic perimeters bridge such necks end-to-end, so use them instead.
+        if let Some(below) = bridge_support_below
+            && !odd_chains_nm.is_empty()
+            && odd_beads_hang_over_air(
+                &odd_chains_nm,
+                below,
+                &params,
+                &mut odd_air_supported_cache,
+            )?
+        {
+            let (fallback_paths, fallback_infill) = build_perimeters_classic(
+                single,
+                layer_idx,
+                layer_height_mm,
+                config,
+                bridge_support_below,
+            )?;
+            if !fallback_paths.is_empty() {
+                all_paths.extend(fallback_paths);
+                all_infill.extend(fallback_infill);
+                continue;
             }
         }
 
@@ -581,6 +624,47 @@ pub(crate) fn build_perimeters_arachne(
     };
 
     Ok((all_paths, infill_area))
+}
+
+/// True when some odd center-bead chain runs over air (outside the layer below, dilated by half
+/// an outer bead to tolerate ordinary overhang angles) for longer than half an outer bead.
+fn odd_beads_hang_over_air(
+    chains: &[Vec<Point2>],
+    below: &[ExPolygon],
+    params: &BeadingParams,
+    supported_cache: &mut Option<Vec<ExPolygon>>,
+) -> Result<bool, SliceError> {
+    let tolerance_mm = 0.5 * params.outer_w;
+    if supported_cache.is_none() {
+        let supported = if below.is_empty() {
+            Vec::new()
+        } else {
+            offset(
+                below,
+                mm_to_nm(tolerance_mm)?,
+                JoinType::Miter { limit: 2.0 },
+            )?
+        };
+        *supported_cache = Some(supported);
+    }
+    let supported = supported_cache.as_deref().unwrap_or(&[]);
+    let floating = if supported.is_empty() {
+        chains.to_vec()
+    } else {
+        clip_polylines_difference(chains, supported)?
+    };
+    let floating_len_mm: f64 = floating
+        .iter()
+        .map(|run| {
+            run.windows(2)
+                .filter_map(|w| match (w.first(), w.get(1)) {
+                    (Some(&a), Some(&b)) => Some(a.distance_mm(b)),
+                    _ => None,
+                })
+                .sum::<f64>()
+        })
+        .sum();
+    Ok(floating_len_mm > tolerance_mm.max(0.1))
 }
 
 #[allow(clippy::too_many_arguments)]

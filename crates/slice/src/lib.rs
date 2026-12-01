@@ -6861,6 +6861,65 @@ mod tests {
     }
 
     #[test]
+    fn arachne_thin_rib_over_air_falls_back_to_anchored_classic_walls() {
+        fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> ExPolygon {
+            ExPolygon::new(
+                Polygon::new(vec![
+                    Point2::from_mm(x0, y0).unwrap(),
+                    Point2::from_mm(x1, y0).unwrap(),
+                    Point2::from_mm(x1, y1).unwrap(),
+                    Point2::from_mm(x0, y1).unwrap(),
+                ]),
+                Vec::new(),
+            )
+        }
+        let mut cfg = PrintConfig::default();
+        cfg.process.wall_generator = WallGenerator::Arachne;
+        cfg.process.wall_loops = 2;
+        cfg.process.outer_wall_width_mm = 0.42;
+
+        // A 0.50 mm rib spanning 6 mm, resting only on its two 1 mm end pads.
+        let rib = vec![rect(10.0, 10.0, 16.0, 10.5)];
+        let pads = vec![rect(10.0, 10.0, 11.0, 10.5), rect(15.0, 10.0, 16.0, 10.5)];
+
+        // Fully supported: keeps the single variable-width medial bead.
+        let (supported, _) = build_perimeters(&rib, 5, 0.2, &cfg, Some(&rib)).unwrap();
+        assert!(
+            supported.iter().any(|p| !p.closed),
+            "supported rib should keep its open medial bead"
+        );
+
+        // Over air: no floating open center bead; walls are closed loops spanning end to end.
+        let (bridged, _) = build_perimeters(&rib, 5, 0.2, &cfg, Some(&pads)).unwrap();
+        assert!(!bridged.is_empty());
+        assert!(
+            bridged.iter().all(|p| p.closed),
+            "unsupported thin rib must not emit floating open center beads: {bridged:?}"
+        );
+        let span = bridged
+            .iter()
+            .flat_map(|p| p.points.iter().map(|q| q.to_mm().0))
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
+                (lo.min(x), hi.max(x))
+            });
+        assert!(
+            span.0 < 11.0 && span.1 > 15.0,
+            "walls must reach both pads: {span:?}"
+        );
+
+        // Ultra-thin 0.30 mm rib (< outer_wall_width_mm = 0.42 mm) where classic walls collapse:
+        // must still emit an Arachne medial bead instead of disappearing.
+        let ultra_thin_rib = vec![rect(10.0, 10.0, 16.0, 10.30)];
+        let ultra_thin_pads = vec![rect(10.0, 10.0, 11.0, 10.30), rect(15.0, 10.0, 16.0, 10.30)];
+        let (ultra_thin_paths, _) =
+            build_perimeters(&ultra_thin_rib, 5, 0.2, &cfg, Some(&ultra_thin_pads)).unwrap();
+        assert!(
+            !ultra_thin_paths.is_empty(),
+            "ultra-thin bridged rib must not disappear when classic fallback is empty"
+        );
+    }
+
+    #[test]
     fn arachne_gapfree_intermediate_wall() {
         let mesh = make_box_mesh(20.0, 1.05, 2.0);
         let mut cfg = PrintConfig::default();
