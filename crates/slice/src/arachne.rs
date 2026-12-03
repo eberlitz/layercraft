@@ -26,6 +26,11 @@ const MITER_SHIFT_LIMIT: f64 = 1.6;
 type WidthPiece = (Vec<(f64, f64)>, Vec<f64>);
 type StitchedChain = (Vec<(f64, f64)>, Vec<f64>, bool);
 
+#[inline]
+fn fast_hypot(dx: f64, dy: f64) -> f64 {
+    (dx * dx + dy * dy).sqrt()
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct BeadingParams {
     pub wall_loops: usize,
@@ -443,35 +448,50 @@ pub(crate) fn build_perimeters_arachne(
                 }
             };
 
-            let mut raw_pieces: Vec<WidthPiece> = Vec::new();
-            for edge in &medial.edges {
+            let mut all_nm_runs: Vec<Vec<Point2>> = Vec::new();
+            let mut candidate_edges: Vec<(usize, f64, f64, f64, f64)> = Vec::new();
+            for (edge_idx, edge) in medial.edges.iter().enumerate() {
                 let threshold_runs = extract_threshold_runs(edge, t_lo);
                 if threshold_runs.is_empty() {
                     continue;
                 }
-                let nm_runs: Vec<Vec<Point2>> = threshold_runs
-                    .iter()
-                    .filter_map(|run| {
-                        let pts: Vec<Point2> = run
-                            .iter()
-                            .filter_map(|&(x, y, _)| Point2::from_mm(x, y).ok())
-                            .collect();
-                        (pts.len() >= 2).then_some(pts)
-                    })
-                    .collect();
-                if nm_runs.is_empty() {
-                    continue;
+                let mut e_min_x = f64::INFINITY;
+                let mut e_min_y = f64::INFINITY;
+                let mut e_max_x = f64::NEG_INFINITY;
+                let mut e_max_y = f64::NEG_INFINITY;
+                let mut contributed = false;
+                for run in threshold_runs {
+                    let pts: Vec<Point2> = run
+                        .iter()
+                        .filter_map(|&(x, y, _)| {
+                            let pt = Point2::from_mm(x, y).ok()?;
+                            e_min_x = e_min_x.min(x);
+                            e_min_y = e_min_y.min(y);
+                            e_max_x = e_max_x.max(x);
+                            e_max_y = e_max_y.max(y);
+                            Some(pt)
+                        })
+                        .collect();
+                    if pts.len() >= 2 {
+                        all_nm_runs.push(pts);
+                        contributed = true;
+                    }
                 }
+                if contributed {
+                    candidate_edges.push((edge_idx, e_min_x, e_min_y, e_max_x, e_max_y));
+                }
+            }
 
+            let mut raw_pieces: Vec<WidthPiece> = Vec::new();
+            if !all_nm_runs.is_empty() {
                 let mut clipped = if excl_polys.is_empty() {
-                    nm_runs
+                    all_nm_runs
                 } else {
-                    clip_polylines_difference(&nm_runs, &excl_polys)?
+                    clip_polylines_difference(&all_nm_runs, &excl_polys)?
                 };
-                if clipped.is_empty() {
-                    continue;
-                }
-                if let Some(incl) = incl_polys {
+                if !clipped.is_empty()
+                    && let Some(incl) = incl_polys
+                {
                     clipped = clip_polylines(&clipped, incl)?;
                 }
 
@@ -480,10 +500,42 @@ pub(crate) fn build_perimeters_arachne(
                     if sampled.len() < 2 {
                         continue;
                     }
+                    let mut p_min_x = f64::INFINITY;
+                    let mut p_min_y = f64::INFINITY;
+                    let mut p_max_x = f64::NEG_INFINITY;
+                    let mut p_max_y = f64::NEG_INFINITY;
+                    for &(px, py) in &sampled {
+                        p_min_x = p_min_x.min(px);
+                        p_min_y = p_min_y.min(py);
+                        p_max_x = p_max_x.max(px);
+                        p_max_y = p_max_y.max(py);
+                    }
+                    const AABB_PAD: f64 = 0.05;
+                    let matching_edges: Vec<&MedialEdge> = candidate_edges
+                        .iter()
+                        .filter(|&&(_, emin_x, emin_y, emax_x, emax_y)| {
+                            emax_x >= p_min_x - AABB_PAD
+                                && emin_x <= p_max_x + AABB_PAD
+                                && emax_y >= p_min_y - AABB_PAD
+                                && emin_y <= p_max_y + AABB_PAD
+                        })
+                        .filter_map(|&(edge_idx, ..)| medial.edges.get(edge_idx))
+                        .collect();
+
                     let mut pts_mm = Vec::with_capacity(sampled.len());
                     let mut widths = Vec::with_capacity(sampled.len());
                     for (px, py) in sampled {
-                        let t_local = project_thickness_on_edge(px, py, edge).unwrap_or(t_lo);
+                        let mut best_d2 = f64::INFINITY;
+                        let mut best_t = None;
+                        for &edge in &matching_edges {
+                            if let Some((d2, t)) = project_thickness_on_edge_with_dist(px, py, edge)
+                                && d2 < best_d2
+                            {
+                                best_d2 = d2;
+                                best_t = Some(t);
+                            }
+                        }
+                        let t_local = best_t.unwrap_or(t_lo);
                         let t_clamped = t_local.clamp(t_lo, t_hi.max(t_lo));
                         let plan = compute_beading(t_clamped, &params);
                         let w = plan.center_width.unwrap_or(nom_w);
@@ -905,7 +957,7 @@ fn subdivide_open_poly(pts: &[Point2], max_seg_mm: f64) -> Vec<(f64, f64)> {
         let (ax, ay) = a.to_mm();
         let (bx, by) = b.to_mm();
         out.push((ax, ay));
-        let len = (bx - ax).hypot(by - ay);
+        let len = fast_hypot(bx - ax, by - ay);
         if len > max_seg_mm {
             let steps = (len / max_seg_mm).ceil() as usize;
             for k in 1..steps {
@@ -930,7 +982,7 @@ fn subdivide_closed_poly(pts: &[Point2], max_seg_mm: f64) -> Vec<(f64, f64)> {
         let (ax, ay) = a.to_mm();
         let (bx, by) = b.to_mm();
         out.push((ax, ay));
-        let len = (bx - ax).hypot(by - ay);
+        let len = fast_hypot(bx - ax, by - ay);
         if len > max_seg_mm {
             let steps = (len / max_seg_mm).ceil() as usize;
             for k in 1..steps {
@@ -955,7 +1007,7 @@ fn inward_miter_normal(pts: &[(f64, f64)], idx: usize) -> (f64, f64) {
     let unit_left_normal = |a: (f64, f64), b: (f64, f64)| -> Option<(f64, f64)> {
         let dx = b.0 - a.0;
         let dy = b.1 - a.1;
-        let len = dx.hypot(dy);
+        let len = fast_hypot(dx, dy);
         (len > 1e-9).then_some((-dy / len, dx / len))
     };
 
@@ -963,7 +1015,7 @@ fn inward_miter_normal(pts: &[(f64, f64)], idx: usize) -> (f64, f64) {
         (Some(n0), Some(n1)) => {
             let bx = n0.0 + n1.0;
             let by = n0.1 + n1.1;
-            let blen = bx.hypot(by);
+            let blen = fast_hypot(bx, by);
             if blen <= 1e-6 {
                 return n0;
             }
@@ -998,7 +1050,7 @@ fn is_collinear_with_width(
     let dy = b.1 - a.1;
     let len2 = dx * dx + dy * dy;
     if len2 <= 1e-12 {
-        return (p.0 - a.0).hypot(p.1 - a.1) <= SIMPLIFY_XY_EPS_MM
+        return fast_hypot(p.0 - a.0, p.1 - a.1) <= SIMPLIFY_XY_EPS_MM
             && (wp - wa).abs() <= SIMPLIFY_W_EPS_MM;
     }
     let t = ((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2;
@@ -1007,7 +1059,7 @@ fn is_collinear_with_width(
     }
     let proj_x = a.0 + t * dx;
     let proj_y = a.1 + t * dy;
-    let xy_err = (p.0 - proj_x).hypot(p.1 - proj_y);
+    let xy_err = fast_hypot(p.0 - proj_x, p.1 - proj_y);
     let w_interp = wa + t * (wb - wa);
     xy_err <= SIMPLIFY_XY_EPS_MM && (wp - w_interp).abs() <= SIMPLIFY_W_EPS_MM
 }
@@ -1099,7 +1151,7 @@ fn simplify_varwidth_open(pts: &[(f64, f64)], widths: &[f64]) -> (Vec<(f64, f64)
     if let (Some(&pn), Some(&wn)) = (pts.last(), widths.last())
         && out_pts
             .last()
-            .is_none_or(|&prev| (prev.0 - pn.0).hypot(prev.1 - pn.1) > 1e-4)
+            .is_none_or(|&prev| fast_hypot(prev.0 - pn.0, prev.1 - pn.1) > 1e-4)
     {
         out_pts.push(pn);
         out_w.push(wn);
@@ -1172,7 +1224,7 @@ fn extract_threshold_runs(edge: &MedialEdge, t_lo: f64) -> Vec<Vec<(f64, f64, f6
     runs
 }
 
-fn project_thickness_on_edge(px: f64, py: f64, edge: &MedialEdge) -> Option<f64> {
+fn project_thickness_on_edge_with_dist(px: f64, py: f64, edge: &MedialEdge) -> Option<(f64, f64)> {
     let mut best_d2 = f64::INFINITY;
     let mut best_t = None;
     for pair in edge.samples.windows(2) {
@@ -1198,7 +1250,7 @@ fn project_thickness_on_edge(px: f64, py: f64, edge: &MedialEdge) -> Option<f64>
             best_t = Some(2.0 * r);
         }
     }
-    best_t
+    best_t.map(|t| (best_d2, t))
 }
 
 fn stitch_open_chains(mut pieces: Vec<WidthPiece>, tol_mm: f64) -> Vec<StitchedChain> {
@@ -1211,7 +1263,7 @@ fn stitch_open_chains(mut pieces: Vec<WidthPiece>, tol_mm: f64) -> Vec<StitchedC
             let Some(&tail) = cur_pts.last() else {
                 break;
             };
-            let dist = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1);
+            let dist = |a: (f64, f64), b: (f64, f64)| fast_hypot(a.0 - b.0, a.1 - b.1);
             let mut best_dist = tol_mm;
             let mut matched = None;
             for (idx, (pts, _)) in pieces.iter().enumerate() {
@@ -1258,7 +1310,7 @@ fn stitch_open_chains(mut pieces: Vec<WidthPiece>, tol_mm: f64) -> Vec<StitchedC
             && cur_pts
                 .first()
                 .zip(cur_pts.last())
-                .is_some_and(|(&a, &b)| (a.0 - b.0).hypot(a.1 - b.1) <= tol_mm);
+                .is_some_and(|(&a, &b)| fast_hypot(a.0 - b.0, a.1 - b.1) <= tol_mm);
         if is_closed {
             if let Some(wl) = cur_w.pop()
                 && let Some(wf) = cur_w.first_mut()
@@ -1285,7 +1337,7 @@ fn polyline_len_mm(pts: &[(f64, f64)], closed: bool) -> f64 {
     let mut total = 0.0;
     for i in 0..segs {
         if let (Some(&a), Some(&b)) = (pts.get(i), pts.get((i + 1) % n)) {
-            total += (b.0 - a.0).hypot(b.1 - a.1);
+            total += fast_hypot(b.0 - a.0, b.1 - a.1);
         }
     }
     total
@@ -1339,7 +1391,7 @@ fn anchor_gap_fill_endpoint(
     }
     let dx = p_end.0 - p_neighbor.0;
     let dy = p_end.1 - p_neighbor.1;
-    let len = dx.hypot(dy);
+    let len = fast_hypot(dx, dy);
     if len <= 1e-9 {
         return None;
     }

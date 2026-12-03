@@ -152,6 +152,15 @@ impl SliceProgress {
         self.notify();
     }
 
+    /// Increment completed layer count by `delta`.
+    pub fn add_completed_layers(&self, delta: usize) {
+        if delta > 0 {
+            self.completed_layers
+                .fetch_add(delta, std::sync::atomic::Ordering::Relaxed);
+            self.notify();
+        }
+    }
+
     /// Read `(completed_layers, total_layers)`.
     pub fn snapshot(&self) -> (usize, usize) {
         (
@@ -1262,61 +1271,150 @@ fn slice_raw_layers_internal(
         }
     };
 
-    // Stage 2: Perimeters & infill boundary extraction (per-layer independent).
-    let stage2_results = parallel_try_map_slice(layer_indices.clone(), progress, false, &|idx| {
-        let Some(raw) = comp_layers.get(idx) else {
-            return Ok((Vec::new(), Vec::new()));
-        };
-        let Some(base_p) = per_layer_base_params.get(idx) else {
-            return Ok((Vec::new(), Vec::new()));
-        };
-        let effective_regions = effective_for(idx);
-        let above_regions = comp_layers
-            .get(idx + 1)
-            .map(|l| l.regions.as_slice())
-            .unwrap_or(&[]);
-        let h = raw.plane.height_mm;
-        let bridge_support_below = if idx > 0 && config.process.detect_bridges {
-            comp_layers.get(idx - 1).map(|l| l.regions.as_slice())
+    // Stage 2: Perimeters & infill boundary extraction (per-layer independent),
+    // deduplicating consecutive/recurring identical vertical-wall layers (idx >= 1).
+    let mut layer_to_canon_slot: Vec<usize> = Vec::with_capacity(n);
+    let mut unique_indices: Vec<usize> = Vec::with_capacity(n);
+    let mut stage2_budget_by_slot: Vec<usize> = Vec::with_capacity(n);
+    let mut canon_by_sig: std::collections::HashMap<u64, Vec<usize>> =
+        std::collections::HashMap::new();
+
+    for idx in 0..n {
+        let active_empty = sliced_mods
+            .active_param_mods(idx, |ov| ov.affects_perimeters())
+            .is_empty();
+        let matched_slot = if idx >= 1 && active_empty {
+            let sig = stage2_layer_signature(
+                comp_layers,
+                &per_layer_base_params,
+                effective_for(idx),
+                idx,
+                config,
+            );
+            canon_by_sig.get(&sig).and_then(|cands| {
+                cands.iter().copied().find(|&slot| {
+                    unique_indices.get(slot).copied().is_some_and(|c_idx| {
+                        stage2_layers_equivalent(
+                            comp_layers,
+                            &per_layer_base_params,
+                            &effective_for,
+                            c_idx,
+                            idx,
+                            config,
+                        )
+                    })
+                })
+            })
         } else {
             None
         };
-        let active_perim = sliced_mods.active_param_mods(idx, |ov| ov.affects_perimeters());
-        if active_perim.is_empty() {
-            build_perimeters_for_bucket(
-                effective_regions,
-                above_regions,
-                raw.plane.index,
-                h,
-                base_p,
-                config,
-                bridge_support_below,
-            )
+
+        if let Some(slot) = matched_slot {
+            layer_to_canon_slot.push(slot);
+            if idx % 2 == 0
+                && let Some(b) = stage2_budget_by_slot.get_mut(slot)
+            {
+                *b += 1;
+            }
         } else {
-            let buckets = partition_regions(effective_regions, base_p, &active_perim)?;
-            let mut layer_walls = Vec::new();
-            let mut combined_infill = Vec::new();
-            for (sub_regs, b_params) in buckets {
-                let (walls, sub_infill) = build_perimeters_for_bucket(
-                    &sub_regs,
+            let slot = unique_indices.len();
+            unique_indices.push(idx);
+            layer_to_canon_slot.push(slot);
+            stage2_budget_by_slot.push(usize::from(idx % 2 == 0));
+            if idx >= 1 && active_empty {
+                let sig = stage2_layer_signature(
+                    comp_layers,
+                    &per_layer_base_params,
+                    effective_for(idx),
+                    idx,
+                    config,
+                );
+                canon_by_sig.entry(sig).or_default().push(slot);
+            }
+        }
+    }
+
+    let canon_jobs: Vec<(usize, usize)> = unique_indices
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(slot, idx)| {
+            let budget = stage2_budget_by_slot.get(slot).copied().unwrap_or(0);
+            (idx, budget)
+        })
+        .collect();
+
+    let canon_results =
+        parallel_try_map_slice(canon_jobs, progress, false, &|(idx, progress_budget)| {
+            let Some(raw) = comp_layers.get(idx) else {
+                if let Some(p) = progress {
+                    p.add_completed_layers(progress_budget);
+                }
+                return Ok((Vec::new(), Vec::new()));
+            };
+            let Some(base_p) = per_layer_base_params.get(idx) else {
+                if let Some(p) = progress {
+                    p.add_completed_layers(progress_budget);
+                }
+                return Ok((Vec::new(), Vec::new()));
+            };
+            let effective_regions = effective_for(idx);
+            let above_regions = comp_layers
+                .get(idx + 1)
+                .map(|l| l.regions.as_slice())
+                .unwrap_or(&[]);
+            let h = raw.plane.height_mm;
+            let bridge_support_below = if idx > 0 && config.process.detect_bridges {
+                comp_layers.get(idx - 1).map(|l| l.regions.as_slice())
+            } else {
+                None
+            };
+            let active_perim = sliced_mods.active_param_mods(idx, |ov| ov.affects_perimeters());
+            let res = if active_perim.is_empty() {
+                build_perimeters_for_bucket(
+                    effective_regions,
                     above_regions,
                     raw.plane.index,
                     h,
-                    &b_params,
+                    base_p,
                     config,
                     bridge_support_below,
-                )?;
-                layer_walls.extend(walls);
-                combined_infill.extend(sub_infill);
+                )?
+            } else {
+                let buckets = partition_regions(effective_regions, base_p, &active_perim)?;
+                let mut layer_walls = Vec::new();
+                let mut combined_infill = Vec::new();
+                for (sub_regs, b_params) in buckets {
+                    let (walls, sub_infill) = build_perimeters_for_bucket(
+                        &sub_regs,
+                        above_regions,
+                        raw.plane.index,
+                        h,
+                        &b_params,
+                        config,
+                        bridge_support_below,
+                    )?;
+                    layer_walls.extend(walls);
+                    combined_infill.extend(sub_infill);
+                }
+                (layer_walls, union_if_multi(combined_infill)?)
+            };
+            if let Some(p) = progress {
+                p.add_completed_layers(progress_budget);
             }
-            Ok((layer_walls, union_if_multi(combined_infill)?))
-        }
-    })?;
+            Ok(res)
+        })?;
+
     let mut per_layer_walls: Vec<Vec<ExtrusionPath>> = Vec::with_capacity(n);
     let mut per_layer_infill_areas: Vec<Vec<ExPolygon>> = Vec::with_capacity(n);
-    for (walls, infill_area) in stage2_results {
-        per_layer_walls.push(walls);
-        per_layer_infill_areas.push(infill_area);
+    for slot in layer_to_canon_slot {
+        if let Some((walls, infill_area)) = canon_results.get(slot) {
+            per_layer_walls.push(walls.clone());
+            per_layer_infill_areas.push(infill_area.clone());
+        } else {
+            per_layer_walls.push(Vec::new());
+            per_layer_infill_areas.push(Vec::new());
+        }
     }
 
     // Stage 3: Top / bottom exposed surface detection & shell propagation (per-layer independent).
@@ -1611,7 +1709,7 @@ fn slice_raw_layers_internal(
         })?;
 
     // Stage 4B: Overhang splitting, internal bridges, solid/sparse hatching, and ironing (per-layer parallel).
-    let stage4b_paths = parallel_try_map_slice(layer_indices, progress, true, &|idx| -> Result<
+    let stage4b_paths = parallel_try_map_slice(layer_indices, progress, false, &|idx| -> Result<
         Vec<ExtrusionPath>,
         SliceError,
     > {
@@ -1884,6 +1982,11 @@ fn slice_raw_layers_internal(
             }
         }
 
+        if idx % 2 == 1
+            && let Some(p) = progress
+        {
+            p.inc_completed_layers();
+        }
         Ok(paths)
     })?;
 
@@ -4098,6 +4201,110 @@ fn apply_small_perimeter_slowdown(
             path.speed_mm_s = path.speed_mm_s.min(small_speed);
         }
     }
+}
+
+fn regions_signature(regions: &[ExPolygon]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (regions.len() as u64);
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x100_0000_01b3);
+    };
+    for ex in regions {
+        mix(&mut h, ex.outer.points.len() as u64);
+        mix(&mut h, ex.holes.len() as u64);
+        if let Some(p) = ex.outer.points.first() {
+            mix(&mut h, p.x as u64);
+            mix(&mut h, p.y as u64);
+        }
+        if let Some(p) = ex.outer.points.get(ex.outer.points.len() / 2) {
+            mix(&mut h, p.x as u64);
+            mix(&mut h, p.y as u64);
+        }
+    }
+    h
+}
+
+fn stage2_layer_signature(
+    comp_layers: &[RawSliceLayer],
+    per_layer_base_params: &[EffectiveLayerParams],
+    effective_regions: &[ExPolygon],
+    idx: usize,
+    config: &PrintConfig,
+) -> u64 {
+    let mut h = regions_signature(effective_regions);
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x100_0000_01b3);
+    };
+    if let Some(raw) = comp_layers.get(idx) {
+        mix(&mut h, raw.plane.height_mm.to_bits());
+    }
+    if let Some(p) = per_layer_base_params.get(idx) {
+        mix(&mut h, u64::from(p.wall_loops));
+        mix(&mut h, u64::from(p.top_shell_layers));
+        mix(&mut h, p.outer_wall_speed_mm_s.to_bits());
+        mix(&mut h, p.inner_wall_speed_mm_s.to_bits());
+    }
+    if config.process.detect_bridges {
+        let below = comp_layers
+            .get(idx.saturating_sub(1))
+            .map(|l| l.regions.as_slice())
+            .unwrap_or(&[]);
+        mix(&mut h, regions_signature(below));
+    }
+    if config.process.only_one_wall_top {
+        let above = comp_layers
+            .get(idx + 1)
+            .map(|l| l.regions.as_slice())
+            .unwrap_or(&[]);
+        mix(&mut h, regions_signature(above));
+    }
+    h
+}
+
+fn stage2_layers_equivalent<'a, F>(
+    comp_layers: &[RawSliceLayer],
+    per_layer_base_params: &[EffectiveLayerParams],
+    effective_for: &F,
+    a: usize,
+    b: usize,
+    config: &PrintConfig,
+) -> bool
+where
+    F: Fn(usize) -> &'a [ExPolygon],
+{
+    let (Some(ra), Some(rb)) = (comp_layers.get(a), comp_layers.get(b)) else {
+        return false;
+    };
+    if ra.plane.height_mm.to_bits() != rb.plane.height_mm.to_bits() {
+        return false;
+    }
+    let (Some(pa), Some(pb)) = (per_layer_base_params.get(a), per_layer_base_params.get(b)) else {
+        return false;
+    };
+    if pa.wall_loops != pb.wall_loops
+        || pa.top_shell_layers != pb.top_shell_layers
+        || pa.outer_wall_speed_mm_s.to_bits() != pb.outer_wall_speed_mm_s.to_bits()
+        || pa.inner_wall_speed_mm_s.to_bits() != pb.inner_wall_speed_mm_s.to_bits()
+    {
+        return false;
+    }
+    if effective_for(a) != effective_for(b) {
+        return false;
+    }
+    if config.process.detect_bridges
+        && a > 0
+        && b > 0
+        && comp_layers.get(a - 1).map(|l| &l.regions) != comp_layers.get(b - 1).map(|l| &l.regions)
+    {
+        return false;
+    }
+    if config.process.only_one_wall_top
+        && comp_layers.get(a + 1).map(|l| &l.regions) != comp_layers.get(b + 1).map(|l| &l.regions)
+    {
+        return false;
+    }
+    true
 }
 
 fn build_perimeters_for_bucket(

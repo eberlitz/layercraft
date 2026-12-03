@@ -4,10 +4,17 @@
 //! leaks into higher crates; all public types use `layercraft-geom` primitives
 //! and millimeter scalars.
 
+use std::sync::{Arc, OnceLock};
+
 use boostvoronoi::prelude::{Builder, Cell, Line, Point, SourceCategory};
 use layercraft_geom::{ExPolygon, NM_PER_MM, Point2, Polygon};
 
 use crate::ClipError;
+
+#[inline]
+fn fast_hypot(dx: f64, dy: f64) -> f64 {
+    (dx * dx + dy * dy).sqrt()
+}
 
 /// Internal Voronoi quantization step in nanometers (`1_000 nm = 1 µm`).
 const VORONOI_SCALE_NM: i64 = 1_000;
@@ -36,11 +43,50 @@ pub struct MedialEdge {
     pub samples: Vec<MedialSample>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CachedMedialSeg {
+    ax: f64,
+    ay: f64,
+    dx: f64,
+    dy: f64,
+    len2: f64,
+    ra: f64,
+    dr: f64,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    r_max: f64,
+}
+
+#[derive(Debug, Clone)]
+struct CachedMedialEdge {
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    max_r: f64,
+    segs: Vec<CachedMedialSeg>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct MedialQueryCache {
+    anchors: Vec<(f64, f64, f64)>,
+    edges: Vec<CachedMedialEdge>,
+}
+
 /// Pruned interior medial-axis skeleton and vertex thickness anchors for one `ExPolygon`.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub struct MedialAxis {
     pub edges: Vec<MedialEdge>,
     pub anchors: Vec<MedialSample>,
+    query_cache: Arc<OnceLock<MedialQueryCache>>,
+}
+
+impl PartialEq for MedialAxis {
+    fn eq(&self, other: &Self) -> bool {
+        self.edges == other.edges && self.anchors == other.anchors
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -61,7 +107,96 @@ impl SegMm {
     }
 }
 
+#[inline]
+fn aabb_min_dist(px: f64, py: f64, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> f64 {
+    let dx = if px < min_x {
+        min_x - px
+    } else if px > max_x {
+        px - max_x
+    } else {
+        0.0
+    };
+    let dy = if py < min_y {
+        min_y - py
+    } else if py > max_y {
+        py - max_y
+    } else {
+        0.0
+    };
+    fast_hypot(dx, dy)
+}
+
 impl MedialAxis {
+    fn get_or_build_query_cache(&self) -> &MedialQueryCache {
+        self.query_cache.get_or_init(|| {
+            let anchors = self
+                .anchors
+                .iter()
+                .map(|a| {
+                    let (mx, my) = a.point.to_mm();
+                    (mx, my, a.radius_mm)
+                })
+                .collect();
+
+            let mut edges = Vec::with_capacity(self.edges.len());
+            for edge in &self.edges {
+                let mut e_min_x = f64::INFINITY;
+                let mut e_min_y = f64::INFINITY;
+                let mut e_max_x = f64::NEG_INFINITY;
+                let mut e_max_y = f64::NEG_INFINITY;
+                let mut e_max_r = 0.0_f64;
+                let mut segs = Vec::with_capacity(edge.samples.len().saturating_sub(1));
+
+                for pair in edge.samples.windows(2) {
+                    let (Some(sa), Some(sb)) = (pair.first(), pair.get(1)) else {
+                        continue;
+                    };
+                    let (ax, ay) = sa.point.to_mm();
+                    let (bx, by) = sb.point.to_mm();
+                    let dx = bx - ax;
+                    let dy = by - ay;
+                    let len2 = dx * dx + dy * dy;
+                    let min_x = ax.min(bx);
+                    let min_y = ay.min(by);
+                    let max_x = ax.max(bx);
+                    let max_y = ay.max(by);
+                    let r_max = sa.radius_mm.max(sb.radius_mm);
+                    e_min_x = e_min_x.min(min_x);
+                    e_min_y = e_min_y.min(min_y);
+                    e_max_x = e_max_x.max(max_x);
+                    e_max_y = e_max_y.max(max_y);
+                    e_max_r = e_max_r.max(r_max);
+                    segs.push(CachedMedialSeg {
+                        ax,
+                        ay,
+                        dx,
+                        dy,
+                        len2,
+                        ra: sa.radius_mm,
+                        dr: sb.radius_mm - sa.radius_mm,
+                        min_x,
+                        min_y,
+                        max_x,
+                        max_y,
+                        r_max,
+                    });
+                }
+                if !segs.is_empty() {
+                    edges.push(CachedMedialEdge {
+                        min_x: e_min_x,
+                        min_y: e_min_y,
+                        max_x: e_max_x,
+                        max_y: e_max_y,
+                        max_r: e_max_r,
+                        segs,
+                    });
+                }
+            }
+
+            MedialQueryCache { anchors, edges }
+        })
+    }
+
     /// Query the local wall thickness (`2 * radius_mm`, in mm) and nearest tangent
     /// medial-axis partner `(mx, my)` for a point `(px, py)` lying at inward offset
     /// `inset_mm` from the boundary of the source polygon.
@@ -72,70 +207,62 @@ impl MedialAxis {
         inset_mm: f64,
         min_radius_mm: f64,
     ) -> Option<(f64, (f64, f64))> {
+        let cache = self.get_or_build_query_cache();
         let mut best_score = f64::INFINITY;
         let mut best: Option<(f64, (f64, f64))> = None;
 
-        for a in &self.anchors {
-            if a.radius_mm < min_radius_mm {
+        for &(mx, my, r) in &cache.anchors {
+            if r < min_radius_mm {
                 continue;
             }
-            let (mx, my) = a.point.to_mm();
-            let dist = (px - mx).hypot(py - my);
-            let target = (a.radius_mm - inset_mm).max(0.0);
+            let dist = fast_hypot(px - mx, py - my);
+            let target = (r - inset_mm).max(0.0);
             let score = (dist - target).abs() + 1e-4 * dist;
             if score < best_score {
                 best_score = score;
-                best = Some((2.0 * a.radius_mm, (mx, my)));
+                best = Some((2.0 * r, (mx, my)));
             }
         }
 
-        for edge in &self.edges {
-            for pair in edge.samples.windows(2) {
-                let (Some(sa), Some(sb)) = (pair.first(), pair.get(1)) else {
-                    continue;
-                };
-                if sa.radius_mm < min_radius_mm && sb.radius_mm < min_radius_mm {
+        for edge in &cache.edges {
+            if edge.max_r < min_radius_mm {
+                continue;
+            }
+            let edge_box_dist =
+                aabb_min_dist(px, py, edge.min_x, edge.min_y, edge.max_x, edge.max_y);
+            if edge_box_dist - (edge.max_r - inset_mm).max(0.0) > best_score {
+                continue;
+            }
+
+            for (seg_idx, seg) in edge.segs.iter().enumerate() {
+                if seg.r_max < min_radius_mm {
                     continue;
                 }
-                let (ax, ay) = sa.point.to_mm();
-                let (bx, by) = sb.point.to_mm();
-                let r_max = sa.radius_mm.max(sb.radius_mm);
-                let min_box_dx = if px < ax.min(bx) {
-                    ax.min(bx) - px
-                } else if px > ax.max(bx) {
-                    px - ax.max(bx)
-                } else {
-                    0.0
-                };
-                let min_box_dy = if py < ay.min(by) {
-                    ay.min(by) - py
-                } else if py > ay.max(by) {
-                    py - ay.max(by)
-                } else {
-                    0.0
-                };
-                let min_box_dist = min_box_dx.hypot(min_box_dy);
-                if min_box_dist - (r_max - inset_mm).max(0.0) > best_score {
+                let seg_box_dist =
+                    aabb_min_dist(px, py, seg.min_x, seg.min_y, seg.max_x, seg.max_y);
+                if seg_box_dist - (seg.r_max - inset_mm).max(0.0) > best_score {
                     continue;
                 }
 
-                let dx = bx - ax;
-                let dy = by - ay;
-                let len2 = dx * dx + dy * dy;
-                let t = if len2 > 1e-12 {
-                    (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0)
+                let t = if seg.len2 > 1e-12 {
+                    (((px - seg.ax) * seg.dx + (py - seg.ay) * seg.dy) / seg.len2).clamp(0.0, 1.0)
                 } else {
                     0.0
                 };
 
-                for cand_t in [0.0, t, 1.0] {
-                    let r = sa.radius_mm + cand_t * (sb.radius_mm - sa.radius_mm);
+                let candidates: &[f64] = if seg_idx == 0 {
+                    &[0.0, t, 1.0]
+                } else {
+                    &[t, 1.0]
+                };
+                for &cand_t in candidates {
+                    let r = seg.ra + cand_t * seg.dr;
                     if r < min_radius_mm {
                         continue;
                     }
-                    let mx = ax + cand_t * dx;
-                    let my = ay + cand_t * dy;
-                    let dist = (px - mx).hypot(py - my);
+                    let mx = seg.ax + cand_t * seg.dx;
+                    let my = seg.ay + cand_t * seg.dy;
+                    let dist = fast_hypot(px - mx, py - my);
                     let target = (r - inset_mm).max(0.0);
                     let score = (dist - target).abs() + 1e-4 * dist;
                     if score < best_score {
@@ -237,6 +364,12 @@ fn medial_axis_with_eps(region: &ExPolygon, simplify_eps_nm: i64) -> Result<Medi
         return Ok(MedialAxis::default());
     }
 
+    let mut contours_iter = contours.iter();
+    let Some(outer_ring) = contours_iter.next().and_then(LoopMmAabb::from_polygon) else {
+        return Ok(MedialAxis::default());
+    };
+    let hole_rings: Vec<LoopMmAabb> = contours_iter.filter_map(LoopMmAabb::from_polygon).collect();
+
     let diagram = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         Builder::<i32>::default()
             .with_segments(segs_i32.iter())
@@ -258,7 +391,10 @@ fn medial_axis_with_eps(region: &ExPolygon, simplify_eps_nm: i64) -> Result<Medi
             continue;
         }
         let (wx, wy) = to_world(v.x(), v.y());
-        if !wx.is_finite() || !wy.is_finite() || !point_in_expolygon_mm(wx, wy, region) {
+        if !wx.is_finite()
+            || !wy.is_finite()
+            || !point_in_rings_mm(wx, wy, &outer_ring, &hole_rings)
+        {
             continue;
         }
         let Ok(inc_edge) = v.get_incident_edge() else {
@@ -311,7 +447,7 @@ fn medial_axis_with_eps(region: &ExPolygon, simplify_eps_nm: i64) -> Result<Medi
         if !p0.0.is_finite() || !p0.1.is_finite() || !p1.0.is_finite() || !p1.1.is_finite() {
             continue;
         }
-        let chord_len = (p1.0 - p0.0).hypot(p1.1 - p0.1);
+        let chord_len = fast_hypot(p1.0 - p0.0, p1.1 - p0.1);
         if chord_len < 1e-5 {
             continue;
         }
@@ -344,7 +480,7 @@ fn medial_axis_with_eps(region: &ExPolygon, simplify_eps_nm: i64) -> Result<Medi
         } else {
             continue;
         };
-        if !point_in_expolygon_mm(mid_pt.0, mid_pt.1, region) {
+        if !point_in_rings_mm(mid_pt.0, mid_pt.1, &outer_ring, &hole_rings) {
             continue;
         }
 
@@ -385,39 +521,64 @@ fn medial_axis_with_eps(region: &ExPolygon, simplify_eps_nm: i64) -> Result<Medi
         edges.push(MedialEdge { samples });
     }
 
-    Ok(MedialAxis { edges, anchors })
+    Ok(MedialAxis {
+        edges,
+        anchors,
+        query_cache: Arc::new(OnceLock::new()),
+    })
+}
+
+#[inline]
+fn is_collinear_or_backtrack(prev: (i32, i32), curr: (i32, i32), next: (i32, i32)) -> bool {
+    let cross = (curr.0 as i64 - prev.0 as i64) * (next.1 as i64 - curr.1 as i64)
+        - (curr.1 as i64 - prev.1 as i64) * (next.0 as i64 - curr.0 as i64);
+    prev == next || cross == 0
 }
 
 fn clean_quantized_contour(pts: &mut Vec<(i32, i32)>) {
-    loop {
-        pts.dedup();
-        if pts.len() >= 2 && pts.first() == pts.last() {
-            pts.pop();
-        }
-        let n = pts.len();
-        if n < 3 {
+    let mut stack: Vec<(i32, i32)> = Vec::with_capacity(pts.len());
+    for &p in pts.iter() {
+        while let Some(&curr) = stack.last() {
+            if curr == p {
+                stack.pop();
+                continue;
+            }
+            if stack.len() >= 2
+                && let Some(&prev) = stack.get(stack.len() - 2)
+                && is_collinear_or_backtrack(prev, curr, p)
+            {
+                stack.pop();
+                continue;
+            }
             break;
         }
-        let mut drop_idx = None;
-        for i in 0..n {
-            let (Some(&prev), Some(&curr), Some(&next)) =
-                (pts.get((i + n - 1) % n), pts.get(i), pts.get((i + 1) % n))
-            else {
-                continue;
-            };
-            let cross = (curr.0 as i64 - prev.0 as i64) * (next.1 as i64 - curr.1 as i64)
-                - (curr.1 as i64 - prev.1 as i64) * (next.0 as i64 - curr.0 as i64);
-            if prev == next || cross == 0 {
-                drop_idx = Some(i);
-                break;
-            }
+        stack.push(p);
+    }
+
+    let mut head = 0usize;
+    while stack.len().saturating_sub(head) >= 3 {
+        let len = stack.len();
+        let (Some(&first), Some(&second), Some(&last)) =
+            (stack.get(head), stack.get(head + 1), stack.last())
+        else {
+            break;
+        };
+        if last == first || is_collinear_or_backtrack(last, first, second) {
+            head += 1;
+            continue;
         }
-        if let Some(idx) = drop_idx {
-            pts.remove(idx);
+        if let Some(&prev_last) = stack.get(len - 2)
+            && is_collinear_or_backtrack(prev_last, last, first)
+        {
+            stack.pop();
             continue;
         }
         break;
     }
+    if head > 0 {
+        stack.drain(..head);
+    }
+    *pts = stack;
 }
 
 fn site_point_mm(cell: &Cell, segs_mm: &[SegMm]) -> Option<(f64, f64)> {
@@ -433,25 +594,26 @@ fn clearance_radius_mm(x: f64, y: f64, cell: &Cell, segs_mm: &[SegMm]) -> Option
     let seg = segs_mm.get(cell.source_index().usize())?;
     let r = match cell.source_category() {
         SourceCategory::SegmentStart | SourceCategory::SinglePoint => {
-            (x - seg.ax).hypot(y - seg.ay)
+            fast_hypot(x - seg.ax, y - seg.ay)
         }
-        SourceCategory::SegmentEnd => (x - seg.bx).hypot(y - seg.by),
+        SourceCategory::SegmentEnd => fast_hypot(x - seg.bx, y - seg.by),
         SourceCategory::Segment => point_to_segment_dist_mm(x, y, *seg),
     };
     r.is_finite().then_some(r)
 }
 
+#[inline]
 fn point_to_segment_dist_mm(px: f64, py: f64, seg: SegMm) -> f64 {
     let dx = seg.bx - seg.ax;
     let dy = seg.by - seg.ay;
     let len2 = dx * dx + dy * dy;
     if len2 <= 1e-18 {
-        return (px - seg.ax).hypot(py - seg.ay);
+        return fast_hypot(px - seg.ax, py - seg.ay);
     }
     let t = (((px - seg.ax) * dx + (py - seg.ay) * dy) / len2).clamp(0.0, 1.0);
     let qx = seg.ax + t * dx;
     let qy = seg.ay + t * dy;
-    (px - qx).hypot(py - qy)
+    fast_hypot(px - qx, py - qy)
 }
 
 fn discretize_curved_pair(
@@ -480,7 +642,7 @@ fn discretize_curved_pair(
 
     let ux = seg.bx - seg.ax;
     let uy = seg.by - seg.ay;
-    let seg_len = ux.hypot(uy);
+    let seg_len = fast_hypot(ux, uy);
     if seg_len <= 1e-12 {
         return vec![v0, v1];
     }
@@ -520,40 +682,79 @@ fn discretize_curved_pair(
     out
 }
 
-fn point_in_polygon_mm(x: f64, y: f64, poly: &Polygon) -> bool {
-    let n = poly.points.len();
-    if n < 3 {
-        return false;
-    }
-    let mut inside = false;
-    let mut j = n - 1;
-    for i in 0..n {
-        let (Some(&pi), Some(&pj)) = (poly.points.get(i), poly.points.get(j)) else {
-            j = i;
-            continue;
-        };
-        let (xi, yi) = pi.to_mm();
-        let (xj, yj) = pj.to_mm();
-        if (yi > y) != (yj > y) {
-            let denom = yj - yi;
-            if denom.abs() > 1e-18 {
-                let x_int = xi + (y - yi) * (xj - xi) / denom;
-                if x < x_int {
-                    inside = !inside;
-                }
-            }
-        }
-        j = i;
-    }
-    inside
+struct LoopMmAabb {
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    pts: Vec<(f64, f64)>,
 }
 
-fn point_in_expolygon_mm(x: f64, y: f64, ex: &ExPolygon) -> bool {
-    if !point_in_polygon_mm(x, y, &ex.outer) {
+impl LoopMmAabb {
+    fn from_polygon(poly: &Polygon) -> Option<Self> {
+        if poly.points.len() < 3 {
+            return None;
+        }
+        let mut pts = Vec::with_capacity(poly.points.len());
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for p in &poly.points {
+            let (x, y) = p.to_mm();
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+            pts.push((x, y));
+        }
+        Some(Self {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+            pts,
+        })
+    }
+
+    #[inline]
+    fn contains_point(&self, x: f64, y: f64) -> bool {
+        if x < self.min_x || x > self.max_x || y < self.min_y || y > self.max_y {
+            return false;
+        }
+        let n = self.pts.len();
+        if n < 3 {
+            return false;
+        }
+        let mut inside = false;
+        let mut j = n - 1;
+        for i in 0..n {
+            let (Some(&(xi, yi)), Some(&(xj, yj))) = (self.pts.get(i), self.pts.get(j)) else {
+                j = i;
+                continue;
+            };
+            if (yi > y) != (yj > y) {
+                let denom = yj - yi;
+                if denom.abs() > 1e-18 {
+                    let x_int = xi + (y - yi) * (xj - xi) / denom;
+                    if x < x_int {
+                        inside = !inside;
+                    }
+                }
+            }
+            j = i;
+        }
+        inside
+    }
+}
+
+#[inline]
+fn point_in_rings_mm(x: f64, y: f64, outer: &LoopMmAabb, holes: &[LoopMmAabb]) -> bool {
+    if !outer.contains_point(x, y) {
         return false;
     }
-    for hole in &ex.holes {
-        if point_in_polygon_mm(x, y, hole) {
+    for hole in holes {
+        if hole.contains_point(x, y) {
             return false;
         }
     }
