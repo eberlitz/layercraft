@@ -302,37 +302,53 @@ pub fn setting_row(ui: &mut Ui, p: &ThemePalette, label: &str, control: impl FnO
     });
 }
 
-/// Key/control row with optional amber modified-from-preset indicator and inline reset button.
-pub fn setting_row_diff(
+/// Key/control row with scope-aware modified indicator (`is_plate_override`) and inline reset button.
+pub fn setting_row_diff_scoped(
     ui: &mut Ui,
     p: &ThemePalette,
     label: &str,
-    preset_hint: Option<&str>,
+    hint: Option<&str>,
+    is_plate_override: bool,
     control: impl FnOnce(&mut Ui),
 ) -> bool {
     let mut reset_clicked = false;
+    let highlight = if is_plate_override {
+        p.accent
+    } else {
+        p.warning
+    };
     ui.horizontal(|ui| {
         ui.set_min_height(24.0);
-        if let Some(hint) = preset_hint {
+        if let Some(hint) = hint {
             let (dot_rect, dot_resp) = ui.allocate_exact_size(vec2(8.0, 14.0), Sense::hover());
             if ui.is_rect_visible(dot_rect) {
                 ui.painter()
-                    .circle_filled(dot_rect.center(), 2.5, p.warning);
+                    .circle_filled(dot_rect.center(), 2.5, highlight);
             }
-            dot_resp.on_hover_text(format!("Modified from preset ({hint})"));
-            ui.label(RichText::new(label).color(p.warning));
+            let hover = if is_plate_override {
+                format!("Overridden on active plate (inherited: {hint})")
+            } else {
+                format!("Modified from preset ({hint})")
+            };
+            dot_resp.on_hover_text(hover);
+            ui.label(RichText::new(label).color(highlight));
         } else {
             ui.label(RichText::new(label).color(p.text_secondary));
         }
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-            if let Some(hint) = preset_hint {
+            if let Some(hint) = hint {
+                let reset_tip = if is_plate_override {
+                    format!("Overridden on active plate (inherited: {hint}). Click to revert.")
+                } else {
+                    format!("Modified from preset ({hint}). Click to reset.")
+                };
                 let reset_resp = ui
                     .add(
-                        egui::Button::new(RichText::new("↺").size(11.0).color(p.warning))
+                        egui::Button::new(RichText::new("↺").size(11.0).color(highlight))
                             .frame(false)
                             .min_size(vec2(16.0, 18.0)),
                     )
-                    .on_hover_text(format!("Modified from preset ({hint}). Click to reset."));
+                    .on_hover_text(reset_tip);
                 if reset_resp.clicked() {
                     reset_clicked = true;
                 }

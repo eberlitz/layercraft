@@ -384,6 +384,25 @@ fn slice_cli_input(
             )
             .map_err(|e| e.to_string())?;
         }
+        for dir in profile_dir {
+            execute(
+                &mut session,
+                "profile.load_dir",
+                serde_json::json!({ "path": dir.to_string_lossy() }),
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        for file in profile_file {
+            execute(
+                &mut session,
+                "profile.load_file",
+                serde_json::json!({ "path": file.to_string_lossy() }),
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let mut effective_cfg = session
+            .effective_config_for_plate(session.active_plate_index())
+            .map_err(|e| e.to_string())?;
         if has_explicit_profiles {
             let (lib, file_summaries) = load_cli_profile_library(profile_dir, profile_file)?;
             let m_sel =
@@ -392,26 +411,23 @@ fn slice_cli_input(
                 filament.or_else(|| auto_select_single(&file_summaries, ProfileKind::Filament));
             let p_sel =
                 process.or_else(|| auto_select_single(&file_summaries, ProfileKind::Process));
-            let res = lib
-                .build_print_config(
-                    &session.config,
-                    m_sel.as_deref(),
-                    f_sel.as_deref(),
-                    p_sel.as_deref(),
-                )
-                .map_err(|e| e.to_string())?;
-            for w in &res.warnings {
-                eprintln!(
-                    "profile warning [{} :: {}]: {}",
-                    w.profile, w.key, w.message
-                );
+            if m_sel.is_some() || f_sel.is_some() || p_sel.is_some() {
+                let res = lib
+                    .build_print_config(
+                        &effective_cfg,
+                        m_sel.as_deref(),
+                        f_sel.as_deref(),
+                        p_sel.as_deref(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                for w in &res.warnings {
+                    eprintln!(
+                        "profile warning [{} :: {}]: {}",
+                        w.profile, w.key, w.message
+                    );
+                }
+                effective_cfg = res.config;
             }
-            execute(
-                &mut session,
-                "config.set",
-                serde_json::json!({ "config": res.config }),
-            )
-            .map_err(|e| e.to_string())?;
         }
         if repair_first {
             let rep_val = execute(&mut session, "plate.repair_mesh", serde_json::json!({}))
@@ -434,8 +450,8 @@ fn slice_cli_input(
                 );
             }
         }
-        let sliced = slice_with_config(&session, &session.config).map_err(|e| e.to_string())?;
-        (sliced, session.config)
+        let sliced = slice_with_config(&session, &effective_cfg).map_err(|e| e.to_string())?;
+        (sliced, effective_cfg)
     } else {
         let mut cfg: PrintConfig = match config {
             Some(path) => {
@@ -673,10 +689,13 @@ fn run(cli: Cli) -> Result<(), String> {
                 )
                 .map_err(|e| format!("{}: {e}", input.display()))?;
                 select_cli_plate(&mut session, plate.as_deref())?;
+                let effective_cfg = session
+                    .effective_config_for_plate(session.active_plate_index())
+                    .map_err(|e| e.to_string())?;
                 let sliced = if render_mode == RenderMode::Plate {
                     None
                 } else {
-                    Some(slice_with_config(&session, &session.config).map_err(|e| e.to_string())?)
+                    Some(slice_with_config(&session, &effective_cfg).map_err(|e| e.to_string())?)
                 };
                 let prepared = session
                     .prepared_mesh
@@ -684,7 +703,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     .or(session.mesh.as_deref())
                     .cloned()
                     .ok_or_else(|| format!("{}: no mesh on selected plate", input.display()))?;
-                (prepared, session.config, sliced)
+                (prepared, effective_cfg, sliced)
             } else {
                 if plate.is_some() {
                     return Err("--plate is only supported when rendering `.3mf` inputs".to_owned());
@@ -1026,4 +1045,69 @@ fn select_cli_plate(session: &mut Session, plate_arg: Option<&str>) -> Result<()
         "plate `{spec}` not found; available plates: [{}]",
         available.join(", ")
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_slice_uses_per_plate_overrides_from_3mf() {
+        let mut session = Session::default();
+        execute(
+            &mut session,
+            "plate.add_sample_shape",
+            serde_json::json!({ "shape": "cube20" }),
+        )
+        .unwrap();
+        execute(
+            &mut session,
+            "plates.add",
+            serde_json::json!({ "name": "Fine" }),
+        )
+        .unwrap();
+        execute(
+            &mut session,
+            "plate.add_sample_shape",
+            serde_json::json!({ "shape": "cube20" }),
+        )
+        .unwrap();
+        execute(
+            &mut session,
+            "plates.patch_overrides",
+            serde_json::json!({
+                "process_profile": "LayerCraft 0.15mm Detail (0.4mm HF)",
+                "config_patch": {
+                    "filament": { "nozzle_temp_c": 230, "first_layer_nozzle_temp_c": 230 }
+                }
+            }),
+        )
+        .unwrap();
+
+        let tmp = std::env::temp_dir().join(format!(
+            "layercraft_cli_plate_ov_{}_{}.3mf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        execute(
+            &mut session,
+            "project.save_file",
+            serde_json::json!({ "path": tmp.to_string_lossy() }),
+        )
+        .unwrap();
+
+        let (g1, cfg1) =
+            slice_cli_input(&tmp, None, &[], &[], None, None, None, Some("1"), false).unwrap();
+        let (g2, cfg2) =
+            slice_cli_input(&tmp, None, &[], &[], None, None, None, Some("Fine"), false).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        assert!((cfg1.process.layer_height_mm - 0.20).abs() < 1e-6);
+        assert!((cfg2.process.layer_height_mm - 0.15).abs() < 1e-6);
+        assert_eq!(cfg2.filament.nozzle_temp_c, 230);
+        assert!(g2.stats.layer_count > g1.stats.layer_count);
+    }
 }

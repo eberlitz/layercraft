@@ -674,9 +674,10 @@ fn draw_active_setup_bar(
         .selected_process_profile
         .clone()
         .unwrap_or_else(|| "Default Process".to_owned());
+    let eff_cfg = app.session.effective_config();
     let spec = format!(
         "{:.2} mm layer · {:.2} mm nozzle",
-        app.session.config.process.layer_height_mm, app.session.config.machine.nozzle_diameter_mm
+        eff_cfg.process.layer_height_mm, eff_cfg.machine.nozzle_diameter_mm
     );
 
     egui::Frame::NONE

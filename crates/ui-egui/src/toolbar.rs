@@ -329,13 +329,22 @@ fn draw_file_menu(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) 
                 ui.menu_button("Switch Plate", |ui| {
                     for plate in &plates_snapshot {
                         let dot = if plate.sliced { "● " } else { "○ " };
+                        let ov_mark = if plate.has_overrides {
+                            format!(" · {} ov", plate.override_count)
+                        } else {
+                            String::new()
+                        };
                         let row_lbl = format!(
-                            "{dot}{}. {} ({} obj)",
+                            "{dot}{}. {} ({} obj{ov_mark})",
                             plate.index + 1,
                             plate.name,
                             plate.object_count
                         );
-                        if ui.selectable_label(plate.active, row_lbl).clicked() && !plate.active {
+                        let mut resp = ui.selectable_label(plate.active, row_lbl);
+                        if plate.has_overrides {
+                            resp = resp.on_hover_text(crate::plate_override_tooltip(plate));
+                        }
+                        if resp.clicked() && !plate.active {
                             switch_plate = Some(plate.index);
                             ui.close();
                         }
@@ -447,6 +456,7 @@ fn draw_project_plate_pill(
     let active_idx = active_plate.map(|pl| pl.index).unwrap_or(0);
     let active_name = active_plate.map(|pl| pl.name.as_str()).unwrap_or("Plate 1");
     let is_sliced = active_plate.is_some_and(|pl| pl.sliced);
+    let has_overrides = active_plate.is_some_and(|pl| pl.has_overrides);
 
     let title = app.active_project_title();
     let dirty_mark = if app.project_dirty { "*" } else { "" };
@@ -460,7 +470,7 @@ fn draw_project_plate_pill(
     let mut galley =
         ui.painter()
             .layout_no_wrap(display_label.clone(), font_id.clone(), p.text_primary);
-    let extra_w = 34.0;
+    let extra_w = if has_overrides { 42.0 } else { 34.0 };
     if galley.size().x + extra_w > max_width {
         display_label = format!("{title}{dirty_mark} · P{}/{total_plates}", active_idx + 1);
         galley = ui
@@ -495,9 +505,14 @@ fn draw_project_plate_pill(
         let dot_col = if is_sliced { p.success } else { p.text_muted };
         ui.painter()
             .circle_filled(pos2(rect.left() + 11.0, rect.center().y), 3.0, dot_col);
+        if has_overrides {
+            ui.painter()
+                .circle_filled(pos2(rect.left() + 18.0, rect.center().y), 2.5, p.warning);
+        }
 
-        let avail_text_w = (rect.width() - 34.0).max(20.0);
-        let text_x = rect.left() + 19.0;
+        let text_left_pad = if has_overrides { 25.0 } else { 19.0 };
+        let avail_text_w = (rect.width() - (text_left_pad + 15.0)).max(20.0);
+        let text_x = rect.left() + text_left_pad;
         let clipped_rect = egui::Rect::from_min_max(
             pos2(text_x, rect.top()),
             pos2(text_x + avail_text_w, rect.bottom()),
@@ -515,9 +530,14 @@ fn draw_project_plate_pill(
         paint_icon(ui.painter(), chev, Icon::ChevronDown, p.text_muted);
     }
 
-    let pill_menu = resp.on_hover_text(format!(
-        "{full_label} — click to switch, add, or remove build plates"
-    ));
+    let hover_tip = match active_plate.filter(|pl| pl.has_overrides) {
+        Some(pl) => format!(
+            "{full_label} — click to switch, add, or remove build plates\n\n{}",
+            crate::plate_override_tooltip(pl)
+        ),
+        None => format!("{full_label} — click to switch, add, or remove build plates"),
+    };
+    let pill_menu = resp.on_hover_text(hover_tip);
     let mut select_idx: Option<usize> = None;
     let mut add_requested = false;
     let mut remove_idx: Option<usize> = None;
@@ -551,6 +571,15 @@ fn draw_project_plate_pill(
                 if ui.selectable_label(plate.active, row_lbl).clicked() && !plate.active {
                     select_idx = Some(plate.index);
                     ui.close();
+                }
+                if plate.has_overrides {
+                    let ov_tip = crate::plate_override_tooltip(plate);
+                    let ov_lbl = format!("{} ov", plate.override_count);
+                    ui.add(
+                        egui::Label::new(RichText::new(ov_lbl).size(10.5).color(p.warning))
+                            .sense(egui::Sense::hover()),
+                    )
+                    .on_hover_text(ov_tip);
                 }
                 if total_plates > 1 {
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -610,7 +639,7 @@ fn draw_right_actions(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalet
             }
         }
         ViewMode::Preview => {
-            let binary_mode = app.session.config.machine.binary_gcode;
+            let binary_mode = app.session.effective_config().machine.binary_gcode;
             let export_label = if avail_w < 720.0 {
                 if binary_mode { ".bgcode" } else { "G-code" }
             } else if cfg!(target_arch = "wasm32") {

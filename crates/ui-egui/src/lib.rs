@@ -23,8 +23,9 @@ use layercraft_config::{
 #[cfg(target_arch = "wasm32")]
 use layercraft_engine::worker_protocol::{SliceJobEvent, SliceJobObject, SliceJobRequest};
 use layercraft_engine::{
-    HistoryActionResult, PlateRepairResult, PrinterAuth, PrinterProfile, ProjectLoadResult,
-    SaveUserProfileResult, Session, execute, export_project_3mf_bytes,
+    HistoryActionResult, PlateOverrides, PlateOverridesResult, PlateRepairResult, PlateSummary,
+    PrinterAuth, PrinterProfile, ProjectLoadResult, SaveUserProfileResult, Session, execute,
+    export_project_3mf_bytes,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use layercraft_engine::{
@@ -52,6 +53,131 @@ pub enum ViewMode {
     Home,
     Prepare,
     Preview,
+}
+
+/// Scope edited by the Inspector's Presets & Settings tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsScope {
+    #[default]
+    Project,
+    ActivePlate,
+}
+
+pub(crate) fn truncate_label(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let trimmed: String = collected
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
+        format!("{trimmed}…")
+    } else {
+        collected
+    }
+}
+
+pub(crate) fn plate_override_tooltip(plate: &PlateSummary) -> String {
+    let mut lines = vec![format!(
+        "Plate `{}` has {} override(s):",
+        plate.name, plate.override_count
+    )];
+    let mut preset_count = 0usize;
+    if let Some(fil) = &plate.filament_profile {
+        lines.push(format!("• Filament preset: {fil}"));
+        preset_count += 1;
+    }
+    if let Some(proc_prof) = &plate.process_profile {
+        lines.push(format!("• Process preset: {proc_prof}"));
+        preset_count += 1;
+    }
+    let field_count = plate.override_count.saturating_sub(preset_count);
+    if field_count > 0 {
+        lines.push(format!("• {field_count} custom field override(s)"));
+    }
+    lines.join("\n")
+}
+
+fn approx_json_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(ba), Value::Bool(bb)) => ba == bb,
+        (Value::Number(na), Value::Number(nb)) => {
+            if na == nb {
+                return true;
+            }
+            match (na.as_f64(), nb.as_f64()) {
+                (Some(fa), Some(fb)) => (fa - fb).abs() <= 1e-6,
+                _ => false,
+            }
+        }
+        (Value::String(sa), Value::String(sb)) => sa == sb,
+        (Value::Array(aa), Value::Array(ab)) => {
+            aa.len() == ab.len()
+                && aa
+                    .iter()
+                    .zip(ab.iter())
+                    .all(|(va, vb)| approx_json_equal(va, vb))
+        }
+        (Value::Object(oa), Value::Object(ob)) => {
+            oa.len() == ob.len()
+                && oa
+                    .iter()
+                    .all(|(k, va)| ob.get(k).is_some_and(|vb| approx_json_equal(va, vb)))
+        }
+        _ => false,
+    }
+}
+
+fn is_plate_opaque_patch_key(key: &str) -> bool {
+    matches!(key, "height_ranges" | "z_events")
+}
+
+fn collect_plate_patch_diff(
+    baseline: Option<&Value>,
+    before: &Value,
+    after: &Value,
+    opaque: bool,
+) -> Option<Value> {
+    if !opaque && let (Value::Object(b_map), Value::Object(a_map)) = (before, after) {
+        let mut out = serde_json::Map::new();
+        let base_map = baseline.and_then(Value::as_object);
+        for (k, a_val) in a_map {
+            let b_val = b_map.get(k).unwrap_or(&Value::Null);
+            let base_child = base_map.and_then(|m| m.get(k));
+            if let Some(child_patch) =
+                collect_plate_patch_diff(base_child, b_val, a_val, is_plate_opaque_patch_key(k))
+            {
+                out.insert(k.clone(), child_patch);
+            }
+        }
+        if out.is_empty() {
+            None
+        } else {
+            Some(Value::Object(out))
+        }
+    } else if approx_json_equal(before, after) {
+        None
+    } else if baseline.is_some_and(|base| approx_json_equal(base, after)) || after.is_null() {
+        Some(Value::Null)
+    } else {
+        Some(after.clone())
+    }
+}
+
+fn json_patch_for_dot_path(path: &str, leaf: Value) -> Option<Value> {
+    let mut segments: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
+    let first = segments.first().copied()?;
+    if first != "filament" && first != "process" {
+        return None;
+    }
+    let mut cur = leaf;
+    while let Some(seg) = segments.pop() {
+        let mut map = serde_json::Map::new();
+        map.insert(seg.to_owned(), cur);
+        cur = Value::Object(map);
+    }
+    Some(cur)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -317,6 +443,15 @@ pub struct LayerCraftApp {
     pub(crate) preset_diff_profiles_snapshot: ActiveProfiles,
     pub(crate) preset_diff_dirty: bool,
     pub(crate) show_preset_diff_list: bool,
+    pub(crate) settings_scope: SettingsScope,
+    pub(crate) plate_overrides_state: PlateOverrides,
+    pub(crate) plate_effective_config: PrintConfig,
+    pub(crate) plate_inherited_baseline: PrintConfig,
+    pub(crate) plate_patch_diff: ConfigDiffReport,
+    pub(crate) plate_diff_vs_project: ConfigDiffReport,
+    pub(crate) preset_diff_plate_id: u32,
+    pub(crate) preset_diff_scope: SettingsScope,
+    pub(crate) preset_diff_plate_summary: Option<PlateSummary>,
     pub(crate) status_message: String,
     pub(crate) last_error: Option<String>,
     pub(crate) scene_revision: u64,
@@ -491,6 +626,9 @@ impl LayerCraftApp {
         let initial_diff = diff_print_configs(&initial_baseline, &session.config);
         let initial_cfg_snap = session.config.clone();
         let initial_prof_snap = session.active_profiles.clone();
+        let initial_eff_cfg = session.effective_config();
+        let initial_plate_id = session.active_plate_id();
+        let initial_plate_summary = session.list_plates().into_iter().find(|p| p.active);
 
         let initial_printer_draft = session
             .printers
@@ -522,10 +660,19 @@ impl LayerCraftApp {
             profile_warning_count: initial_warnings,
             preset_baseline: initial_baseline,
             preset_diff: initial_diff,
-            preset_diff_config_snapshot: initial_cfg_snap,
+            preset_diff_config_snapshot: initial_cfg_snap.clone(),
             preset_diff_profiles_snapshot: initial_prof_snap,
             preset_diff_dirty: false,
             show_preset_diff_list: false,
+            settings_scope: SettingsScope::Project,
+            plate_overrides_state: PlateOverrides::default(),
+            plate_effective_config: initial_eff_cfg,
+            plate_inherited_baseline: initial_cfg_snap,
+            plate_patch_diff: ConfigDiffReport::default(),
+            plate_diff_vs_project: ConfigDiffReport::default(),
+            preset_diff_plate_id: initial_plate_id,
+            preset_diff_scope: SettingsScope::Project,
+            preset_diff_plate_summary: initial_plate_summary,
             status_message: "Drop an .stl or .3mf onto the window, or load a sample part."
                 .to_owned(),
             last_error: None,
@@ -703,6 +850,7 @@ impl LayerCraftApp {
     pub fn sync_after_external_command(&mut self, command: &str) {
         self.cancel_pending_slice();
         self.last_error = None;
+        self.preset_diff_dirty = true;
         self.selected_machine_profile = self.session.active_profiles.machine.clone();
         self.selected_filament_profile = self.session.active_profiles.filament.clone();
         self.selected_process_profile = self.session.active_profiles.process.clone();
@@ -784,6 +932,7 @@ impl LayerCraftApp {
             self.status_message = format!("Updated via MCP ({command}).");
         }
 
+        self.refresh_preset_diff_if_needed();
         self.rebuild_scene();
         if sliced_just_now {
             self.refresh_printability_after_slice();
@@ -811,6 +960,7 @@ impl LayerCraftApp {
     }
 
     fn sync_selections_after_history(&mut self) {
+        self.preset_diff_dirty = true;
         self.selected_machine_profile = self.session.active_profiles.machine.clone();
         self.selected_filament_profile = self.session.active_profiles.filament.clone();
         self.selected_process_profile = self.session.active_profiles.process.clone();
@@ -833,10 +983,13 @@ impl LayerCraftApp {
             self.layer_move_step = 0;
             self.playback_playing = false;
         }
+        self.refresh_preset_diff_if_needed();
     }
 
     pub(crate) fn undo_action(&mut self) {
         self.cancel_pending_slice();
+        self.drag_undo_active = false;
+        self.session.set_undo_suppressed(false);
         if let Some(prev_cfg) = self.pending_config_undo.take()
             && self.session.config != prev_cfg
         {
@@ -863,6 +1016,8 @@ impl LayerCraftApp {
 
     pub(crate) fn redo_action(&mut self) {
         self.cancel_pending_slice();
+        self.drag_undo_active = false;
+        self.session.set_undo_suppressed(false);
         match execute(&mut self.session, "session.redo", Value::Null) {
             Ok(val) => {
                 if let Ok(res) = serde_json::from_value::<HistoryActionResult>(val)
@@ -936,6 +1091,8 @@ impl LayerCraftApp {
     /// Switch active build plate by zero-based index.
     pub fn select_plate(&mut self, index: usize) {
         self.cancel_pending_slice();
+        self.drag_undo_active = false;
+        self.session.set_undo_suppressed(false);
         match execute(
             &mut self.session,
             "plates.select",
@@ -946,6 +1103,8 @@ impl LayerCraftApp {
                 self.printability_report = None;
                 self.playback_playing = false;
                 self.layer_move_step = 0;
+                self.gcode_index = GcodeLayerIndex::default();
+                self.preset_diff_dirty = true;
                 self.selected_object_id = self.session.objects.last().map(|o| o.id);
                 self.selected_modifier_id = self.session.modifiers.last().map(|m| m.id);
                 if self.session.sliced.is_none() {
@@ -957,6 +1116,7 @@ impl LayerCraftApp {
                     self.session.active_plate_name(),
                     self.session.objects.len()
                 );
+                self.refresh_preset_diff_if_needed();
                 self.rebuild_scene();
                 if self.session.sliced.is_some() && self.view_mode == ViewMode::Preview {
                     let layers = self.scene.layer_ranges.len();
@@ -972,6 +1132,8 @@ impl LayerCraftApp {
     /// Add a new empty build plate and switch to it.
     pub fn add_plate(&mut self, name: Option<&str>) {
         self.cancel_pending_slice();
+        self.drag_undo_active = false;
+        self.session.set_undo_suppressed(false);
         match execute(
             &mut self.session,
             "plates.add",
@@ -981,6 +1143,7 @@ impl LayerCraftApp {
                 self.last_error = None;
                 self.printability_report = None;
                 self.project_dirty = true;
+                self.preset_diff_dirty = true;
                 self.selected_object_id = None;
                 self.selected_modifier_id = None;
                 self.view_mode = ViewMode::Prepare;
@@ -989,6 +1152,7 @@ impl LayerCraftApp {
                 self.playback_playing = false;
                 self.status_message =
                     format!("Added plate `{}`.", self.session.active_plate_name());
+                self.refresh_preset_diff_if_needed();
                 self.rebuild_scene();
             }
             Err(e) => {
@@ -1006,6 +1170,9 @@ impl LayerCraftApp {
         ) {
             Ok(_) => {
                 self.last_error = None;
+                self.project_dirty = true;
+                self.preset_diff_dirty = true;
+                self.refresh_preset_diff_if_needed();
                 self.status_message =
                     format!("Renamed plate to `{}`.", self.session.active_plate_name());
             }
@@ -1018,6 +1185,8 @@ impl LayerCraftApp {
     /// Remove a build plate by zero-based index (keeps at least one plate).
     pub fn remove_plate(&mut self, index: usize) {
         self.cancel_pending_slice();
+        self.drag_undo_active = false;
+        self.session.set_undo_suppressed(false);
         match execute(
             &mut self.session,
             "plates.remove",
@@ -1027,8 +1196,10 @@ impl LayerCraftApp {
                 self.last_error = None;
                 self.printability_report = None;
                 self.project_dirty = true;
+                self.preset_diff_dirty = true;
                 self.playback_playing = false;
                 self.layer_move_step = 0;
+                self.gcode_index = GcodeLayerIndex::default();
                 self.selected_object_id = self.session.objects.last().map(|o| o.id);
                 self.selected_modifier_id = self.session.modifiers.last().map(|m| m.id);
                 if self.session.sliced.is_none() {
@@ -1040,6 +1211,7 @@ impl LayerCraftApp {
                     self.session.active_plate_name(),
                     self.session.objects.len()
                 );
+                self.refresh_preset_diff_if_needed();
                 self.rebuild_scene();
                 if self.session.sliced.is_some() && self.view_mode == ViewMode::Preview {
                     let layers = self.scene.layer_ranges.len();
@@ -1055,7 +1227,7 @@ impl LayerCraftApp {
     #[cfg(test)]
     fn default_gcode_filename(&self) -> String {
         self.session
-            .default_export_filename(self.session.config.machine.binary_gcode)
+            .default_export_filename(self.session.effective_config().machine.binary_gcode)
     }
 
     pub(crate) fn save_printer_draft(&mut self) {
@@ -1213,6 +1385,7 @@ impl LayerCraftApp {
                         self.project_dirty = true;
                     }
                     self.last_error = None;
+                    self.preset_diff_dirty = true;
                     self.append_repair_warning_to_status();
                     self.printability_report = None;
                     self.selected_object_id = self.session.objects.last().map(|o| o.id);
@@ -1221,6 +1394,7 @@ impl LayerCraftApp {
                     self.max_layer = 0;
                     self.layer_move_step = 0;
                     self.playback_playing = false;
+                    self.refresh_preset_diff_if_needed();
                     self.frame_camera(CameraPreset::Isometric);
                     self.rebuild_scene();
                     #[cfg(target_arch = "wasm32")]
@@ -1392,6 +1566,11 @@ impl LayerCraftApp {
                 self.last_error = None;
                 self.printability_report = None;
                 self.project_dirty = true;
+                self.preset_diff_dirty = true;
+                self.selected_machine_profile = self.session.active_profiles.machine.clone();
+                self.selected_filament_profile = self.session.active_profiles.filament.clone();
+                self.selected_process_profile = self.session.active_profiles.process.clone();
+                self.refresh_preset_diff_if_needed();
                 self.sync_and_save_prefs();
                 self.status_message = if self.profile_warning_count > 0 {
                     format!(
@@ -1776,7 +1955,8 @@ impl LayerCraftApp {
                 self.last_error = Some("No mesh loaded on build plate.".to_owned());
                 return;
             }
-            if let Err(e) = self.session.config.validate() {
+            let eff_cfg = self.session.effective_config();
+            if let Err(e) = eff_cfg.validate() {
                 self.last_error = Some(e.to_string());
                 return;
             }
@@ -1802,7 +1982,7 @@ impl LayerCraftApp {
                 .collect();
             let req = SliceJobRequest {
                 job_id,
-                config: self.session.config.clone(),
+                config: eff_cfg,
                 objects,
                 prepared_mesh: if self.session.objects.is_empty() {
                     self.session.prepared_mesh.as_deref().cloned()
@@ -1940,7 +2120,8 @@ impl LayerCraftApp {
                 self.last_error = Some("No mesh loaded on build plate.".to_owned());
                 return;
             }
-            if let Err(e) = self.session.config.validate() {
+            let eff_cfg = self.session.effective_config();
+            if let Err(e) = eff_cfg.validate() {
                 self.last_error = Some(e.to_string());
                 return;
             }
@@ -1953,7 +2134,7 @@ impl LayerCraftApp {
 
             let job_id = self.next_slice_job_id.wrapping_add(1);
             self.next_slice_job_id = job_id;
-            let cfg = self.session.config.clone();
+            let cfg = eff_cfg;
             let objs_owned: Vec<(
                 u64,
                 String,
@@ -2177,12 +2358,13 @@ impl LayerCraftApp {
     /// Slice and generate G-code via `slice.run` and `gcode.export`.
     pub fn run_slice(&mut self) {
         let t0 = web_time::Instant::now();
-        let cfg = self.session.config.clone();
-        if let Err(e) = execute(
-            &mut self.session,
-            "config.set",
-            serde_json::json!({ "config": cfg }),
-        ) {
+        if let Some(prev_cfg) = self.pending_config_undo.take()
+            && self.session.config != prev_cfg
+        {
+            self.session
+                .push_config_undo_snapshot("Edit settings", prev_cfg);
+        }
+        if let Err(e) = self.session.effective_config().validate() {
             self.last_error = Some(e.to_string());
             return;
         }
@@ -2332,13 +2514,12 @@ impl LayerCraftApp {
             .map(|m| build_mesh_vertices(m, ghost_col))
             .unwrap_or_default();
 
+        let eff_cfg = self.session.effective_config();
         let tp = self
             .session
             .sliced
             .as_ref()
-            .map(|s| {
-                build_toolpath_instances_with_config(s, self.color_mode, Some(&self.session.config))
-            })
+            .map(|s| build_toolpath_instances_with_config(s, self.color_mode, Some(&eff_cfg)))
             .unwrap_or_default();
 
         self.scene = Arc::new(GpuSceneSnapshot::from_geometry(
@@ -2659,10 +2840,11 @@ impl LayerCraftApp {
                 .collect();
             layercraft_geom::TriangleMesh::new(tris).ok()
         };
+        let eff_cfg = self.session.effective_config();
         recent_projects::render_plate_thumbnail_b64(
             single_or_prepared.as_ref(),
             self.session.sliced.as_ref(),
-            &self.session.config,
+            &eff_cfg,
         )
     }
 
@@ -3046,11 +3228,12 @@ impl LayerCraftApp {
     }
 
     pub(crate) fn export_gcode_action(&mut self) {
-        self.export_gcode_with_format(self.session.config.machine.binary_gcode);
+        self.export_gcode_with_format(self.session.effective_config().machine.binary_gcode);
     }
 
     pub(crate) fn export_gcode_with_format(&mut self, binary: bool) {
         let filename = self.session.default_export_filename(binary);
+        let eff_cfg = self.session.effective_config();
         let Some(g) = &self.session.last_gcode else {
             return;
         };
@@ -3085,7 +3268,7 @@ impl LayerCraftApp {
                     _ => binary,
                 };
                 if write_binary {
-                    match encode_bgcode(g, &self.session.config, &BgcodeOptions::default()) {
+                    match encode_bgcode(g, &eff_cfg, &BgcodeOptions::default()) {
                         Ok(bytes) => match std::fs::write(&path, &bytes) {
                             Ok(()) => {
                                 self.last_error = None;
@@ -3120,7 +3303,7 @@ impl LayerCraftApp {
         #[cfg(target_arch = "wasm32")]
         {
             if binary {
-                match encode_bgcode(g, &self.session.config, &BgcodeOptions::default()) {
+                match encode_bgcode(g, &eff_cfg, &BgcodeOptions::default()) {
                     Ok(bytes) => {
                         match trigger_browser_download_bytes(
                             &filename,
@@ -3186,7 +3369,8 @@ impl LayerCraftApp {
     pub(crate) fn open_upload_dialog(&mut self) {
         let supports_bg = self.printer_draft.protocol.supports_bgcode();
         let binary = supports_bg
-            && (self.printer_draft.prefer_bgcode || self.session.config.machine.binary_gcode);
+            && (self.printer_draft.prefer_bgcode
+                || self.session.effective_config().machine.binary_gcode);
         self.upload_binary = binary;
         self.upload_filename = self.session.default_export_filename(binary);
         self.upload_overwrite = true;
@@ -3241,7 +3425,7 @@ impl LayerCraftApp {
         let job_id = self.next_printer_job_id.wrapping_add(1);
         self.next_printer_job_id = job_id;
         let prof = self.printer_draft.clone();
-        let cfg = self.session.config.clone();
+        let cfg = self.session.effective_config();
         let binary = self.upload_binary;
         let opts = UploadOptions {
             remote_path: self.upload_filename.trim().to_owned(),
@@ -3418,7 +3602,7 @@ impl LayerCraftApp {
                         self.select_saved_printer(&id);
                         let bin = self.printer_draft.protocol.supports_bgcode()
                             && (self.printer_draft.prefer_bgcode
-                                || self.session.config.machine.binary_gcode);
+                                || self.session.effective_config().machine.binary_gcode);
                         self.upload_binary = bin;
                         self.upload_filename = self.session.default_export_filename(bin);
                     }
@@ -4088,11 +4272,9 @@ impl LayerCraftApp {
             self.printability_report = None;
             return;
         };
-        let report = layercraft_slice::analyze_printability(
-            mesh,
-            self.session.sliced.as_ref(),
-            &self.session.config,
-        );
+        let eff_cfg = self.session.effective_config();
+        let report =
+            layercraft_slice::analyze_printability(mesh, self.session.sliced.as_ref(), &eff_cfg);
         self.printability_report = Some(report);
     }
 
@@ -4133,6 +4315,24 @@ impl LayerCraftApp {
     /// Enable automatic Tree Supports (undoable) and refresh DFM analysis.
     pub fn apply_quick_fix_tree_supports(&mut self) {
         self.cancel_pending_slice();
+        if self.settings_scope == SettingsScope::ActivePlate {
+            self.patch_active_plate_overrides(
+                serde_json::json!({
+                    "config_patch": {
+                        "process": {
+                            "support": {
+                                "enabled": true,
+                                "style": "tree"
+                            }
+                        }
+                    }
+                }),
+                Some("Enabled automatic Tree supports on active plate."),
+            );
+            self.rebuild_scene();
+            self.analyze_printability_action();
+            return;
+        }
         let prev_cfg = self.session.config.clone();
         self.session.config.process.support.enabled = true;
         self.session.config.process.support.style = SupportStyle::Tree;
@@ -4143,6 +4343,7 @@ impl LayerCraftApp {
         self.session.sliced = None;
         self.session.last_gcode = None;
         self.project_dirty = true;
+        self.preset_diff_dirty = true;
         self.view_mode = ViewMode::Prepare;
         self.rebuild_scene();
         self.analyze_printability_action();
@@ -4152,6 +4353,31 @@ impl LayerCraftApp {
     /// Add a 5 mm outer brim (undoable) to improve first-layer bed adhesion and refresh DFM analysis.
     pub fn apply_quick_fix_brim(&mut self) {
         self.cancel_pending_slice();
+        if self.settings_scope == SettingsScope::ActivePlate {
+            let eff = self.session.effective_config();
+            let mut proc_patch = serde_json::Map::new();
+            if matches!(
+                eff.process.brim_type,
+                BrimType::NoBrim | BrimType::InnerOnly
+            ) {
+                proc_patch.insert(
+                    "brim_type".to_owned(),
+                    Value::String("outer_only".to_owned()),
+                );
+            }
+            if eff.process.brim_width_mm < 5.0 {
+                proc_patch.insert("brim_width_mm".to_owned(), serde_json::json!(5.0));
+            }
+            if !proc_patch.is_empty() {
+                self.patch_active_plate_overrides(
+                    serde_json::json!({ "config_patch": { "process": proc_patch } }),
+                    Some("Enabled 5 mm outer brim on active plate."),
+                );
+            }
+            self.rebuild_scene();
+            self.analyze_printability_action();
+            return;
+        }
         let prev_cfg = self.session.config.clone();
         if matches!(
             self.session.config.process.brim_type,
@@ -4169,6 +4395,7 @@ impl LayerCraftApp {
         self.session.sliced = None;
         self.session.last_gcode = None;
         self.project_dirty = true;
+        self.preset_diff_dirty = true;
         self.view_mode = ViewMode::Prepare;
         self.rebuild_scene();
         self.analyze_printability_action();
@@ -4244,17 +4471,220 @@ impl LayerCraftApp {
         Ok(res.summary.name)
     }
 
+    /// Switch between editing project-wide settings and active-plate overrides.
+    pub fn set_settings_scope(&mut self, scope: SettingsScope) {
+        if self.settings_scope != scope {
+            self.settings_scope = scope;
+            self.preset_diff_dirty = true;
+            self.refresh_preset_diff_if_needed();
+        }
+    }
+
+    pub(crate) fn active_scope_config(&self) -> &PrintConfig {
+        match self.settings_scope {
+            SettingsScope::Project => &self.session.config,
+            SettingsScope::ActivePlate => &self.plate_effective_config,
+        }
+    }
+
+    pub(crate) fn apply_scope_config_edit(&mut self, before: &PrintConfig, after: &PrintConfig) {
+        if before == after {
+            return;
+        }
+        match self.settings_scope {
+            SettingsScope::Project => {
+                self.session.config = after.clone();
+            }
+            SettingsScope::ActivePlate => {
+                self.apply_plate_config_diff(before, after);
+            }
+        }
+    }
+
+    fn compute_plate_inherited_baseline(&self, overrides: &PlateOverrides) -> PrintConfig {
+        let fil = overrides
+            .filament_profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let proc_prof = overrides
+            .process_profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if fil.is_some() || proc_prof.is_some() {
+            self.session
+                .profiles
+                .build_print_config(&self.session.config, None, fil, proc_prof)
+                .map(|r| r.config)
+                .unwrap_or_else(|_| self.session.config.clone())
+        } else {
+            self.session.config.clone()
+        }
+    }
+
+    fn apply_plate_overrides_result(&mut self, res: PlateOverridesResult) {
+        let inherited = self.compute_plate_inherited_baseline(&res.overrides);
+        let patch_diff = diff_print_configs(&inherited, &res.effective_config);
+        self.plate_overrides_state = res.overrides;
+        self.plate_effective_config = res.effective_config;
+        self.plate_inherited_baseline = inherited;
+        self.plate_patch_diff = patch_diff;
+        self.plate_diff_vs_project = res.diff_vs_project;
+        self.preset_diff_plate_id = res.plate_id;
+        self.preset_diff_scope = self.settings_scope;
+        self.preset_diff_plate_summary = self.session.list_plates().into_iter().find(|p| p.active);
+        if self.settings_scope == SettingsScope::ActivePlate {
+            self.preset_baseline = self.plate_inherited_baseline.clone();
+            self.preset_diff = self.plate_patch_diff.clone();
+        } else {
+            self.preset_baseline = self.session.preset_baseline_config();
+            self.preset_diff = diff_print_configs(&self.preset_baseline, &self.session.config);
+        }
+        self.preset_diff_config_snapshot = self.session.config.clone();
+        self.preset_diff_profiles_snapshot = self.session.active_profiles.clone();
+        self.preset_diff_dirty = false;
+    }
+
+    pub(crate) fn patch_active_plate_overrides(&mut self, params: Value, status: Option<&str>) {
+        self.cancel_pending_slice();
+        match execute(&mut self.session, "plates.patch_overrides", params) {
+            Ok(val) => {
+                if self.pointer_active && !self.drag_undo_active {
+                    self.drag_undo_active = true;
+                    self.session.set_undo_suppressed(true);
+                }
+                self.last_error = None;
+                self.printability_report = None;
+                self.project_dirty = true;
+                self.preset_diff_dirty = true;
+                if let Ok(res) = serde_json::from_value::<PlateOverridesResult>(val) {
+                    self.apply_plate_overrides_result(res);
+                } else {
+                    self.refresh_preset_diff_if_needed();
+                }
+                if self.session.sliced.is_none() {
+                    self.view_mode = ViewMode::Prepare;
+                    self.max_layer = 0;
+                }
+                if let Some(msg) = status {
+                    self.status_message = msg.to_owned();
+                }
+            }
+            Err(e) => {
+                self.last_error = Some(format!("Failed updating plate overrides: {e}"));
+            }
+        }
+    }
+
+    pub fn clear_active_plate_overrides(&mut self) {
+        self.cancel_pending_slice();
+        self.drag_undo_active = false;
+        self.session.set_undo_suppressed(false);
+        match execute(&mut self.session, "plates.clear_overrides", Value::Null) {
+            Ok(val) => {
+                self.last_error = None;
+                self.printability_report = None;
+                self.project_dirty = true;
+                self.preset_diff_dirty = true;
+                if let Ok(res) = serde_json::from_value::<PlateOverridesResult>(val) {
+                    self.apply_plate_overrides_result(res);
+                } else {
+                    self.refresh_preset_diff_if_needed();
+                }
+                if self.session.sliced.is_none() {
+                    self.view_mode = ViewMode::Prepare;
+                    self.max_layer = 0;
+                }
+                self.status_message = format!(
+                    "Reset all overrides on plate `{}`.",
+                    self.session.active_plate_name()
+                );
+            }
+            Err(e) => {
+                self.last_error = Some(format!("Failed clearing plate overrides: {e}"));
+            }
+        }
+    }
+
+    pub fn set_plate_filament_profile(&mut self, name: Option<&str>) {
+        let params = match name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(n) => serde_json::json!({ "filament_profile": n }),
+            None => serde_json::json!({ "clear_filament_profile": true }),
+        };
+        let msg = match name {
+            Some(n) => format!("Set plate filament override to `{n}`."),
+            None => "Inherited project filament on active plate.".to_owned(),
+        };
+        self.patch_active_plate_overrides(params, Some(&msg));
+    }
+
+    pub fn set_plate_process_profile(&mut self, name: Option<&str>) {
+        let params = match name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(n) => serde_json::json!({ "process_profile": n }),
+            None => serde_json::json!({ "clear_process_profile": true }),
+        };
+        let msg = match name {
+            Some(n) => format!("Set plate process override to `{n}`."),
+            None => "Inherited project process on active plate.".to_owned(),
+        };
+        self.patch_active_plate_overrides(params, Some(&msg));
+    }
+
+    pub(crate) fn apply_plate_config_diff(&mut self, before: &PrintConfig, after: &PrintConfig) {
+        let (Ok(base_val), Ok(before_val), Ok(after_val)) = (
+            serde_json::to_value(&self.plate_inherited_baseline),
+            serde_json::to_value(before),
+            serde_json::to_value(after),
+        ) else {
+            return;
+        };
+        let mut root = serde_json::Map::new();
+        for key in ["filament", "process"] {
+            if let (Some(b_sec), Some(a_sec)) = (before_val.get(key), after_val.get(key))
+                && let Some(sec_patch) =
+                    collect_plate_patch_diff(base_val.get(key), b_sec, a_sec, false)
+            {
+                root.insert(key.to_owned(), sec_patch);
+            }
+        }
+        if !root.is_empty() {
+            self.patch_active_plate_overrides(
+                serde_json::json!({ "config_patch": Value::Object(root) }),
+                None,
+            );
+        }
+    }
+
     pub(crate) fn refresh_preset_diff_if_needed(&mut self) {
+        let active_plate_id = self.session.active_plate_id();
+        let active_summary = self.session.list_plates().into_iter().find(|p| p.active);
         if !self.preset_diff_dirty
             && self.session.config == self.preset_diff_config_snapshot
             && self.session.active_profiles == self.preset_diff_profiles_snapshot
+            && self.preset_diff_plate_id == active_plate_id
+            && self.preset_diff_scope == self.settings_scope
+            && active_summary == self.preset_diff_plate_summary
         {
+            return;
+        }
+        if let Ok(val) = execute(&mut self.session, "plates.get_overrides", Value::Null)
+            && let Ok(res) = serde_json::from_value::<PlateOverridesResult>(val)
+        {
+            self.apply_plate_overrides_result(res);
             return;
         }
         self.preset_baseline = self.session.preset_baseline_config();
         self.preset_diff = diff_print_configs(&self.preset_baseline, &self.session.config);
+        self.plate_effective_config = self.session.effective_config();
+        self.plate_inherited_baseline = self.session.config.clone();
+        self.plate_patch_diff = ConfigDiffReport::default();
+        self.plate_diff_vs_project = ConfigDiffReport::default();
         self.preset_diff_config_snapshot = self.session.config.clone();
         self.preset_diff_profiles_snapshot = self.session.active_profiles.clone();
+        self.preset_diff_plate_id = active_plate_id;
+        self.preset_diff_scope = self.settings_scope;
+        self.preset_diff_plate_summary = active_summary;
         self.preset_diff_dirty = false;
     }
 
@@ -4266,10 +4696,62 @@ impl LayerCraftApp {
             .map(|e| e.preset_value.as_str())
     }
 
+    pub(crate) fn revert_setting(&mut self, path: &str) {
+        match self.settings_scope {
+            SettingsScope::Project => self.revert_setting_to_preset(path),
+            SettingsScope::ActivePlate => {
+                if let Some(patch) = json_patch_for_dot_path(path, Value::Null) {
+                    self.patch_active_plate_overrides(
+                        serde_json::json!({ "config_patch": patch }),
+                        Some("Reverted plate setting override to inherited baseline."),
+                    );
+                }
+            }
+        }
+    }
+
+    pub(crate) fn revert_section(&mut self, section: ConfigSection) {
+        match self.settings_scope {
+            SettingsScope::Project => self.revert_section_to_preset(section),
+            SettingsScope::ActivePlate => {
+                let key = match section {
+                    ConfigSection::Machine => return,
+                    ConfigSection::Filament => "filament",
+                    ConfigSection::Process => "process",
+                };
+                self.patch_active_plate_overrides(
+                    serde_json::json!({ "config_patch": { key: Value::Null } }),
+                    Some(&format!(
+                        "Reset {} field overrides on active plate.",
+                        section.label()
+                    )),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn revert_all(&mut self) {
+        match self.settings_scope {
+            SettingsScope::Project => self.revert_all_to_presets(),
+            SettingsScope::ActivePlate => {
+                self.patch_active_plate_overrides(
+                    serde_json::json!({
+                        "config_patch": {
+                            "filament": Value::Null,
+                            "process": Value::Null,
+                        }
+                    }),
+                    Some("Reset all field overrides on active plate."),
+                );
+            }
+        }
+    }
+
     pub(crate) fn revert_setting_to_preset(&mut self, path: &str) {
         let prev_cfg = self.session.config.clone();
         let mut next_cfg = prev_cfg.clone();
-        match revert_config_field(&mut next_cfg, &self.preset_baseline, path) {
+        let proj_baseline = self.session.preset_baseline_config();
+        match revert_config_field(&mut next_cfg, &proj_baseline, path) {
             Ok(true) => {
                 self.session.config = next_cfg;
                 self.session
@@ -4293,7 +4775,8 @@ impl LayerCraftApp {
 
     pub(crate) fn revert_section_to_preset(&mut self, section: ConfigSection) {
         let prev_cfg = self.session.config.clone();
-        revert_config_section(&mut self.session.config, &self.preset_baseline, section);
+        let proj_baseline = self.session.preset_baseline_config();
+        revert_config_section(&mut self.session.config, &proj_baseline, section);
         if self.session.config != prev_cfg {
             self.session
                 .push_config_undo_snapshot(format!("Revert {} preset", section.label()), prev_cfg);
@@ -4311,7 +4794,8 @@ impl LayerCraftApp {
 
     pub(crate) fn revert_all_to_presets(&mut self) {
         let prev_cfg = self.session.config.clone();
-        self.session.config = self.preset_baseline.clone();
+        let proj_baseline = self.session.preset_baseline_config();
+        self.session.config = proj_baseline;
         if self.session.config != prev_cfg {
             self.session
                 .push_config_undo_snapshot("Revert all settings to presets", prev_cfg);
@@ -4356,6 +4840,7 @@ impl LayerCraftApp {
                     ProfileKind::MachineModel => {}
                 }
                 self.last_error = None;
+                self.preset_diff_dirty = true;
                 #[cfg(target_arch = "wasm32")]
                 {
                     let _ = prefs::save_user_profiles_to_browser(&self.session.profiles);
@@ -4376,6 +4861,7 @@ impl LayerCraftApp {
                 self.last_error = None;
                 self.printability_report = None;
                 self.project_dirty = false;
+                self.preset_diff_dirty = true;
                 self.selected_object_id = None;
                 self.selected_modifier_id = None;
                 self.view_mode = ViewMode::Prepare;
@@ -5301,5 +5787,182 @@ mod tests {
         app.revert_all_to_presets();
         app.refresh_preset_diff_if_needed();
         assert!(app.preset_diff.is_empty());
+    }
+
+    #[test]
+    fn per_plate_overrides_scope_toggle_badges_edits_reverts_and_render() {
+        let mut app = LayerCraftApp::new(Some(SampleShape::Cube20));
+        let proj_cfg_before = app.session.config.clone();
+
+        // Pick real built-in presets that differ from defaults.
+        let filaments = app
+            .session
+            .profiles
+            .list(Some(ProfileKind::Filament), false);
+        let processes = app.session.profiles.list(Some(ProfileKind::Process), false);
+        let alt_fil = filaments
+            .iter()
+            .find(|f| {
+                Some(f.name.as_str()) != app.selected_filament_profile.as_deref()
+                    && f.name.contains("PETG")
+            })
+            .or_else(|| filaments.last())
+            .unwrap()
+            .name
+            .clone();
+        let alt_proc = processes
+            .iter()
+            .find(|p| {
+                Some(p.name.as_str()) != app.selected_process_profile.as_deref()
+                    && p.name.contains("0.15")
+            })
+            .or_else(|| processes.last())
+            .unwrap()
+            .name
+            .clone();
+
+        // Add Plate 2 with a sample part.
+        app.add_plate(Some("Detail Plate"));
+        app.load_sample(SampleShape::Cylinder);
+        assert_eq!(app.session.plate_count(), 2);
+        assert_eq!(app.session.active_plate_index(), 1);
+
+        // Toggle scope to ActivePlate and override presets on Plate 2.
+        app.set_settings_scope(SettingsScope::ActivePlate);
+        assert_eq!(app.settings_scope, SettingsScope::ActivePlate);
+
+        app.set_plate_filament_profile(Some(&alt_fil));
+        app.set_plate_process_profile(Some(&alt_proc));
+        assert!(app.last_error.is_none());
+
+        let plates = app.session.list_plates();
+        assert!(!plates[0].has_overrides);
+        assert!(plates[1].has_overrides);
+        assert_eq!(
+            plates[1].filament_profile.as_deref(),
+            Some(alt_fil.as_str())
+        );
+        assert_eq!(
+            plates[1].process_profile.as_deref(),
+            Some(alt_proc.as_str())
+        );
+        assert_eq!(plates[1].override_count, 2);
+        let tip = plate_override_tooltip(&plates[1]);
+        assert!(tip.contains(&alt_fil));
+        assert!(tip.contains(&alt_proc));
+
+        // Project baseline config must remain untouched.
+        assert_eq!(app.session.config, proj_cfg_before);
+
+        // Edit filament & process settings in ActivePlate mode.
+        let before = app.active_scope_config().clone();
+        let mut edited = before.clone();
+        edited.process.wall_loops = before.process.wall_loops + 3;
+        edited.filament.nozzle_temp_c = before.filament.nozzle_temp_c + 12;
+        app.apply_plate_config_diff(&before, &edited);
+        app.refresh_preset_diff_if_needed();
+
+        assert_eq!(app.session.config, proj_cfg_before);
+        let eff = app.session.effective_config();
+        assert_eq!(eff.process.wall_loops, before.process.wall_loops + 3);
+        assert_eq!(
+            eff.filament.nozzle_temp_c,
+            before.filament.nozzle_temp_c + 12
+        );
+        assert!(app.diff_hint_for("process.wall_loops").is_some());
+        assert!(app.diff_hint_for("filament.nozzle_temp_c").is_some());
+        assert_eq!(app.preset_diff.total_changed(), 2);
+
+        // Headless egui render pass across Plate, Quality, Strength, and Machine tabs in both scopes.
+        app.show_preset_diff_list = true;
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        for tab in [
+            SidebarTab::Plate,
+            SidebarTab::Quality,
+            SidebarTab::Strength,
+            SidebarTab::Machine,
+        ] {
+            app.sidebar_tab = tab;
+            let mut out = ctx.run_ui(raw_input.clone(), |ui| app.render_ui(ui));
+            out.textures_delta.clear();
+        }
+        app.set_settings_scope(SettingsScope::Project);
+        app.sidebar_tab = SidebarTab::Plate;
+        let mut out = ctx.run_ui(raw_input.clone(), |ui| app.render_ui(ui));
+        out.textures_delta.clear();
+        app.set_settings_scope(SettingsScope::ActivePlate);
+
+        // Editing a field back to its inherited baseline removes it from config_patch.
+        let cur = app.active_scope_config().clone();
+        let mut back_to_base = cur.clone();
+        back_to_base.process.wall_loops = app.plate_inherited_baseline.process.wall_loops;
+        app.apply_plate_config_diff(&cur, &back_to_base);
+        app.refresh_preset_diff_if_needed();
+        assert!(app.diff_hint_for("process.wall_loops").is_none());
+        assert_eq!(app.preset_diff.total_changed(), 1);
+
+        // Single-field revert clears filament.nozzle_temp_c.
+        app.revert_setting("filament.nozzle_temp_c");
+        app.refresh_preset_diff_if_needed();
+        assert!(app.preset_diff.is_empty());
+
+        // Add another field override, verify section revert & Reset Plate Overrides.
+        let cur2 = app.active_scope_config().clone();
+        let mut edited2 = cur2.clone();
+        edited2.process.layer_height_mm = 0.12;
+        app.apply_plate_config_diff(&cur2, &edited2);
+        app.refresh_preset_diff_if_needed();
+        assert_eq!(app.preset_diff.process_changed, 1);
+
+        // Slicing Plate 1 and Plate 2 produces distinct G-code & preserves Plate 1's slice cache.
+        app.select_plate(0);
+        app.refresh_preset_diff_if_needed();
+        assert_eq!(app.session.effective_config(), proj_cfg_before);
+        app.run_slice();
+        assert!(app.session.sliced.is_some());
+        let p1_layers = app.session.sliced.as_ref().unwrap().layers.len();
+
+        app.select_plate(1);
+        app.refresh_preset_diff_if_needed();
+        assert!((app.session.effective_config().process.layer_height_mm - 0.12).abs() < 1e-6);
+        app.run_slice();
+        assert!(app.session.sliced.is_some());
+        let p2_layers = app.session.sliced.as_ref().unwrap().layers.len();
+        assert!(p2_layers > p1_layers);
+
+        // Plate 1 must still be sliced after slicing Plate 2.
+        let plates_after_slice = app.session.list_plates();
+        assert!(plates_after_slice[0].sliced);
+        assert!(plates_after_slice[1].sliced);
+
+        // Render Preview mode with active plate overrides.
+        let mut out = ctx.run_ui(raw_input, |ui| app.render_ui(ui));
+        out.textures_delta.clear();
+
+        // Revert section & clear all plate overrides, plus undo/redo check.
+        app.revert_section(ConfigSection::Process);
+        app.refresh_preset_diff_if_needed();
+        assert_eq!(app.preset_diff.process_changed, 0);
+
+        app.clear_active_plate_overrides();
+        app.refresh_preset_diff_if_needed();
+        let plates_cleared = app.session.list_plates();
+        assert!(!plates_cleared[1].has_overrides);
+        assert_eq!(plates_cleared[1].override_count, 0);
+
+        app.undo_action();
+        app.refresh_preset_diff_if_needed();
+        assert!(app.session.list_plates()[1].has_overrides);
+
+        app.redo_action();
+        app.refresh_preset_diff_if_needed();
+        assert!(!app.session.list_plates()[1].has_overrides);
     }
 }

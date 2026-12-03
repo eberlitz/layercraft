@@ -644,17 +644,12 @@ fn draw_preview_summary_hud(
                                 ),
                             );
                         }
+                        let eff_cfg = app.session.effective_config();
                         let (lo, hi) = app
                             .session
                             .sliced
                             .as_ref()
-                            .map(|s| {
-                                compute_color_mode_range(
-                                    s,
-                                    app.color_mode,
-                                    Some(&app.session.config),
-                                )
-                            })
+                            .map(|s| compute_color_mode_range(s, app.color_mode, Some(&eff_cfg)))
                             .unwrap_or((0.0, 1.0));
                         let (lo_label, hi_label) = match app.color_mode {
                             ColorMode::Speed => (format!("{lo:.0}"), format!("{hi:.0} mm/s")),
@@ -707,7 +702,7 @@ fn draw_preview_summary_hud(
                         });
                     };
                     draw_seam_row(ui, SEAM_MARKER_COLOR, "Seam");
-                    if app.session.config.process.scarf_seam.enabled {
+                    if app.session.effective_config().process.scarf_seam.enabled {
                         draw_seam_row(ui, SCARF_SEAM_MARKER_COLOR, "Scarf seam");
                     }
                 }

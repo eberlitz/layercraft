@@ -1,6 +1,6 @@
 //! Stateful slicing session and schema-typed command registry (`everything is a command`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -198,6 +198,152 @@ pub struct PlateModifierInfo {
 const MAX_UNDO_HISTORY: usize = 50;
 const PROJECT_FORMAT_VERSION: u32 = 1;
 
+fn count_patch_leaves(val: &Value) -> usize {
+    match val {
+        Value::Null => 0,
+        Value::Object(map) => map.values().map(count_patch_leaves).sum(),
+        _ => 1,
+    }
+}
+
+fn prune_null_and_empty_objects(val: &mut Value) -> bool {
+    match val {
+        Value::Null => false,
+        Value::Object(map) => {
+            map.retain(|_, v| prune_null_and_empty_objects(v));
+            !map.is_empty()
+        }
+        _ => true,
+    }
+}
+
+fn validate_plate_config_patch(patch: &Value) -> Result<(), EngineError> {
+    if patch.is_null() {
+        return Ok(());
+    }
+    let Value::Object(map) = patch else {
+        return Err(EngineError::InvalidArgument {
+            field: "config_patch",
+            reason: "must be a JSON object",
+        });
+    };
+    for (k, v) in map {
+        if k == "machine" {
+            return Err(EngineError::InvalidArgument {
+                field: "config_patch",
+                reason: "cannot override `machine` settings per plate (printer configuration is project-wide)",
+            });
+        }
+        if k != "filament" && k != "process" {
+            return Err(EngineError::InvalidArgument {
+                field: "config_patch",
+                reason: "only `filament` and `process` top-level keys are allowed",
+            });
+        }
+        if !v.is_null() && !v.is_object() {
+            return Err(EngineError::InvalidArgument {
+                field: "config_patch",
+                reason: "`filament` and `process` overrides must be JSON objects",
+            });
+        }
+    }
+    Ok(())
+}
+
+fn merge_plate_config_patch(existing: Option<&Value>, patch: &Value) -> Option<Value> {
+    if patch.is_null() {
+        return existing.cloned().filter(|v| {
+            let mut copy = v.clone();
+            prune_null_and_empty_objects(&mut copy)
+        });
+    }
+    let mut target = existing
+        .cloned()
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+    merge_json_patch(&mut target, patch);
+    if prune_null_and_empty_objects(&mut target) {
+        Some(target)
+    } else {
+        None
+    }
+}
+
+/// Per-plate configuration overrides layered on top of the project-wide baseline.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct PlateOverrides {
+    /// Optional filament preset name overriding the project's filament preset on this plate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filament_profile: Option<String>,
+    /// Optional process preset name overriding the project's process preset on this plate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_profile: Option<String>,
+    /// Optional partial JSON merge patch for `filament` and/or `process` fields only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_patch: Option<Value>,
+}
+
+impl PlateOverrides {
+    fn normalized_filament_profile(&self) -> Option<&str> {
+        self.filament_profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    fn normalized_process_profile(&self) -> Option<&str> {
+        self.process_profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    fn normalized(&self) -> Result<Self, EngineError> {
+        let filament_profile = self.normalized_filament_profile().map(str::to_owned);
+        let process_profile = self.normalized_process_profile().map(str::to_owned);
+        let config_patch = match self.config_patch.as_ref() {
+            None => None,
+            Some(val) => {
+                validate_plate_config_patch(val)?;
+                let mut cloned = val.clone();
+                if prune_null_and_empty_objects(&mut cloned) {
+                    Some(cloned)
+                } else {
+                    None
+                }
+            }
+        };
+        Ok(Self {
+            filament_profile,
+            process_profile,
+            config_patch,
+        })
+    }
+
+    /// Return `true` when no preset overrides or config patch fields are active on this plate.
+    pub fn is_empty(&self) -> bool {
+        self.normalized_filament_profile().is_none()
+            && self.normalized_process_profile().is_none()
+            && self.config_patch.as_ref().map_or(0, count_patch_leaves) == 0
+    }
+
+    /// Count active override items (preset overrides + leaf fields in `config_patch`).
+    pub fn override_field_count(&self) -> usize {
+        let mut count = 0usize;
+        if self.normalized_filament_profile().is_some() {
+            count += 1;
+        }
+        if self.normalized_process_profile().is_some() {
+            count += 1;
+        }
+        if let Some(patch) = self.config_patch.as_ref() {
+            count += count_patch_leaves(patch);
+        }
+        count
+    }
+}
+
 /// Public serializable summary of one logical build plate in a multi-plate session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PlateSummary {
@@ -208,6 +354,14 @@ pub struct PlateSummary {
     pub object_count: usize,
     pub modifier_count: usize,
     pub sliced: bool,
+    #[serde(default)]
+    pub has_overrides: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filament_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_profile: Option<String>,
+    #[serde(default)]
+    pub override_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -221,6 +375,7 @@ struct StoredPlate {
     plate_inspection: Option<MeshInspection>,
     sliced: Option<SlicedPlate>,
     last_gcode: Option<GcodeOutput>,
+    overrides: PlateOverrides,
 }
 
 impl StoredPlate {
@@ -235,6 +390,7 @@ impl StoredPlate {
             plate_inspection: None,
             sliced: None,
             last_gcode: None,
+            overrides: PlateOverrides::default(),
         }
     }
 }
@@ -248,6 +404,7 @@ struct StoredPlateSnapshot {
     mesh: Option<Arc<TriangleMesh>>,
     prepared_mesh: Option<Arc<TriangleMesh>>,
     plate_inspection: Option<MeshInspection>,
+    overrides: PlateOverrides,
 }
 
 #[derive(Debug, Clone)]
@@ -569,7 +726,7 @@ impl Default for Session {
 }
 
 impl Session {
-    /// Resolve the active profiles into a baseline [`PrintConfig`] for diffing and reverts.
+    /// Resolve the project-level active profiles into a baseline [`PrintConfig`] for diffing and reverts.
     pub fn preset_baseline_config(&self) -> PrintConfig {
         self.profiles
             .build_print_config(
@@ -582,9 +739,105 @@ impl Session {
             .unwrap_or_else(|_| PrintConfig::default())
     }
 
-    /// Compare `self.config` against [`Self::preset_baseline_config`].
+    /// Resolve the effective active profiles for plate `index` into a baseline [`PrintConfig`].
+    pub fn preset_baseline_config_for_plate(&self, index: usize) -> PrintConfig {
+        let profiles = self.effective_active_profiles_for_plate(index);
+        self.profiles
+            .build_print_config(
+                &PrintConfig::default(),
+                profiles.machine.as_deref(),
+                profiles.filament.as_deref(),
+                profiles.process.as_deref(),
+            )
+            .map(|r| r.config)
+            .unwrap_or_else(|_| PrintConfig::default())
+    }
+
+    /// Effective active profile names for plate `index` (project baseline plus plate preset overrides).
+    pub fn effective_active_profiles_for_plate(&self, index: usize) -> ActiveProfiles {
+        let mut active = self.active_profiles.clone();
+        if let Some(slot) = self.plate_slots.get(index) {
+            if let Some(f) = slot.overrides.normalized_filament_profile() {
+                active.filament = Some(f.to_owned());
+            }
+            if let Some(p) = slot.overrides.normalized_process_profile() {
+                active.process = Some(p.to_owned());
+            }
+        }
+        active
+    }
+
+    /// Effective active profile names for the currently active build plate.
+    pub fn effective_active_profiles(&self) -> ActiveProfiles {
+        self.effective_active_profiles_for_plate(self.active_plate_idx)
+    }
+
+    fn resolve_config_with_overrides(
+        &self,
+        overrides: &PlateOverrides,
+    ) -> Result<PrintConfig, EngineError> {
+        let mut cfg = self.config.clone();
+        let fil = overrides.normalized_filament_profile();
+        let proc_prof = overrides.normalized_process_profile();
+        if fil.is_some() || proc_prof.is_some() {
+            let applied = self
+                .profiles
+                .build_print_config(&cfg, None, fil, proc_prof)?;
+            cfg = applied.config;
+        }
+        if let Some(patch) = overrides.config_patch.as_ref() {
+            validate_plate_config_patch(patch)?;
+            cfg = apply_config_patch_value(&cfg, patch)?;
+        }
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Resolve the effective [`PrintConfig`] for the build plate at `index`.
+    pub fn effective_config_for_plate(&self, index: usize) -> Result<PrintConfig, EngineError> {
+        let slot = self
+            .plate_slots
+            .get(index)
+            .ok_or_else(|| EngineError::PlateNotFound(format!("index {index}")))?;
+        self.resolve_config_with_overrides(&slot.overrides)
+    }
+
+    /// Return the effective [`PrintConfig`] for the currently active build plate.
+    pub fn effective_config(&self) -> PrintConfig {
+        self.effective_config_for_plate(self.active_plate_idx)
+            .unwrap_or_else(|_| self.config.clone())
+    }
+
+    /// Compare the effective configuration of plate `index` against the project baseline `self.config`.
+    pub fn diff_plate_against_project(&self, index: usize) -> ConfigDiffReport {
+        match self.effective_config_for_plate(index) {
+            Ok(eff) => diff_print_configs(&self.config, &eff),
+            Err(_) => ConfigDiffReport::default(),
+        }
+    }
+
+    /// Compare the effective configuration of plate `index` against its effective preset baseline.
+    pub fn diff_plate_against_presets(&self, index: usize) -> ConfigDiffReport {
+        let baseline = self.preset_baseline_config_for_plate(index);
+        let eff = self
+            .effective_config_for_plate(index)
+            .unwrap_or_else(|_| self.config.clone());
+        diff_print_configs(&baseline, &eff)
+    }
+
+    /// Compare the active plate's effective configuration against its effective active presets.
     pub fn diff_against_presets(&self) -> ConfigDiffReport {
-        diff_print_configs(&self.preset_baseline_config(), &self.config)
+        self.diff_plate_against_presets(self.active_plate_idx)
+    }
+
+    fn invalidate_plate_slice_cache(&mut self, index: usize) {
+        if index == self.active_plate_idx {
+            self.sliced = None;
+            self.last_gcode = None;
+        } else if let Some(slot) = self.plate_slots.get_mut(index) {
+            slot.sliced = None;
+            slot.last_gcode = None;
+        }
     }
 
     /// Total number of logical build plates in this session (always at least 1).
@@ -721,6 +974,7 @@ impl Session {
                 slot.sliced.is_some(),
             )
         };
+        let ov = &slot.overrides;
         Some(PlateSummary {
             id: slot.id,
             index,
@@ -729,6 +983,10 @@ impl Session {
             object_count,
             modifier_count,
             sliced,
+            has_overrides: !ov.is_empty(),
+            filament_profile: ov.normalized_filament_profile().map(str::to_owned),
+            process_profile: ov.normalized_process_profile().map(str::to_owned),
+            override_count: ov.override_field_count(),
         })
     }
 
@@ -847,6 +1105,7 @@ impl Session {
                 mesh: p.mesh.clone(),
                 prepared_mesh: p.prepared_mesh.clone(),
                 plate_inspection: p.plate_inspection.clone(),
+                overrides: p.overrides.clone(),
             })
             .collect();
         SessionSnapshot {
@@ -891,6 +1150,7 @@ impl Session {
                     plate_inspection: p.plate_inspection,
                     sliced: None,
                     last_gcode: None,
+                    overrides: p.overrides,
                 })
                 .collect()
         };
@@ -1588,6 +1848,79 @@ pub struct RemovePlateParams {
     pub name: Option<String>,
 }
 
+/// Parameters for inspecting a build plate's per-plate overrides (`plates.get_overrides`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct GetPlateOverridesParams {
+    #[serde(default)]
+    pub index: Option<usize>,
+    #[serde(default)]
+    pub id: Option<u32>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// Parameters for replacing a build plate's per-plate overrides (`plates.set_overrides`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct SetPlateOverridesParams {
+    #[serde(default)]
+    pub index: Option<usize>,
+    #[serde(default)]
+    pub id: Option<u32>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub overrides: PlateOverrides,
+}
+
+/// Parameters for patching a build plate's per-plate overrides (`plates.patch_overrides`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct PatchPlateOverridesParams {
+    #[serde(default)]
+    pub index: Option<usize>,
+    #[serde(default)]
+    pub id: Option<u32>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub filament_profile: Option<String>,
+    #[serde(default)]
+    pub clear_filament_profile: bool,
+    #[serde(default)]
+    pub process_profile: Option<String>,
+    #[serde(default)]
+    pub clear_process_profile: bool,
+    #[serde(default)]
+    pub config_patch: Option<Value>,
+}
+
+/// Parameters for clearing all overrides on a build plate (`plates.clear_overrides`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ClearPlateOverridesParams {
+    #[serde(default)]
+    pub index: Option<usize>,
+    #[serde(default)]
+    pub id: Option<u32>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// Resolved per-plate override state, effective configuration, and diff reports.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PlateOverridesResult {
+    pub plate_id: u32,
+    pub plate_index: usize,
+    pub plate_name: String,
+    pub overrides: PlateOverrides,
+    pub effective_active_profiles: ActiveProfiles,
+    pub effective_config: PrintConfig,
+    pub diff_vs_project: ConfigDiffReport,
+    pub diff_vs_presets: ConfigDiffReport,
+}
+
 /// Summary returned by `project.load_3mf_bytes` and `project.load_file`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectLoadResult {
@@ -1652,6 +1985,8 @@ struct ProjectPlateRecord {
     objects: Vec<ProjectObjectRecord>,
     #[serde(default)]
     modifiers: Vec<ProjectModifierRecord>,
+    #[serde(default, skip_serializing_if = "PlateOverrides::is_empty")]
+    overrides: PlateOverrides,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1668,6 +2003,8 @@ struct LayerCraftProjectManifest {
     plates: Vec<ProjectPlateRecord>,
     #[serde(default)]
     active_plate_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    user_profiles: Vec<ProfileDocument>,
 }
 
 /// List compact command names and one-line summaries (optionally filtered by prefix).
@@ -1988,6 +2325,30 @@ pub fn command_registry() -> Vec<CommandDescriptor> {
             summary: "Remove a build plate by index, id, or name (at least one plate must remain).",
             params_schema: schema_val::<RemovePlateParams>(),
             result_schema: schema_val::<PlateSummary>(),
+        },
+        CommandDescriptor {
+            name: "plates.get_overrides",
+            summary: "Inspect per-plate filament/process/patch overrides, effective config, and diffs for a plate (defaults to active plate).",
+            params_schema: schema_val::<GetPlateOverridesParams>(),
+            result_schema: schema_val::<PlateOverridesResult>(),
+        },
+        CommandDescriptor {
+            name: "plates.set_overrides",
+            summary: "Validate and replace per-plate filament/process/patch overrides on a plate (defaults to active plate).",
+            params_schema: schema_val::<SetPlateOverridesParams>(),
+            result_schema: schema_val::<PlateOverridesResult>(),
+        },
+        CommandDescriptor {
+            name: "plates.patch_overrides",
+            summary: "Partially update or clear per-plate preset or config_patch overrides on a plate (defaults to active plate).",
+            params_schema: schema_val::<PatchPlateOverridesParams>(),
+            result_schema: schema_val::<PlateOverridesResult>(),
+        },
+        CommandDescriptor {
+            name: "plates.clear_overrides",
+            summary: "Clear all per-plate overrides on a plate (defaults to active plate).",
+            params_schema: schema_val::<ClearPlateOverridesParams>(),
+            result_schema: schema_val::<PlateOverridesResult>(),
         },
     ];
     #[cfg(not(target_arch = "wasm32"))]
@@ -2574,6 +2935,7 @@ fn add_3mf_document_objects(
             plate_inspection,
             sliced: None,
             last_gcode: None,
+            overrides: PlateOverrides::default(),
         });
     }
 
@@ -2680,6 +3042,94 @@ pub fn object_transform_3mf_matrix(
     ])
 }
 
+fn collect_user_profile_chain(
+    lib: &ProfileLibrary,
+    kind: ProfileKind,
+    name: &str,
+    seen: &mut BTreeSet<(ProfileKind, String)>,
+    out: &mut Vec<ProfileDocument>,
+) {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let Some(doc) = lib.get(kind, trimmed) else {
+        return;
+    };
+    if lib.is_builtin(doc.kind, &doc.name) {
+        return;
+    }
+    let key = (doc.kind, doc.name.clone());
+    if !seen.insert(key) {
+        return;
+    }
+    for parent_name in &doc.inherits {
+        let parent_kind = if doc.kind == ProfileKind::Machine
+            && lib.get(ProfileKind::Machine, parent_name).is_none()
+            && lib.get(ProfileKind::MachineModel, parent_name).is_some()
+        {
+            ProfileKind::MachineModel
+        } else {
+            doc.kind
+        };
+        collect_user_profile_chain(lib, parent_kind, parent_name, seen, out);
+    }
+    out.push(doc.clone());
+}
+
+fn collect_referenced_user_profiles(session: &Session) -> Vec<ProfileDocument> {
+    let mut seen: BTreeSet<(ProfileKind, String)> = BTreeSet::new();
+    let mut out: Vec<ProfileDocument> = Vec::new();
+    if let Some(m) = session.active_profiles.machine.as_deref() {
+        collect_user_profile_chain(
+            &session.profiles,
+            ProfileKind::Machine,
+            m,
+            &mut seen,
+            &mut out,
+        );
+    }
+    if let Some(f) = session.active_profiles.filament.as_deref() {
+        collect_user_profile_chain(
+            &session.profiles,
+            ProfileKind::Filament,
+            f,
+            &mut seen,
+            &mut out,
+        );
+    }
+    if let Some(p) = session.active_profiles.process.as_deref() {
+        collect_user_profile_chain(
+            &session.profiles,
+            ProfileKind::Process,
+            p,
+            &mut seen,
+            &mut out,
+        );
+    }
+    for slot in &session.plate_slots {
+        if let Some(f) = slot.overrides.normalized_filament_profile() {
+            collect_user_profile_chain(
+                &session.profiles,
+                ProfileKind::Filament,
+                f,
+                &mut seen,
+                &mut out,
+            );
+        }
+        if let Some(p) = slot.overrides.normalized_process_profile() {
+            collect_user_profile_chain(
+                &session.profiles,
+                ProfileKind::Process,
+                p,
+                &mut seen,
+                &mut out,
+            );
+        }
+    }
+    out
+}
+
 /// Export the full multi-plate session (all plates, objects, transforms, modifiers, profiles, and settings)
 /// as a `.3mf` project archive.
 pub fn export_project_3mf_bytes(session: &Session) -> Result<Vec<u8>, EngineError> {
@@ -2778,9 +3228,11 @@ pub fn export_project_3mf_bytes(session: &Session) -> Result<Vec<u8>, EngineErro
             name: slot.name.clone(),
             objects: plate_obj_records,
             modifiers: plate_mod_records,
+            overrides: slot.overrides.clone(),
         });
     }
 
+    let user_profiles = collect_referenced_user_profiles(session);
     let manifest = LayerCraftProjectManifest {
         format_version: PROJECT_FORMAT_VERSION,
         config: session.config.clone(),
@@ -2789,6 +3241,7 @@ pub fn export_project_3mf_bytes(session: &Session) -> Result<Vec<u8>, EngineErro
         modifiers: active_mod_records,
         plates: plate_records,
         active_plate_id: Some(session.active_plate_id()),
+        user_profiles,
     };
     let project_json = serde_json::to_string_pretty(&manifest)?;
     let bed_w = session.config.machine.bed_width_mm;
@@ -2919,6 +3372,30 @@ pub fn load_project_3mf_bytes(
     }
     manifest.config.validate()?;
 
+    for mut user_doc in manifest.user_profiles {
+        let trimmed = user_doc.name.trim().to_owned();
+        if trimmed.is_empty() {
+            continue;
+        }
+        user_doc.name = trimmed;
+        if session.profiles.is_builtin(user_doc.kind, &user_doc.name)
+            || session
+                .profiles
+                .get(user_doc.kind, &user_doc.name)
+                .is_some()
+        {
+            continue;
+        }
+        if user_doc
+            .from
+            .as_deref()
+            .is_some_and(|f| f.trim().eq_ignore_ascii_case("layercraft"))
+        {
+            user_doc.from = Some("user".to_owned());
+        }
+        session.profiles.add_document(user_doc);
+    }
+
     let resource_map: HashMap<u32, Arc<TriangleMesh>> = doc
         .resources
         .into_iter()
@@ -2951,6 +3428,7 @@ pub fn load_project_3mf_bytes(
         let mut new_slots = Vec::with_capacity(manifest.plates.len());
         for plate in manifest.plates {
             max_plate_id = max_plate_id.max(plate.id);
+            let overrides = plate.overrides.normalized()?;
             let (objs, mods) = load_manifest_plate_records(
                 plate.objects,
                 plate.modifiers,
@@ -2975,6 +3453,7 @@ pub fn load_project_3mf_bytes(
                 plate_inspection,
                 sliced: None,
                 last_gcode: None,
+                overrides,
             });
         }
         let target_idx = manifest
@@ -3239,6 +3718,9 @@ fn undo_label_for_command(name: &str) -> Option<&'static str> {
         "plates.add" => Some("Add plate"),
         "plates.rename" => Some("Rename plate"),
         "plates.remove" => Some("Remove plate"),
+        "plates.set_overrides" => Some("Set plate overrides"),
+        "plates.patch_overrides" => Some("Patch plate overrides"),
+        "plates.clear_overrides" => Some("Clear plate overrides"),
         _ => None,
     }
 }
@@ -3288,6 +3770,44 @@ fn resolve_plate_index(
     Err(EngineError::InvalidArgument {
         field: "plate",
         reason: "must specify `index`, `id`, or `name`",
+    })
+}
+
+fn resolve_optional_plate_index(
+    session: &Session,
+    index: Option<usize>,
+    id: Option<u32>,
+    name: Option<&str>,
+) -> Result<usize, EngineError> {
+    if index.is_none() && id.is_none() && name.is_none() {
+        Ok(session.active_plate_index())
+    } else {
+        resolve_plate_index(session, index, id, name)
+    }
+}
+
+fn build_plate_overrides_result(
+    session: &Session,
+    index: usize,
+) -> Result<PlateOverridesResult, EngineError> {
+    let slot = session
+        .plate_slots
+        .get(index)
+        .ok_or_else(|| EngineError::PlateNotFound(format!("index {index}")))?;
+    let effective_config = session.effective_config_for_plate(index)?;
+    let effective_active_profiles = session.effective_active_profiles_for_plate(index);
+    let diff_vs_project = diff_print_configs(&session.config, &effective_config);
+    let preset_base = session.preset_baseline_config_for_plate(index);
+    let diff_vs_presets = diff_print_configs(&preset_base, &effective_config);
+    Ok(PlateOverridesResult {
+        plate_id: slot.id,
+        plate_index: index,
+        plate_name: slot.name.clone(),
+        overrides: slot.overrides.clone(),
+        effective_active_profiles,
+        effective_config,
+        diff_vs_project,
+        diff_vs_presets,
     })
 }
 
@@ -3425,7 +3945,16 @@ pub fn execute(session: &mut Session, name: &str, params: Value) -> Result<Value
                 .iter()
                 .zip(&snap.objects)
                 .all(|(a, b)| Arc::ptr_eq(&a.raw_mesh, &b.raw_mesh));
-        if !is_noop && !is_noop_profile && !is_noop_repair {
+        let is_noop_plate_overrides = matches!(
+            name,
+            "plates.set_overrides" | "plates.patch_overrides" | "plates.clear_overrides"
+        ) && session.plate_slots.len() == snap.plate_slots.len()
+            && session
+                .plate_slots
+                .iter()
+                .zip(&snap.plate_slots)
+                .all(|(a, b)| a.overrides == b.overrides);
+        if !is_noop && !is_noop_profile && !is_noop_repair && !is_noop_plate_overrides {
             session.push_undo_entry(snap);
         }
     }
@@ -3887,7 +4416,8 @@ fn execute_inner(session: &mut Session, name: &str, params: Value) -> Result<Val
             })?)
         }
         "slice.run" => {
-            let plate = slice_with_config(session, &session.config)?;
+            let eff_cfg = session.effective_config_for_plate(session.active_plate_index())?;
+            let plate = slice_with_config(session, &eff_cfg)?;
             let total_paths = plate.layers.iter().map(|l| l.paths.len()).sum();
             let res = SliceSummaryResult {
                 layer_count: plate.layers.len(),
@@ -3906,8 +4436,9 @@ fn execute_inner(session: &mut Session, name: &str, params: Value) -> Result<Val
             if session.prepared_mesh.is_none() && session.mesh.is_none() {
                 return Err(EngineError::NoMeshLoaded);
             }
+            let eff_cfg = session.effective_config_for_plate(session.active_plate_index())?;
             if session.sliced.is_none() && p.auto_slice {
-                let plate = slice_with_config(session, &session.config)?;
+                let plate = slice_with_config(session, &eff_cfg)?;
                 session.sliced = Some(plate);
                 session.last_gcode = None;
             }
@@ -3916,7 +4447,7 @@ fn execute_inner(session: &mut Session, name: &str, params: Value) -> Result<Val
                 .as_deref()
                 .or(session.mesh.as_deref())
                 .ok_or(EngineError::NoMeshLoaded)?;
-            let report = analyze_printability(mesh, session.sliced.as_ref(), &session.config);
+            let report = analyze_printability(mesh, session.sliced.as_ref(), &eff_cfg);
             Ok(serde_json::to_value(report)?)
         }
         "slice.compare" => {
@@ -3928,11 +4459,12 @@ fn execute_inner(session: &mut Session, name: &str, params: Value) -> Result<Val
                     reason: "must be finite and within (0.0, 10.0]",
                 });
             }
+            let base_cfg = session.effective_config_for_plate(session.active_plate_index())?;
             let cfg_a = match &p.patch_a {
-                Some(pa) => apply_config_patch_value(&session.config, pa)?,
-                None => session.config.clone(),
+                Some(pa) => apply_config_patch_value(&base_cfg, pa)?,
+                None => base_cfg.clone(),
             };
-            let cfg_b = apply_config_patch_value(&session.config, &p.patch_b)?;
+            let cfg_b = apply_config_patch_value(&base_cfg, &p.patch_b)?;
             let (a, segs_a) = build_side_metrics(session, &cfg_a)?;
             let (b, segs_b) = build_side_metrics(session, &cfg_b)?;
             let bead_r = 0.5 * cfg_a.machine.nozzle_diameter_mm.max(0.2);
@@ -3997,8 +4529,9 @@ fn execute_inner(session: &mut Session, name: &str, params: Value) -> Result<Val
             Ok(serde_json::to_value(info)?)
         }
         "gcode.export" => {
+            let eff_cfg = session.effective_config_for_plate(session.active_plate_index())?;
             let plate = session.sliced.as_ref().ok_or(EngineError::NotSliced)?;
-            let out = emit_gcode(plate, &session.config)?;
+            let out = emit_gcode(plate, &eff_cfg)?;
             let val = serde_json::to_value(&out)?;
             session.last_gcode = Some(out);
             Ok(val)
@@ -4009,9 +4542,10 @@ fn execute_inner(session: &mut Session, name: &str, params: Value) -> Result<Val
             } else {
                 serde_json::from_value(params)?
             };
+            let eff_cfg = session.effective_config_for_plate(session.active_plate_index())?;
             if session.last_gcode.is_none() {
                 let plate = session.sliced.as_ref().ok_or(EngineError::NotSliced)?;
-                let out = emit_gcode(plate, &session.config)?;
+                let out = emit_gcode(plate, &eff_cfg)?;
                 session.last_gcode = Some(out);
             }
             let gcode_out = session.last_gcode.as_ref().ok_or(EngineError::NotSliced)?;
@@ -4020,7 +4554,7 @@ fn execute_inner(session: &mut Session, name: &str, params: Value) -> Result<Val
                 compression,
                 ..BgcodeOptions::default()
             };
-            let bgcode_bytes = encode_bgcode(gcode_out, &session.config, &opts)?;
+            let bgcode_bytes = encode_bgcode(gcode_out, &eff_cfg, &opts)?;
             let ascii_len = gcode_out.gcode.len();
             let ratio = if ascii_len > 0 {
                 (bgcode_bytes.len() as f64) / (ascii_len as f64)
@@ -4039,15 +4573,12 @@ fn execute_inner(session: &mut Session, name: &str, params: Value) -> Result<Val
         }
         "gcode.evaluate" => {
             let p: EvaluateGcodeParams = serde_json::from_value(params)?;
+            let eff_cfg = session.effective_config();
             let d = p
                 .filament_diameter_mm
-                .unwrap_or(session.config.filament.diameter_mm);
-            let w = p
-                .bed_width_mm
-                .unwrap_or(session.config.machine.bed_width_mm);
-            let depth = p
-                .bed_depth_mm
-                .unwrap_or(session.config.machine.bed_depth_mm);
+                .unwrap_or(eff_cfg.filament.diameter_mm);
+            let w = p.bed_width_mm.unwrap_or(eff_cfg.machine.bed_width_mm);
+            let depth = p.bed_depth_mm.unwrap_or(eff_cfg.machine.bed_depth_mm);
             let (report, _) = evaluate_gcode(&p.gcode, d, w, depth)?;
             Ok(serde_json::to_value(report)?)
         }
@@ -4061,9 +4592,10 @@ fn execute_inner(session: &mut Session, name: &str, params: Value) -> Result<Val
                     reason: "must not be empty",
                 });
             }
+            let eff_cfg = session.effective_config_for_plate(session.active_plate_index())?;
             if session.last_gcode.is_none() {
                 let plate = session.sliced.as_ref().ok_or(EngineError::NotSliced)?;
-                let out = emit_gcode(plate, &session.config)?;
+                let out = emit_gcode(plate, &eff_cfg)?;
                 session.last_gcode = Some(out);
             }
             let gcode_out = session.last_gcode.as_ref().ok_or(EngineError::NotSliced)?;
@@ -4079,7 +4611,7 @@ fn execute_inner(session: &mut Session, name: &str, params: Value) -> Result<Val
                     ..BgcodeOptions::default()
                 };
                 (
-                    encode_bgcode(gcode_out, &session.config, &opts)?,
+                    encode_bgcode(gcode_out, &eff_cfg, &opts)?,
                     "bgcode".to_owned(),
                 )
             } else {
@@ -4103,9 +4635,9 @@ fn execute_inner(session: &mut Session, name: &str, params: Value) -> Result<Val
                 };
                 let (rep, _) = evaluate_gcode(
                     &eval_text,
-                    session.config.filament.diameter_mm,
-                    session.config.machine.bed_width_mm,
-                    session.config.machine.bed_depth_mm,
+                    eff_cfg.filament.diameter_mm,
+                    eff_cfg.machine.bed_width_mm,
+                    eff_cfg.machine.bed_depth_mm,
                 )?;
                 Some(rep)
             } else {
@@ -4188,9 +4720,10 @@ fn execute_inner(session: &mut Session, name: &str, params: Value) -> Result<Val
         "printer.upload" => {
             let p: PrinterUploadParams = serde_json::from_value(params)?;
             let prof = session.resolve_printer_profile(p.printer_id.as_deref(), p.profile)?;
+            let eff_cfg = session.effective_config_for_plate(session.active_plate_index())?;
             if session.sliced.is_none() {
                 if p.auto_slice {
-                    let plate = slice_with_config(session, &session.config)?;
+                    let plate = slice_with_config(session, &eff_cfg)?;
                     session.sliced = Some(plate);
                     session.last_gcode = None;
                 } else {
@@ -4199,7 +4732,7 @@ fn execute_inner(session: &mut Session, name: &str, params: Value) -> Result<Val
             }
             if session.last_gcode.is_none() {
                 let plate = session.sliced.as_ref().ok_or(EngineError::NotSliced)?;
-                let out = emit_gcode(plate, &session.config)?;
+                let out = emit_gcode(plate, &eff_cfg)?;
                 session.last_gcode = Some(out);
             }
             let gcode_out = session.last_gcode.as_ref().ok_or(EngineError::NotSliced)?;
@@ -4220,11 +4753,11 @@ fn execute_inner(session: &mut Session, name: &str, params: Value) -> Result<Val
                         } else if lower.ends_with(".gcode") {
                             false
                         } else {
-                            (prof.prefer_bgcode || session.config.machine.binary_gcode)
+                            (prof.prefer_bgcode || eff_cfg.machine.binary_gcode)
                                 && prof.protocol.supports_bgcode()
                         }
                     } else {
-                        (prof.prefer_bgcode || session.config.machine.binary_gcode)
+                        (prof.prefer_bgcode || eff_cfg.machine.binary_gcode)
                             && prof.protocol.supports_bgcode()
                     }
                 }
@@ -4239,7 +4772,7 @@ fn execute_inner(session: &mut Session, name: &str, params: Value) -> Result<Val
                     ..BgcodeOptions::default()
                 };
                 (
-                    encode_bgcode(gcode_out, &session.config, &opts)?,
+                    encode_bgcode(gcode_out, &eff_cfg, &opts)?,
                     "bgcode".to_owned(),
                 )
             } else {
@@ -4254,9 +4787,9 @@ fn execute_inner(session: &mut Session, name: &str, params: Value) -> Result<Val
                 };
                 let (rep, _) = evaluate_gcode(
                     &eval_text,
-                    session.config.filament.diameter_mm,
-                    session.config.machine.bed_width_mm,
-                    session.config.machine.bed_depth_mm,
+                    eff_cfg.filament.diameter_mm,
+                    eff_cfg.machine.bed_width_mm,
+                    eff_cfg.machine.bed_depth_mm,
                 )?;
                 if p.require_clean_safety && !rep.safety.is_clean() {
                     return Err(EngineError::SafetyCheckFailed(format!(
@@ -4417,6 +4950,119 @@ fn execute_inner(session: &mut Session, name: &str, params: Value) -> Result<Val
             let idx = resolve_plate_index(session, p.index, p.id, p.name.as_deref())?;
             let summary = session.remove_plate(idx)?;
             Ok(serde_json::to_value(summary)?)
+        }
+        "plates.get_overrides" => {
+            let p: GetPlateOverridesParams = if params.is_null() {
+                GetPlateOverridesParams::default()
+            } else {
+                serde_json::from_value(params)?
+            };
+            let idx = resolve_optional_plate_index(session, p.index, p.id, p.name.as_deref())?;
+            let res = build_plate_overrides_result(session, idx)?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "plates.set_overrides" => {
+            let p: SetPlateOverridesParams = serde_json::from_value(params)?;
+            let idx = resolve_optional_plate_index(session, p.index, p.id, p.name.as_deref())?;
+            let next = p.overrides.normalized()?;
+            let _ = session.resolve_config_with_overrides(&next)?;
+            let changed = session
+                .plate_slots
+                .get(idx)
+                .is_some_and(|slot| slot.overrides != next);
+            if changed {
+                if let Some(slot) = session.plate_slots.get_mut(idx) {
+                    slot.overrides = next;
+                }
+                session.invalidate_plate_slice_cache(idx);
+            }
+            let res = build_plate_overrides_result(session, idx)?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "plates.patch_overrides" => {
+            let p: PatchPlateOverridesParams = serde_json::from_value(params)?;
+            let idx = resolve_optional_plate_index(session, p.index, p.id, p.name.as_deref())?;
+            let current = session
+                .plate_slots
+                .get(idx)
+                .ok_or_else(|| EngineError::PlateNotFound(format!("index {idx}")))?
+                .overrides
+                .clone();
+            let mut next = current.clone();
+            if p.clear_filament_profile {
+                if p.filament_profile
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    return Err(EngineError::InvalidArgument {
+                        field: "filament_profile",
+                        reason: "cannot specify both `filament_profile` and `clear_filament_profile`",
+                    });
+                }
+                next.filament_profile = None;
+            } else if let Some(fp) = p.filament_profile {
+                let trimmed = fp.trim();
+                next.filament_profile = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                };
+            }
+            if p.clear_process_profile {
+                if p.process_profile
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    return Err(EngineError::InvalidArgument {
+                        field: "process_profile",
+                        reason: "cannot specify both `process_profile` and `clear_process_profile`",
+                    });
+                }
+                next.process_profile = None;
+            } else if let Some(pp) = p.process_profile {
+                let trimmed = pp.trim();
+                next.process_profile = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                };
+            }
+            if let Some(patch) = p.config_patch.as_ref() {
+                validate_plate_config_patch(patch)?;
+                next.config_patch = merge_plate_config_patch(next.config_patch.as_ref(), patch);
+            }
+            let next = next.normalized()?;
+            let _ = session.resolve_config_with_overrides(&next)?;
+            if next != current {
+                if let Some(slot) = session.plate_slots.get_mut(idx) {
+                    slot.overrides = next;
+                }
+                session.invalidate_plate_slice_cache(idx);
+            }
+            let res = build_plate_overrides_result(session, idx)?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "plates.clear_overrides" => {
+            let p: ClearPlateOverridesParams = if params.is_null() {
+                ClearPlateOverridesParams::default()
+            } else {
+                serde_json::from_value(params)?
+            };
+            let idx = resolve_optional_plate_index(session, p.index, p.id, p.name.as_deref())?;
+            let changed = session
+                .plate_slots
+                .get(idx)
+                .is_some_and(|slot| !slot.overrides.is_empty());
+            if changed {
+                if let Some(slot) = session.plate_slots.get_mut(idx) {
+                    slot.overrides = PlateOverrides::default();
+                }
+                session.invalidate_plate_slice_cache(idx);
+            }
+            let res = build_plate_overrides_result(session, idx)?;
+            Ok(serde_json::to_value(res)?)
         }
         other => Err(EngineError::UnknownCommand(other.to_owned())),
     }
@@ -6828,5 +7474,588 @@ mod tests {
             serde_json::from_value(execute(&mut sess, "config.diff_presets", Value::Null).unwrap())
                 .unwrap();
         assert!(after_reset.is_empty(), "{after_reset:?}");
+    }
+
+    #[test]
+    fn per_plate_overrides_resolution_validation_and_diffs() {
+        let mut sess = Session::default();
+        execute(
+            &mut sess,
+            "profile.apply",
+            serde_json::json!({
+                "machine": "LayerCraft CORE One+ HF 0.4mm",
+                "filament": "LayerCraft High Speed Matte PETG (0.4mm HF Nozzle)",
+                "process": "LayerCraft 0.20mm Balanced (0.4mm HF)",
+                "reset_to_defaults": true
+            }),
+        )
+        .unwrap();
+        execute(
+            &mut sess,
+            "config.patch",
+            serde_json::json!({ "patch": { "process": { "wall_loops": 6 } } }),
+        )
+        .unwrap();
+        execute(
+            &mut sess,
+            "plates.add",
+            serde_json::json!({ "name": "Detail Plate", "select": true }),
+        )
+        .unwrap();
+
+        // Empty / null-only PlateOverrides helpers.
+        let empty_ov = PlateOverrides {
+            filament_profile: Some("   ".to_owned()),
+            process_profile: None,
+            config_patch: Some(serde_json::json!({ "process": { "wall_loops": null } })),
+        };
+        assert!(empty_ov.is_empty());
+        assert_eq!(empty_ov.override_field_count(), 0);
+
+        // Reject `machine` key in set_overrides and patch_overrides.
+        let bad_machine_set = execute(
+            &mut sess,
+            "plates.set_overrides",
+            serde_json::json!({
+                "overrides": {
+                    "config_patch": { "machine": { "bed_width_mm": 300.0 } }
+                }
+            }),
+        );
+        assert!(matches!(
+            bad_machine_set,
+            Err(EngineError::InvalidArgument {
+                field: "config_patch",
+                ..
+            })
+        ));
+        let bad_machine_patch = execute(
+            &mut sess,
+            "plates.patch_overrides",
+            serde_json::json!({
+                "config_patch": { "machine": null }
+            }),
+        );
+        assert!(matches!(
+            bad_machine_patch,
+            Err(EngineError::InvalidArgument {
+                field: "config_patch",
+                ..
+            })
+        ));
+
+        // Reject unknown top-level keys, unknown profiles, invalid config values, and conflicting clear flags.
+        assert!(
+            execute(
+                &mut sess,
+                "plates.patch_overrides",
+                serde_json::json!({ "config_patch": { "unknown": { "a": 1 } } })
+            )
+            .is_err()
+        );
+        assert!(
+            execute(
+                &mut sess,
+                "plates.patch_overrides",
+                serde_json::json!({ "filament_profile": "No Such Filament" })
+            )
+            .is_err()
+        );
+        assert!(
+            execute(
+                &mut sess,
+                "plates.patch_overrides",
+                serde_json::json!({ "config_patch": { "process": { "layer_height_mm": -0.5 } } })
+            )
+            .is_err()
+        );
+        assert!(
+            execute(
+                &mut sess,
+                "plates.patch_overrides",
+                serde_json::json!({
+                    "filament_profile": "LayerCraft Generic PLA",
+                    "clear_filament_profile": true
+                })
+            )
+            .is_err()
+        );
+
+        // Apply valid per-plate overrides onto Plate 2.
+        let patched: PlateOverridesResult = serde_json::from_value(
+            execute(
+                &mut sess,
+                "plates.patch_overrides",
+                serde_json::json!({
+                    "filament_profile": "LayerCraft Generic PLA",
+                    "process_profile": "LayerCraft 0.15mm Detail (0.4mm HF)",
+                    "config_patch": {
+                        "process": {
+                            "wall_loops": 5,
+                            "scarf_seam": { "enabled": true, "min_length_mm": 12.0 }
+                        }
+                    }
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(patched.plate_index, 1);
+        assert_eq!(patched.plate_name, "Detail Plate");
+        assert_eq!(
+            patched.effective_active_profiles.machine.as_deref(),
+            Some("LayerCraft CORE One+ HF 0.4mm")
+        );
+        assert_eq!(
+            patched.effective_active_profiles.filament.as_deref(),
+            Some("LayerCraft Generic PLA")
+        );
+        assert_eq!(
+            patched.effective_active_profiles.process.as_deref(),
+            Some("LayerCraft 0.15mm Detail (0.4mm HF)")
+        );
+        // Machine bed geometry preserved from session.config; process/filament overridden.
+        assert!((patched.effective_config.machine.bed_width_mm - 250.0).abs() < 1e-6);
+        assert!((patched.effective_config.machine.bed_depth_mm - 220.0).abs() < 1e-6);
+        assert!((patched.effective_config.process.layer_height_mm - 0.15).abs() < 1e-6);
+        assert_eq!(patched.effective_config.process.wall_loops, 5);
+        assert!(patched.effective_config.process.scarf_seam.enabled);
+        assert!((patched.effective_config.process.scarf_seam.min_length_mm - 12.0).abs() < 1e-6);
+        assert_eq!(patched.overrides.override_field_count(), 5);
+        assert!(!patched.diff_vs_project.is_empty());
+        assert!(!patched.diff_vs_presets.is_empty());
+        assert_eq!(sess.diff_plate_against_project(1), patched.diff_vs_project);
+        assert_eq!(sess.diff_against_presets(), patched.diff_vs_presets);
+
+        let cmd_diff: ConfigDiffReport =
+            serde_json::from_value(execute(&mut sess, "config.diff_presets", Value::Null).unwrap())
+                .unwrap();
+        assert_eq!(cmd_diff, patched.diff_vs_presets);
+
+        // PlateSummary reflects overrides accurately.
+        let list: Vec<PlateSummary> =
+            serde_json::from_value(execute(&mut sess, "plates.list", Value::Null).unwrap())
+                .unwrap();
+        assert!(!list[0].has_overrides);
+        assert_eq!(list[0].override_count, 0);
+        assert!(list[1].has_overrides);
+        assert_eq!(
+            list[1].filament_profile.as_deref(),
+            Some("LayerCraft Generic PLA")
+        );
+        assert_eq!(
+            list[1].process_profile.as_deref(),
+            Some("LayerCraft 0.15mm Detail (0.4mm HF)")
+        );
+        assert_eq!(list[1].override_count, 5);
+
+        // Removing a single leaf from config_patch via null restores inherited preset value.
+        let after_null: PlateOverridesResult = serde_json::from_value(
+            execute(
+                &mut sess,
+                "plates.patch_overrides",
+                serde_json::json!({
+                    "config_patch": { "process": { "wall_loops": null } }
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(after_null.overrides.override_field_count(), 4);
+        assert_eq!(after_null.effective_config.process.wall_loops, 3);
+
+        // Clear filament override & check plates.get_overrides on non-active plate 0.
+        let after_clear_fil: PlateOverridesResult = serde_json::from_value(
+            execute(
+                &mut sess,
+                "plates.patch_overrides",
+                serde_json::json!({ "clear_filament_profile": true }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(after_clear_fil.overrides.filament_profile.is_none());
+        assert_eq!(
+            after_clear_fil
+                .effective_active_profiles
+                .filament
+                .as_deref(),
+            Some("LayerCraft High Speed Matte PETG (0.4mm HF Nozzle)")
+        );
+
+        let plate0_ov: PlateOverridesResult = serde_json::from_value(
+            execute(
+                &mut sess,
+                "plates.get_overrides",
+                serde_json::json!({ "index": 0 }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(plate0_ov.overrides.is_empty());
+        assert_eq!(plate0_ov.effective_config.process.wall_loops, 6);
+
+        // plates.clear_overrides removes all overrides on Plate 2.
+        let cleared: PlateOverridesResult = serde_json::from_value(
+            execute(&mut sess, "plates.clear_overrides", Value::Null).unwrap(),
+        )
+        .unwrap();
+        assert!(cleared.overrides.is_empty());
+        assert_eq!(cleared.effective_config, sess.config);
+        assert!(cleared.diff_vs_project.is_empty());
+    }
+
+    #[test]
+    fn per_plate_cache_invalidation_and_undo_redo() {
+        let mut sess = Session::default();
+        execute(
+            &mut sess,
+            "plate.add_sample_shape",
+            serde_json::json!({ "shape": "cube20" }),
+        )
+        .unwrap();
+        execute(&mut sess, "slice.run", Value::Null).unwrap();
+        execute(&mut sess, "gcode.export", Value::Null).unwrap();
+
+        execute(
+            &mut sess,
+            "plates.add",
+            serde_json::json!({ "name": "Plate Two", "select": true }),
+        )
+        .unwrap();
+        execute(
+            &mut sess,
+            "plate.add_sample_shape",
+            serde_json::json!({ "shape": "cube20" }),
+        )
+        .unwrap();
+        execute(&mut sess, "slice.run", Value::Null).unwrap();
+        execute(&mut sess, "gcode.export", Value::Null).unwrap();
+
+        // Both plates are sliced.
+        let list_before: Vec<PlateSummary> =
+            serde_json::from_value(execute(&mut sess, "plates.list", Value::Null).unwrap())
+                .unwrap();
+        assert!(list_before[0].sliced);
+        assert!(list_before[1].sliced);
+
+        // Changing Plate 2's overrides invalidates ONLY Plate 2.
+        execute(
+            &mut sess,
+            "plates.set_overrides",
+            serde_json::json!({
+                "index": 1,
+                "overrides": {
+                    "process_profile": "LayerCraft 0.15mm Detail (0.4mm HF)",
+                    "config_patch": { "process": { "wall_loops": 4 } }
+                }
+            }),
+        )
+        .unwrap();
+        let list_after_plate2_ov: Vec<PlateSummary> =
+            serde_json::from_value(execute(&mut sess, "plates.list", Value::Null).unwrap())
+                .unwrap();
+        assert!(list_after_plate2_ov[0].sliced);
+        assert!(!list_after_plate2_ov[1].sliced);
+
+        // Re-slice Plate 2, then mutate global config -> invalidates ALL plates!
+        execute(&mut sess, "slice.run", Value::Null).unwrap();
+        execute(
+            &mut sess,
+            "config.patch",
+            serde_json::json!({ "patch": { "process": { "skirt_loops": 2 } } }),
+        )
+        .unwrap();
+        let list_after_global: Vec<PlateSummary> =
+            serde_json::from_value(execute(&mut sess, "plates.list", Value::Null).unwrap())
+                .unwrap();
+        assert!(!list_after_global[0].sliced);
+        assert!(!list_after_global[1].sliced);
+
+        // Undo global config patch, then undo plates.set_overrides, then redo!
+        let baseline_skirt = PrintConfig::default().process.skirt_loops;
+        execute(&mut sess, "session.undo", Value::Null).unwrap();
+        assert_eq!(sess.config.process.skirt_loops, baseline_skirt);
+        let ov_before_undo: PlateOverridesResult = serde_json::from_value(
+            execute(&mut sess, "plates.get_overrides", Value::Null).unwrap(),
+        )
+        .unwrap();
+        assert!(!ov_before_undo.overrides.is_empty());
+
+        let undo_ov: HistoryActionResult =
+            serde_json::from_value(execute(&mut sess, "session.undo", Value::Null).unwrap())
+                .unwrap();
+        assert!(undo_ov.applied);
+        assert_eq!(undo_ov.label.as_deref(), Some("Set plate overrides"));
+        let ov_after_undo: PlateOverridesResult = serde_json::from_value(
+            execute(&mut sess, "plates.get_overrides", Value::Null).unwrap(),
+        )
+        .unwrap();
+        assert!(ov_after_undo.overrides.is_empty());
+
+        let redo_ov: HistoryActionResult =
+            serde_json::from_value(execute(&mut sess, "session.redo", Value::Null).unwrap())
+                .unwrap();
+        assert!(redo_ov.applied);
+        let ov_after_redo: PlateOverridesResult = serde_json::from_value(
+            execute(&mut sess, "plates.get_overrides", Value::Null).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            ov_after_redo.overrides.process_profile.as_deref(),
+            Some("LayerCraft 0.15mm Detail (0.4mm HF)")
+        );
+        assert_eq!(ov_after_redo.effective_config.process.wall_loops, 4);
+
+        // Switching plates preserves overrides cleanly.
+        execute(
+            &mut sess,
+            "plates.select",
+            serde_json::json!({ "index": 0 }),
+        )
+        .unwrap();
+        assert!(sess.effective_config().process.wall_loops != 4);
+        execute(
+            &mut sess,
+            "plates.select",
+            serde_json::json!({ "index": 1 }),
+        )
+        .unwrap();
+        assert_eq!(sess.effective_config().process.wall_loops, 4);
+    }
+
+    #[test]
+    fn per_plate_overrides_slicing_gcode_and_portable_3mf_roundtrip() {
+        let mut sess = Session::default();
+        // Load a 2-level custom user filament chain (user parent -> user child).
+        let custom_profiles_json = r#"[
+            {
+                "type": "filament",
+                "name": "GIANTARM Base PETG",
+                "inherits": "LayerCraft Generic PETG",
+                "hot_plate_temp": ["75"],
+                "textured_plate_temp": ["75"]
+            },
+            {
+                "type": "filament",
+                "name": "GIANTARM White PETG (0.4mm HF Nozzle)",
+                "inherits": "GIANTARM Base PETG",
+                "nozzle_temperature": ["230"],
+                "nozzle_temperature_initial_layer": ["230"]
+            }
+        ]"#;
+        execute(
+            &mut sess,
+            "profile.load_json",
+            serde_json::json!({ "json": custom_profiles_json }),
+        )
+        .unwrap();
+
+        execute(
+            &mut sess,
+            "profile.apply",
+            serde_json::json!({
+                "machine": "LayerCraft CORE One+ HF 0.4mm",
+                "filament": "LayerCraft High Speed Matte PETG (0.4mm HF Nozzle)",
+                "process": "LayerCraft 0.20mm Balanced (0.4mm HF)",
+                "reset_to_defaults": true
+            }),
+        )
+        .unwrap();
+
+        // Plate 1: 20mm cube inheriting project baseline (0.20mm, Matte PETG).
+        execute(
+            &mut sess,
+            "plate.add_sample_shape",
+            serde_json::json!({ "shape": "cube20" }),
+        )
+        .unwrap();
+        let s1: SliceSummaryResult =
+            serde_json::from_value(execute(&mut sess, "slice.run", Value::Null).unwrap()).unwrap();
+        let g1: GcodeOutput =
+            serde_json::from_value(execute(&mut sess, "gcode.export", Value::Null).unwrap())
+                .unwrap();
+
+        // Plate 2: 20mm cube with custom user filament (230C/75C) + 0.15mm Detail + wall_loops=3.
+        execute(
+            &mut sess,
+            "plates.add",
+            serde_json::json!({ "name": "White Detail", "select": true }),
+        )
+        .unwrap();
+        execute(
+            &mut sess,
+            "plate.add_sample_shape",
+            serde_json::json!({ "shape": "cube20" }),
+        )
+        .unwrap();
+        execute(
+            &mut sess,
+            "plates.set_overrides",
+            serde_json::json!({
+                "overrides": {
+                    "filament_profile": "GIANTARM White PETG (0.4mm HF Nozzle)",
+                    "process_profile": "LayerCraft 0.15mm Detail (0.4mm HF)",
+                    "config_patch": {
+                        "process": { "wall_loops": 3 }
+                    }
+                }
+            }),
+        )
+        .unwrap();
+
+        let s2: SliceSummaryResult =
+            serde_json::from_value(execute(&mut sess, "slice.run", Value::Null).unwrap()).unwrap();
+        let g2: GcodeOutput =
+            serde_json::from_value(execute(&mut sess, "gcode.export", Value::Null).unwrap())
+                .unwrap();
+        assert_ne!(
+            s1.layer_count, s2.layer_count,
+            "0.20mm vs 0.15mm must produce different layer counts"
+        );
+        assert!(g2.gcode.contains("M104 S230") || g2.gcode.contains("M109 S230"));
+        assert!(g2.gcode.contains("M140 S75") || g2.gcode.contains("M190 S75"));
+        assert!(g1.gcode != g2.gcode);
+
+        // Verify bgcode export, printability analysis, and slice.compare all use effective_config().
+        let bgcode: ExportBgcodeResult =
+            serde_json::from_value(execute(&mut sess, "gcode.export_bgcode", Value::Null).unwrap())
+                .unwrap();
+        assert!(bgcode.byte_len > 0);
+        let printability: PrintabilityReport = serde_json::from_value(
+            execute(&mut sess, "plate.analyze_printability", Value::Null).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(printability.layer_count, s2.layer_count);
+        let cmp: SliceComparisonReport = serde_json::from_value(
+            execute(
+                &mut sess,
+                "slice.compare",
+                serde_json::json!({
+                    "patch_b": { "process": { "layer_height_mm": 0.25 } }
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cmp.a.layer_count, s2.layer_count);
+        assert_ne!(cmp.b.layer_count, s2.layer_count);
+
+        // Export .3mf and load into a completely fresh Session::default() (no user profiles preloaded!).
+        let proj_bytes = export_project_3mf_bytes(&sess).unwrap();
+        let mut fresh = Session::default();
+        assert!(
+            fresh
+                .profiles
+                .get(
+                    ProfileKind::Filament,
+                    "GIANTARM White PETG (0.4mm HF Nozzle)"
+                )
+                .is_none()
+        );
+        let load_res = load_project_3mf_bytes(&mut fresh, &proj_bytes, None).unwrap();
+        assert!(load_res.is_layercraft_project);
+        assert_eq!(load_res.plate_count, 2);
+
+        // Both user profiles (parent & child) were registered automatically!
+        assert!(
+            fresh
+                .profiles
+                .get(ProfileKind::Filament, "GIANTARM Base PETG")
+                .is_some()
+        );
+        assert!(
+            fresh
+                .profiles
+                .get(
+                    ProfileKind::Filament,
+                    "GIANTARM White PETG (0.4mm HF Nozzle)"
+                )
+                .is_some()
+        );
+
+        // Active plate on reload is Plate 2 ("White Detail").
+        let fresh_s2: SliceSummaryResult =
+            serde_json::from_value(execute(&mut fresh, "slice.run", Value::Null).unwrap()).unwrap();
+        let fresh_g2: GcodeOutput =
+            serde_json::from_value(execute(&mut fresh, "gcode.export", Value::Null).unwrap())
+                .unwrap();
+        assert_eq!(fresh_s2.layer_count, s2.layer_count);
+        assert!(fresh_g2.gcode.contains("M104 S230") || fresh_g2.gcode.contains("M109 S230"));
+
+        // Switch to Plate 1 on fresh session and confirm it slices with project baseline (0.20mm).
+        execute(
+            &mut fresh,
+            "plates.select",
+            serde_json::json!({ "index": 0 }),
+        )
+        .unwrap();
+        let fresh_s1: SliceSummaryResult =
+            serde_json::from_value(execute(&mut fresh, "slice.run", Value::Null).unwrap()).unwrap();
+        assert_eq!(fresh_s1.layer_count, s1.layer_count);
+    }
+
+    #[test]
+    fn backward_compat_manifest_without_overrides_or_user_profiles() {
+        let cube = build_sample_shape(SampleShape::Cube20).unwrap();
+        let legacy_manifest = serde_json::json!({
+            "format_version": PROJECT_FORMAT_VERSION,
+            "config": PrintConfig::default(),
+            "active_profiles": {
+                "machine": "LayerCraft CORE One+ HF 0.4mm",
+                "filament": "LayerCraft Generic PLA",
+                "process": "LayerCraft 0.20mm Balanced (0.4mm HF)"
+            },
+            "plates": [
+                {
+                    "id": 1,
+                    "name": "Legacy Plate",
+                    "objects": [
+                        {
+                            "id": 1,
+                            "name": "Cube20",
+                            "resource_id": 1,
+                            "transform": {
+                                "position_xy_mm": [125.0, 110.0],
+                                "rotation_deg": [0.0, 0.0, 0.0],
+                                "scale": [1.0, 1.0, 1.0]
+                            }
+                        }
+                    ]
+                }
+            ],
+            "active_plate_id": 1
+        });
+        let doc = ThreeMfExportDocument {
+            resources: vec![ThreeMfResourceMesh {
+                id: 1,
+                name: "Cube20".to_owned(),
+                object_type: "model".to_owned(),
+                mesh: cube,
+            }],
+            build_items: vec![ThreeMfBuildItem {
+                object_id: 1,
+                transform: None,
+            }],
+            plates: vec![ThreeMfExportPlate {
+                id: 1,
+                name: "Legacy Plate".to_owned(),
+                instances: vec![(1, 0)],
+            }],
+            project_json: Some(serde_json::to_string(&legacy_manifest).unwrap()),
+            project_settings_json: None,
+        };
+        let bytes = write_3mf_document_bytes(&doc).unwrap();
+        let mut sess = Session::default();
+        let res = load_project_3mf_bytes(&mut sess, &bytes, None).unwrap();
+        assert!(res.is_layercraft_project);
+        assert_eq!(res.plate_count, 1);
+        let ov: PlateOverridesResult = serde_json::from_value(
+            execute(&mut sess, "plates.get_overrides", Value::Null).unwrap(),
+        )
+        .unwrap();
+        assert!(ov.overrides.is_empty());
+        assert_eq!(ov.plate_name, "Legacy Plate");
     }
 }

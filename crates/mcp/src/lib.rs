@@ -355,7 +355,7 @@ fn tool_definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "inspect_plate",
-            description: "Return active print config, mesh inspection, object/modifier counts, and slicing summary for the current plate.",
+            description: "Return active plate's effective print config, plate overrides summary, mesh inspection, object/modifier counts, and slicing summary.",
             input_schema: schema_val::<EmptyArgs>(),
         },
         ToolDef {
@@ -490,10 +490,11 @@ fn render_screenshot_bytes(
         single_layer_only,
         color_mode,
     };
+    let effective_cfg = session.effective_config();
     let bytes = render_png_with_camera(
         session.prepared_mesh.as_deref(),
         session.sliced.as_ref(),
-        &session.config,
+        &effective_cfg,
         &req,
         custom_cam,
     )
@@ -632,8 +633,10 @@ pub fn dispatch_tool_on_session(
         }
         "inspect_plate" => {
             let mesh_info = execute(session, "plate.inspect", Value::Null).ok();
+            let plate_overrides = execute(session, "plates.get_overrides", Value::Null).ok();
             let layer_count = session.sliced.as_ref().map(|s| s.layers.len());
             let gcode_stats = session.last_gcode.as_ref().map(|g| &g.stats);
+            let effective_cfg = session.effective_config();
             let payload = json!({
                 "mode": mode_info.mode,
                 "object_count": session.objects.len(),
@@ -644,12 +647,15 @@ pub fn dispatch_tool_on_session(
                     "name": session.active_plate_name(),
                 },
                 "plates": session.list_plates(),
-                "active_profiles": session.active_profiles,
+                "project_active_profiles": session.active_profiles,
+                "active_profiles": session.effective_active_profiles(),
+                "plate_overrides": plate_overrides.as_ref().and_then(|v| v.get("overrides")),
+                "diff_vs_project": plate_overrides.as_ref().and_then(|v| v.get("diff_vs_project")),
                 "history": session.history_status(),
                 "mesh": mesh_info,
                 "layer_count": layer_count,
                 "gcode_stats": gcode_stats,
-                "config": session.config,
+                "config": effective_cfg,
             });
             Ok(LocalDispatchOutput {
                 mcp_result: text_content(payload)?,
@@ -883,14 +889,15 @@ pub fn dispatch_tool_on_session(
             let h = parsed.height.unwrap_or(480);
 
             let (png_a, png_b) = if let Some(patch_b) = &parsed.patch_b {
+                let base_cfg = session.effective_config();
                 let cfg_a = match &parsed.patch_a {
                     Some(pa) => {
-                        apply_config_patch_value(&session.config, pa).map_err(|e| e.to_string())?
+                        apply_config_patch_value(&base_cfg, pa).map_err(|e| e.to_string())?
                     }
-                    None => session.config.clone(),
+                    None => base_cfg.clone(),
                 };
-                let cfg_b = apply_config_patch_value(&session.config, patch_b)
-                    .map_err(|e| e.to_string())?;
+                let cfg_b =
+                    apply_config_patch_value(&base_cfg, patch_b).map_err(|e| e.to_string())?;
                 let plate_a = if parsed.mode == RenderMode::Plate {
                     None
                 } else {
@@ -1055,6 +1062,7 @@ pub fn read_resource_on_session(
         }
         "layercraft://plate/summary" => {
             let mesh_info = execute(session, "plate.inspect", Value::Null).ok();
+            let plate_overrides = execute(session, "plates.get_overrides", Value::Null).ok();
             let payload = json!({
                 "mode": mode_info.mode,
                 "object_count": session.objects.len(),
@@ -1065,7 +1073,10 @@ pub fn read_resource_on_session(
                     "name": session.active_plate_name(),
                 },
                 "plates": session.list_plates(),
-                "active_profiles": session.active_profiles,
+                "project_active_profiles": session.active_profiles,
+                "active_profiles": session.effective_active_profiles(),
+                "plate_overrides": plate_overrides.as_ref().and_then(|v| v.get("overrides")),
+                "diff_vs_project": plate_overrides.as_ref().and_then(|v| v.get("diff_vs_project")),
                 "history": session.history_status(),
                 "mesh": mesh_info,
                 "layer_count": session.sliced.as_ref().map(|s| s.layers.len()),
@@ -1987,5 +1998,79 @@ mod tests {
                 .contains("\"start_print_requested\": false")
         );
         srv_handle.join().unwrap();
+    }
+
+    #[test]
+    fn mcp_inspect_plate_and_summary_expose_plate_overrides() {
+        let mut srv = McpServer::new(McpConnectMode::Standalone, None);
+        call_tool(
+            &mut srv,
+            1,
+            "execute",
+            json!({ "command": "plate.add_sample_shape", "params": { "shape": "cube20" } }),
+        );
+        call_tool(
+            &mut srv,
+            2,
+            "execute",
+            json!({ "command": "plates.add", "params": { "name": "Detail" } }),
+        );
+        call_tool(
+            &mut srv,
+            3,
+            "execute",
+            json!({ "command": "plate.add_sample_shape", "params": { "shape": "cube20" } }),
+        );
+        call_tool(
+            &mut srv,
+            4,
+            "execute",
+            json!({
+                "command": "plates.patch_overrides",
+                "params": {
+                    "config_patch": { "process": { "layer_height_mm": 0.15, "wall_loops": 5 } }
+                }
+            }),
+        );
+
+        let inspect = call_tool(&mut srv, 5, "inspect_plate", json!({}));
+        assert!(inspect["result"]["isError"].is_null());
+        let inspected: Value =
+            serde_json::from_str(inspect["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert!(
+            (inspected["config"]["process"]["layer_height_mm"]
+                .as_f64()
+                .unwrap()
+                - 0.15)
+                .abs()
+                < 1e-6
+        );
+        assert_eq!(inspected["config"]["process"]["wall_loops"], 5);
+        assert_eq!(inspected["plates"][1]["has_overrides"], true);
+        assert_eq!(inspected["plates"][1]["override_count"], 2);
+        assert_eq!(
+            inspected["plate_overrides"]["config_patch"]["process"]["wall_loops"],
+            5
+        );
+        assert_eq!(inspected["diff_vs_project"]["process_changed"], 2);
+        assert_eq!(
+            inspected["diff_vs_project"]["entries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        let res_summary = srv
+            .handle_line(r#"{"jsonrpc":"2.0","id":6,"method":"resources/read","params":{"uri":"layercraft://plate/summary"}}"#)
+            .unwrap();
+        let summary_val: Value = serde_json::from_str(&res_summary).unwrap();
+        let summary_txt = summary_val["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap();
+        let summary_json: Value = serde_json::from_str(summary_txt).unwrap();
+        assert_eq!(summary_json["plates"][1]["has_overrides"], true);
+        assert_eq!(summary_json["diff_vs_project"]["process_changed"], 2);
     }
 }

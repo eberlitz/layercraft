@@ -12,11 +12,12 @@ use layercraft_mesh::{ModifierPrimitive, ModifierTransform};
 use layercraft_slice::{IssueCategory, IssueSeverity, PrintabilityRisk};
 
 use crate::LayerCraftApp;
+use crate::SettingsScope;
 use crate::icons::{Icon, paint_icon};
 use crate::theme::ThemePalette;
 use crate::ui_kit::{
     badge, card, icon_button, inspector_section, secondary_button, segmented_control, setting_row,
-    setting_row_diff, small_icon_button, toggle_switch, unit_drag, xy_row, xyz_row,
+    setting_row_diff_scoped, small_icon_button, toggle_switch, unit_drag, xy_row, xyz_row,
 };
 
 /// Settings and Plate Outliner inspector tabs.
@@ -189,6 +190,102 @@ fn tab_has_preset_diff(tab: SidebarTab, diff: &ConfigDiffReport) -> bool {
 
 fn draw_inspector_body(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) {
     app.refresh_preset_diff_if_needed();
+
+    let plates_snap = app.session.list_plates();
+    let active_plate_summary = plates_snap.iter().find(|pl| pl.active);
+    let active_plate_name = active_plate_summary
+        .map(|pl| pl.name.clone())
+        .unwrap_or_else(|| app.session.active_plate_name().to_owned());
+    let plate_ov_count = active_plate_summary
+        .map(|pl| pl.override_count)
+        .unwrap_or(0);
+    let short_plate = crate::truncate_label(&active_plate_name, 13);
+    let plate_scope_label = if plate_ov_count > 0 {
+        format!("Plate: {short_plate} ({plate_ov_count})")
+    } else {
+        format!("Plate: {short_plate}")
+    };
+    let mut scope = app.settings_scope;
+    if segmented_control(
+        ui,
+        p,
+        "settings_scope_switch",
+        &mut scope,
+        &[
+            (SettingsScope::Project, "Project (All Plates)"),
+            (SettingsScope::ActivePlate, plate_scope_label.as_str()),
+        ],
+    ) {
+        app.set_settings_scope(scope);
+    }
+
+    if app.settings_scope == SettingsScope::ActivePlate {
+        let mut reset_plate_clicked = false;
+        ui.add_space(4.0);
+        egui::Frame::NONE
+            .fill(p.accent_muted)
+            .stroke(Stroke::new(1.0, p.accent))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let msg = if plate_ov_count > 0 {
+                        format!("Plate `{active_plate_name}` · {plate_ov_count} override(s)")
+                    } else {
+                        format!("Plate `{active_plate_name}` · inheriting project")
+                    };
+                    ui.label(RichText::new(msg).size(11.0).strong().color(p.accent));
+                    if plate_ov_count > 0 {
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Reset Plate Overrides")
+                                            .size(10.5)
+                                            .color(p.text_primary),
+                                    )
+                                    .fill(p.bg_card)
+                                    .stroke(Stroke::new(1.0, p.border_subtle))
+                                    .corner_radius(CornerRadius::same(5))
+                                    .min_size(vec2(0.0, 18.0)),
+                                )
+                                .on_hover_text(
+                                    "Clear all preset and setting overrides on this build plate",
+                                )
+                                .clicked()
+                            {
+                                reset_plate_clicked = true;
+                            }
+                        });
+                    }
+                });
+            });
+        if reset_plate_clicked {
+            app.clear_active_plate_overrides();
+        }
+    } else if plate_ov_count > 0 {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("Active plate has {plate_ov_count} override(s)."))
+                    .size(10.5)
+                    .color(p.accent),
+            );
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .small_button("Edit Plate")
+                    .on_hover_text(
+                        "Switch to Active Plate scope to inspect or edit plate overrides",
+                    )
+                    .clicked()
+                {
+                    app.set_settings_scope(SettingsScope::ActivePlate);
+                }
+            });
+        });
+    }
+
+    ui.add_space(6.0);
     draw_preset_card(app, ui, p);
     ui.add_space(8.0);
 
@@ -356,11 +453,16 @@ pub fn draw_sidebar_overlay(
     }
 }
 
-fn preset_section_tooltip(diff: &ConfigDiffReport, section: ConfigSection) -> String {
-    let mut lines = vec![format!(
-        "Modified {} settings vs active preset:",
-        section.label()
-    )];
+fn preset_section_tooltip(
+    diff: &ConfigDiffReport,
+    section: ConfigSection,
+    is_plate_scope: bool,
+) -> String {
+    let mut lines = vec![if is_plate_scope {
+        format!("Overridden {} settings on active plate:", section.label())
+    } else {
+        format!("Modified {} settings vs active preset:", section.label())
+    }];
     for e in diff.entries.iter().filter(|e| e.section == section) {
         lines.push(format!(
             "• {}: {} → {}",
@@ -373,6 +475,7 @@ fn preset_section_tooltip(diff: &ConfigDiffReport, section: ConfigSection) -> St
 fn draw_preset_row_diff_controls(
     diff: &ConfigDiffReport,
     section: ConfigSection,
+    is_plate_scope: bool,
     ui: &mut egui::Ui,
     p: &ThemePalette,
     toggle_list: &mut bool,
@@ -382,36 +485,43 @@ fn draw_preset_row_diff_controls(
     if count == 0 {
         return;
     }
+    let highlight = if is_plate_scope { p.accent } else { p.warning };
+    let reset_tip = if is_plate_scope {
+        format!("Reset {} field overrides on active plate", section.label())
+    } else {
+        format!("Reset {} settings to active preset", section.label())
+    };
     let reset_resp = ui
         .add(
-            egui::Button::new(RichText::new("↺").size(11.0).color(p.warning))
+            egui::Button::new(RichText::new("↺").size(11.0).color(highlight))
                 .frame(false)
                 .min_size(vec2(16.0, 18.0)),
         )
-        .on_hover_text(format!(
-            "Reset {} settings to active preset",
-            section.label()
-        ));
+        .on_hover_text(reset_tip);
     if reset_resp.clicked() {
         *revert_section = Some(section);
     }
     let count_text = format!("+{count}");
     let pill = ui
         .add(
-            egui::Button::new(RichText::new(count_text).size(10.5).color(p.warning))
+            egui::Button::new(RichText::new(count_text).size(10.5).color(highlight))
                 .fill(p.accent_muted)
-                .stroke(Stroke::new(1.0, p.warning))
+                .stroke(Stroke::new(1.0, highlight))
                 .corner_radius(CornerRadius::same(8))
                 .min_size(vec2(22.0, 18.0)),
         )
-        .on_hover_text(preset_section_tooltip(diff, section));
+        .on_hover_text(preset_section_tooltip(diff, section, is_plate_scope));
     if pill.clicked() {
         *toggle_list = true;
     }
 }
 
 fn draw_preset_card(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) {
+    let is_plate_scope = app.settings_scope == SettingsScope::ActivePlate;
+    let highlight = if is_plate_scope { p.accent } else { p.warning };
     let mut apply_requested = false;
+    let mut plate_filament_action: Option<Option<String>> = None;
+    let mut plate_process_action: Option<Option<String>> = None;
     let mut toggle_diff_list = false;
     let mut revert_section: Option<ConfigSection> = None;
     let mut revert_field: Option<String> = None;
@@ -458,10 +568,14 @@ fn draw_preset_card(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette
     card(ui, p, None, |ui| {
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("PRESETS")
-                    .size(10.5)
-                    .strong()
-                    .color(p.text_muted),
+                RichText::new(if is_plate_scope {
+                    "PLATE PRESETS"
+                } else {
+                    "PRESETS"
+                })
+                .size(10.5)
+                .strong()
+                .color(p.text_muted),
             );
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -520,18 +634,25 @@ fn draw_preset_card(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette
                 });
 
                 if total_changed > 0 {
-                    let mod_lbl = format!("{total_changed} modified");
+                    let mod_lbl = if is_plate_scope {
+                        format!("{total_changed} field(s)")
+                    } else {
+                        format!("{total_changed} modified")
+                    };
+                    let mod_tip = if is_plate_scope {
+                        "Click to show/hide per-plate field overrides"
+                    } else {
+                        "Click to show/hide settings modified relative to active presets"
+                    };
                     let mod_resp = ui
                         .add(
-                            egui::Button::new(RichText::new(mod_lbl).size(10.5).color(p.warning))
+                            egui::Button::new(RichText::new(mod_lbl).size(10.5).color(highlight))
                                 .fill(p.accent_muted)
-                                .stroke(Stroke::new(1.0, p.warning))
+                                .stroke(Stroke::new(1.0, highlight))
                                 .corner_radius(CornerRadius::same(9))
                                 .min_size(vec2(0.0, 18.0)),
                         )
-                        .on_hover_text(
-                            "Click to show/hide settings modified relative to active presets",
-                        );
+                        .on_hover_text(mod_tip);
                     if mod_resp.clicked() {
                         toggle_diff_list = true;
                     }
@@ -551,158 +672,307 @@ fn draw_preset_card(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette
 
         let base_combo_w = (ui.available_width() - 80.0).clamp(110.0, 210.0);
 
-        setting_row(ui, p, "Printer", |ui| {
-            let m_count = app.preset_diff.count_for(ConfigSection::Machine);
-            let w = if m_count > 0 {
-                (base_combo_w - 50.0).clamp(80.0, 170.0)
-            } else {
-                base_combo_w
-            };
-            draw_preset_row_diff_controls(
-                &app.preset_diff,
-                ConfigSection::Machine,
-                ui,
-                p,
-                &mut toggle_diff_list,
-                &mut revert_section,
-            );
-            let m_text = app
-                .selected_machine_profile
-                .as_deref()
-                .unwrap_or("(Default)");
-            egui::ComboBox::from_id_salt("prof_machine")
-                .width(w)
-                .truncate()
-                .selected_text(m_text)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(app.selected_machine_profile.is_none(), "(Default)")
-                        .clicked()
-                    {
-                        app.selected_machine_profile = None;
-                        apply_requested = true;
-                    }
-                    for item in &machines {
-                        let sel =
-                            app.selected_machine_profile.as_deref() == Some(item.name.as_str());
-                        let label = if app
-                            .session
-                            .profiles
-                            .is_builtin(ProfileKind::Machine, &item.name)
-                        {
-                            item.name.clone()
-                        } else {
-                            format!("{} [user]", item.name)
-                        };
-                        if ui.selectable_label(sel, label).clicked() {
-                            app.selected_machine_profile = Some(item.name.clone());
-                            apply_requested = true;
-                        }
-                    }
-                });
-        });
+        if is_plate_scope {
+            setting_row(ui, p, "Printer", |ui| {
+                let m_text = app
+                    .selected_machine_profile
+                    .as_deref()
+                    .unwrap_or("(Default)");
+                ui.add_enabled_ui(false, |ui| {
+                    egui::ComboBox::from_id_salt("plate_prof_machine")
+                        .width((base_combo_w - 64.0).clamp(76.0, 150.0))
+                        .truncate()
+                        .selected_text(m_text)
+                        .show_ui(ui, |_| {});
+                })
+                .response
+                .on_hover_text("Printer configuration is project-wide");
+                ui.label(RichText::new("Project-wide").size(10.0).color(p.text_muted))
+                    .on_hover_text("Switch to Project scope to change the printer preset");
+            });
 
-        setting_row(ui, p, "Filament", |ui| {
-            let f_count = app.preset_diff.count_for(ConfigSection::Filament);
-            let w = if f_count > 0 {
-                (base_combo_w - 50.0).clamp(80.0, 170.0)
-            } else {
-                base_combo_w
-            };
-            draw_preset_row_diff_controls(
-                &app.preset_diff,
-                ConfigSection::Filament,
-                ui,
-                p,
-                &mut toggle_diff_list,
-                &mut revert_section,
-            );
-            let f_text = app
-                .selected_filament_profile
-                .as_deref()
-                .unwrap_or("(Default)");
-            egui::ComboBox::from_id_salt("prof_filament")
-                .width(w)
-                .truncate()
-                .selected_text(f_text)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(app.selected_filament_profile.is_none(), "(Default)")
+            let plate_fil = app.plate_overrides_state.filament_profile.clone();
+            setting_row(ui, p, "Filament", |ui| {
+                let f_count = app.preset_diff.count_for(ConfigSection::Filament);
+                let has_preset_ov = plate_fil.is_some();
+                let reserved =
+                    if f_count > 0 { 50.0 } else { 0.0 } + if has_preset_ov { 20.0 } else { 0.0 };
+                let w = (base_combo_w - reserved).clamp(74.0, 180.0);
+                if has_preset_ov
+                    && ui
+                        .add(
+                            egui::Button::new(RichText::new("↺").size(11.0).color(p.accent))
+                                .frame(false)
+                                .min_size(vec2(16.0, 18.0)),
+                        )
+                        .on_hover_text(
+                            "Clear plate filament preset override (inherit from project)",
+                        )
                         .clicked()
-                    {
-                        app.selected_filament_profile = None;
-                        apply_requested = true;
-                    }
-                    for item in &filaments {
-                        let sel =
-                            app.selected_filament_profile.as_deref() == Some(item.name.as_str());
-                        let label = if app
-                            .session
-                            .profiles
-                            .is_builtin(ProfileKind::Filament, &item.name)
-                        {
-                            item.name.clone()
-                        } else {
-                            format!("{} [user]", item.name)
+                {
+                    plate_filament_action = Some(None);
+                }
+                draw_preset_row_diff_controls(
+                    &app.preset_diff,
+                    ConfigSection::Filament,
+                    true,
+                    ui,
+                    p,
+                    &mut toggle_diff_list,
+                    &mut revert_section,
+                );
+                let f_text = plate_fil.as_deref().unwrap_or("(Inherit from Project)");
+                egui::ComboBox::from_id_salt("plate_prof_filament")
+                    .width(w)
+                    .truncate()
+                    .selected_text(f_text)
+                    .show_ui(ui, |ui| {
+                        let inherit_lbl = match &app.selected_filament_profile {
+                            Some(proj) => format!("(Inherit from Project: {proj})"),
+                            None => "(Inherit from Project)".to_owned(),
                         };
-                        if ui.selectable_label(sel, label).clicked() {
-                            app.selected_filament_profile = Some(item.name.clone());
-                            apply_requested = true;
+                        if ui
+                            .selectable_label(plate_fil.is_none(), inherit_lbl)
+                            .clicked()
+                        {
+                            plate_filament_action = Some(None);
                         }
-                    }
-                });
-        });
+                        for item in &filaments {
+                            let sel = plate_fil.as_deref() == Some(item.name.as_str());
+                            let label = if app
+                                .session
+                                .profiles
+                                .is_builtin(ProfileKind::Filament, &item.name)
+                            {
+                                item.name.clone()
+                            } else {
+                                format!("{} [user]", item.name)
+                            };
+                            if ui.selectable_label(sel, label).clicked() {
+                                plate_filament_action = Some(Some(item.name.clone()));
+                            }
+                        }
+                    });
+            });
 
-        setting_row(ui, p, "Process", |ui| {
-            let p_count = app.preset_diff.count_for(ConfigSection::Process);
-            let w = if p_count > 0 {
-                (base_combo_w - 50.0).clamp(80.0, 170.0)
-            } else {
-                base_combo_w
-            };
-            draw_preset_row_diff_controls(
-                &app.preset_diff,
-                ConfigSection::Process,
-                ui,
-                p,
-                &mut toggle_diff_list,
-                &mut revert_section,
-            );
-            let p_text = app
-                .selected_process_profile
-                .as_deref()
-                .unwrap_or("(Default)");
-            egui::ComboBox::from_id_salt("prof_process")
-                .width(w)
-                .truncate()
-                .selected_text(p_text)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(app.selected_process_profile.is_none(), "(Default)")
+            let plate_proc = app.plate_overrides_state.process_profile.clone();
+            setting_row(ui, p, "Process", |ui| {
+                let p_count = app.preset_diff.count_for(ConfigSection::Process);
+                let has_preset_ov = plate_proc.is_some();
+                let reserved =
+                    if p_count > 0 { 50.0 } else { 0.0 } + if has_preset_ov { 20.0 } else { 0.0 };
+                let w = (base_combo_w - reserved).clamp(74.0, 180.0);
+                if has_preset_ov
+                    && ui
+                        .add(
+                            egui::Button::new(RichText::new("↺").size(11.0).color(p.accent))
+                                .frame(false)
+                                .min_size(vec2(16.0, 18.0)),
+                        )
+                        .on_hover_text("Clear plate process preset override (inherit from project)")
                         .clicked()
-                    {
-                        app.selected_process_profile = None;
-                        apply_requested = true;
-                    }
-                    for item in &processes {
-                        let sel =
-                            app.selected_process_profile.as_deref() == Some(item.name.as_str());
-                        let label = if app
-                            .session
-                            .profiles
-                            .is_builtin(ProfileKind::Process, &item.name)
-                        {
-                            item.name.clone()
-                        } else {
-                            format!("{} [user]", item.name)
+                {
+                    plate_process_action = Some(None);
+                }
+                draw_preset_row_diff_controls(
+                    &app.preset_diff,
+                    ConfigSection::Process,
+                    true,
+                    ui,
+                    p,
+                    &mut toggle_diff_list,
+                    &mut revert_section,
+                );
+                let p_text = plate_proc.as_deref().unwrap_or("(Inherit from Project)");
+                egui::ComboBox::from_id_salt("plate_prof_process")
+                    .width(w)
+                    .truncate()
+                    .selected_text(p_text)
+                    .show_ui(ui, |ui| {
+                        let inherit_lbl = match &app.selected_process_profile {
+                            Some(proj) => format!("(Inherit from Project: {proj})"),
+                            None => "(Inherit from Project)".to_owned(),
                         };
-                        if ui.selectable_label(sel, label).clicked() {
-                            app.selected_process_profile = Some(item.name.clone());
+                        if ui
+                            .selectable_label(plate_proc.is_none(), inherit_lbl)
+                            .clicked()
+                        {
+                            plate_process_action = Some(None);
+                        }
+                        for item in &processes {
+                            let sel = plate_proc.as_deref() == Some(item.name.as_str());
+                            let label = if app
+                                .session
+                                .profiles
+                                .is_builtin(ProfileKind::Process, &item.name)
+                            {
+                                item.name.clone()
+                            } else {
+                                format!("{} [user]", item.name)
+                            };
+                            if ui.selectable_label(sel, label).clicked() {
+                                plate_process_action = Some(Some(item.name.clone()));
+                            }
+                        }
+                    });
+            });
+        } else {
+            setting_row(ui, p, "Printer", |ui| {
+                let m_count = app.preset_diff.count_for(ConfigSection::Machine);
+                let w = if m_count > 0 {
+                    (base_combo_w - 50.0).clamp(80.0, 170.0)
+                } else {
+                    base_combo_w
+                };
+                draw_preset_row_diff_controls(
+                    &app.preset_diff,
+                    ConfigSection::Machine,
+                    false,
+                    ui,
+                    p,
+                    &mut toggle_diff_list,
+                    &mut revert_section,
+                );
+                let m_text = app
+                    .selected_machine_profile
+                    .as_deref()
+                    .unwrap_or("(Default)");
+                egui::ComboBox::from_id_salt("prof_machine")
+                    .width(w)
+                    .truncate()
+                    .selected_text(m_text)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(app.selected_machine_profile.is_none(), "(Default)")
+                            .clicked()
+                        {
+                            app.selected_machine_profile = None;
                             apply_requested = true;
                         }
-                    }
-                });
-        });
+                        for item in &machines {
+                            let sel =
+                                app.selected_machine_profile.as_deref() == Some(item.name.as_str());
+                            let label = if app
+                                .session
+                                .profiles
+                                .is_builtin(ProfileKind::Machine, &item.name)
+                            {
+                                item.name.clone()
+                            } else {
+                                format!("{} [user]", item.name)
+                            };
+                            if ui.selectable_label(sel, label).clicked() {
+                                app.selected_machine_profile = Some(item.name.clone());
+                                apply_requested = true;
+                            }
+                        }
+                    });
+            });
+
+            setting_row(ui, p, "Filament", |ui| {
+                let f_count = app.preset_diff.count_for(ConfigSection::Filament);
+                let w = if f_count > 0 {
+                    (base_combo_w - 50.0).clamp(80.0, 170.0)
+                } else {
+                    base_combo_w
+                };
+                draw_preset_row_diff_controls(
+                    &app.preset_diff,
+                    ConfigSection::Filament,
+                    false,
+                    ui,
+                    p,
+                    &mut toggle_diff_list,
+                    &mut revert_section,
+                );
+                let f_text = app
+                    .selected_filament_profile
+                    .as_deref()
+                    .unwrap_or("(Default)");
+                egui::ComboBox::from_id_salt("prof_filament")
+                    .width(w)
+                    .truncate()
+                    .selected_text(f_text)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(app.selected_filament_profile.is_none(), "(Default)")
+                            .clicked()
+                        {
+                            app.selected_filament_profile = None;
+                            apply_requested = true;
+                        }
+                        for item in &filaments {
+                            let sel = app.selected_filament_profile.as_deref()
+                                == Some(item.name.as_str());
+                            let label = if app
+                                .session
+                                .profiles
+                                .is_builtin(ProfileKind::Filament, &item.name)
+                            {
+                                item.name.clone()
+                            } else {
+                                format!("{} [user]", item.name)
+                            };
+                            if ui.selectable_label(sel, label).clicked() {
+                                app.selected_filament_profile = Some(item.name.clone());
+                                apply_requested = true;
+                            }
+                        }
+                    });
+            });
+
+            setting_row(ui, p, "Process", |ui| {
+                let p_count = app.preset_diff.count_for(ConfigSection::Process);
+                let w = if p_count > 0 {
+                    (base_combo_w - 50.0).clamp(80.0, 170.0)
+                } else {
+                    base_combo_w
+                };
+                draw_preset_row_diff_controls(
+                    &app.preset_diff,
+                    ConfigSection::Process,
+                    false,
+                    ui,
+                    p,
+                    &mut toggle_diff_list,
+                    &mut revert_section,
+                );
+                let p_text = app
+                    .selected_process_profile
+                    .as_deref()
+                    .unwrap_or("(Default)");
+                egui::ComboBox::from_id_salt("prof_process")
+                    .width(w)
+                    .truncate()
+                    .selected_text(p_text)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(app.selected_process_profile.is_none(), "(Default)")
+                            .clicked()
+                        {
+                            app.selected_process_profile = None;
+                            apply_requested = true;
+                        }
+                        for item in &processes {
+                            let sel =
+                                app.selected_process_profile.as_deref() == Some(item.name.as_str());
+                            let label = if app
+                                .session
+                                .profiles
+                                .is_builtin(ProfileKind::Process, &item.name)
+                            {
+                                item.name.clone()
+                            } else {
+                                format!("{} [user]", item.name)
+                            };
+                            if ui.selectable_label(sel, label).clicked() {
+                                app.selected_process_profile = Some(item.name.clone());
+                                apply_requested = true;
+                            }
+                        }
+                    });
+            });
+        }
 
         if app.show_preset_diff_list && total_changed > 0 {
             ui.add_space(4.0);
@@ -710,13 +980,22 @@ fn draw_preset_card(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("MODIFIED FROM PRESETS")
-                        .size(10.0)
-                        .strong()
-                        .color(p.warning),
+                    RichText::new(if is_plate_scope {
+                        "OVERRIDDEN ON PLATE"
+                    } else {
+                        "MODIFIED FROM PRESETS"
+                    })
+                    .size(10.0)
+                    .strong()
+                    .color(highlight),
                 );
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if secondary_button(ui, p, None, "Reset All").clicked() {
+                    let reset_lbl = if is_plate_scope {
+                        "Reset Fields"
+                    } else {
+                        "Reset All"
+                    };
+                    if secondary_button(ui, p, None, reset_lbl).clicked() {
                         revert_all = true;
                     }
                 });
@@ -746,7 +1025,7 @@ fn draw_preset_card(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new("↺").size(10.5).color(p.warning),
+                                            RichText::new("↺").size(10.5).color(highlight),
                                         )
                                         .frame(false)
                                         .min_size(vec2(16.0, 16.0)),
@@ -761,12 +1040,12 @@ fn draw_preset_card(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette
                         for entry in app.preset_diff.entries.iter().filter(|e| e.section == sec) {
                             ui.horizontal(|ui| {
                                 ui.add_space(6.0);
-                                ui.label(RichText::new(&entry.label).size(10.5).color(p.warning));
+                                ui.label(RichText::new(&entry.label).size(10.5).color(highlight));
                                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                     if ui
                                         .add(
                                             egui::Button::new(
-                                                RichText::new("↺").size(10.5).color(p.warning),
+                                                RichText::new("↺").size(10.5).color(highlight),
                                             )
                                             .frame(false)
                                             .min_size(vec2(16.0, 16.0)),
@@ -798,14 +1077,18 @@ fn draw_preset_card(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette
     if toggle_diff_list {
         app.show_preset_diff_list = !app.show_preset_diff_list;
     }
-    if apply_requested {
+    if let Some(fil_opt) = plate_filament_action {
+        app.set_plate_filament_profile(fil_opt.as_deref());
+    } else if let Some(proc_opt) = plate_process_action {
+        app.set_plate_process_profile(proc_opt.as_deref());
+    } else if apply_requested {
         app.apply_selected_profiles();
     } else if revert_all {
-        app.revert_all_to_presets();
+        app.revert_all();
     } else if let Some(sec) = revert_section {
-        app.revert_section_to_preset(sec);
+        app.revert_section(sec);
     } else if let Some(path) = revert_field {
-        app.revert_setting_to_preset(&path);
+        app.revert_setting(&path);
     }
 }
 
@@ -882,10 +1165,15 @@ fn draw_settings_area(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalet
                         fg,
                     );
                     if has_diff {
+                        let dot_col = if app.settings_scope == SettingsScope::ActivePlate {
+                            p.accent
+                        } else {
+                            p.warning
+                        };
                         ui.painter().circle_filled(
                             pos2(pill_rect.right() - 8.0, pill_rect.center().y),
                             2.5,
-                            p.warning,
+                            dot_col,
                         );
                     }
                 }
@@ -906,7 +1194,7 @@ fn draw_settings_area(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalet
                 .color(p.text_muted),
         );
         ui.add_space(4.0);
-        let support_style = app.session.config.process.support.style;
+        let support_style = app.active_scope_config().process.support.style;
         let matched =
             render_settings_cards_for(app, ui, p, |meta| meta.matches(&needle, support_style));
         if matched == 0 {
@@ -999,11 +1287,41 @@ fn draw_plate_tab(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) 
                                     if plate.sliced {
                                         badge(ui, p.accent_muted, p.success, "sliced");
                                     }
+                                    if plate.has_overrides {
+                                        let ov_tip = crate::plate_override_tooltip(plate);
+                                        let ov_bg = if plate.active {
+                                            p.bg_panel
+                                        } else {
+                                            p.accent_muted
+                                        };
+                                        let ov_lbl = format!("{} ov", plate.override_count);
+                                        let ov_resp = ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(ov_lbl)
+                                                        .size(10.0)
+                                                        .color(p.warning),
+                                                )
+                                                .fill(ov_bg)
+                                                .stroke(Stroke::new(1.0, p.warning))
+                                                .corner_radius(CornerRadius::same(8))
+                                                .min_size(vec2(0.0, 16.0)),
+                                            )
+                                            .on_hover_text(ov_tip);
+                                        if ov_resp.clicked() && !plate.active {
+                                            select_plate_idx = Some(plate.index);
+                                        }
+                                    }
                                 });
                             });
                         })
                         .response
                         .interact(egui::Sense::click());
+                    let row_resp = if plate.has_overrides {
+                        row_resp.on_hover_text(crate::plate_override_tooltip(plate))
+                    } else {
+                        row_resp
+                    };
                     if row_resp.clicked() && !plate.active {
                         select_plate_idx = Some(plate.index);
                     }
@@ -1317,8 +1635,8 @@ fn draw_plate_tab(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) 
             let mut rot = item.transform.rotation_deg;
             let [mut uni_scale, _, _] = item.transform.scale;
             let mut xf_changed = false;
-            let bw = app.session.config.machine.bed_width_mm;
-            let bd = app.session.config.machine.bed_depth_mm;
+            let bw = app.active_scope_config().machine.bed_width_mm;
+            let bd = app.active_scope_config().machine.bed_depth_mm;
 
             xf_changed |= xy_row(
                 ui,
@@ -1381,12 +1699,11 @@ fn draw_plate_tab(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) 
             let mut ov = ov_cur.clone();
             let mut changed = false;
             let max_dim = app
-                .session
-                .config
+                .active_scope_config()
                 .machine
                 .bed_width_mm
-                .max(app.session.config.machine.bed_depth_mm)
-                .max(app.session.config.machine.bed_height_mm);
+                .max(app.active_scope_config().machine.bed_depth_mm)
+                .max(app.active_scope_config().machine.bed_height_mm);
 
             setting_row(ui, p, "Role", |ui| {
                 egui::ComboBox::from_id_salt("mod_role_combo")
@@ -1462,51 +1779,87 @@ fn draw_plate_tab(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) 
 
     // 4. Print Sequence Section
     ui.add_space(6.0);
+    let seq_is_by_obj = app.active_scope_config().process.print_sequence == PrintSequence::ByObject;
     inspector_section(
         ui,
         p,
         "sec_print_sequence",
         "Print Sequence",
         None,
-        app.session.config.process.print_sequence == PrintSequence::ByObject,
+        seq_is_by_obj,
         |ui| {
-            let proc_cfg = &mut app.session.config.process;
-            setting_row(ui, p, "Print sequence", |ui| {
-                egui::ComboBox::from_id_salt("print_sequence_combo")
-                    .selected_text(proc_cfg.print_sequence.label())
-                    .show_ui(ui, |ui| {
-                        for seq in PrintSequence::ALL {
-                            ui.selectable_value(&mut proc_cfg.print_sequence, seq, seq.label());
-                        }
-                    });
-            });
-            if proc_cfg.print_sequence == PrintSequence::ByObject {
-                setting_row(ui, p, "Clearance radius", |ui| {
-                    unit_drag(
-                        ui,
-                        &mut proc_cfg.extruder_clearance_radius_mm,
-                        5.0..=150.0,
-                        0.5,
-                        "mm",
-                    );
-                });
-                setting_row(ui, p, "Clearance height", |ui| {
-                    unit_drag(
-                        ui,
-                        &mut proc_cfg.extruder_clearance_height_mm,
-                        1.0..=250.0,
-                        0.5,
-                        "mm",
-                    );
-                });
+            diff_row(
+                app,
+                ui,
+                p,
+                "Print sequence",
+                "process.print_sequence",
+                |ui, cfg| {
+                    egui::ComboBox::from_id_salt("print_sequence_combo")
+                        .selected_text(cfg.process.print_sequence.label())
+                        .show_ui(ui, |ui| {
+                            for seq in PrintSequence::ALL {
+                                ui.selectable_value(
+                                    &mut cfg.process.print_sequence,
+                                    seq,
+                                    seq.label(),
+                                );
+                            }
+                        });
+                },
+            );
+            if app.active_scope_config().process.print_sequence == PrintSequence::ByObject {
+                diff_row(
+                    app,
+                    ui,
+                    p,
+                    "Clearance radius",
+                    "process.extruder_clearance_radius_mm",
+                    |ui, cfg| {
+                        unit_drag(
+                            ui,
+                            &mut cfg.process.extruder_clearance_radius_mm,
+                            5.0..=150.0,
+                            0.5,
+                            "mm",
+                        );
+                    },
+                );
+                diff_row(
+                    app,
+                    ui,
+                    p,
+                    "Clearance height",
+                    "process.extruder_clearance_height_mm",
+                    |ui, cfg| {
+                        unit_drag(
+                            ui,
+                            &mut cfg.process.extruder_clearance_height_mm,
+                            1.0..=250.0,
+                            0.5,
+                            "mm",
+                        );
+                    },
+                );
             }
         },
     );
 
     // 5. Height Ranges Section
     ui.add_space(6.0);
-    let hr_count = app.session.config.process.height_ranges.len();
+    let hr_count = app.active_scope_config().process.height_ranges.len();
     let hr_badge = (hr_count > 0).then(|| hr_count.to_string());
+    let mut revert_height_ranges = false;
+    let mut hr_working = app.active_scope_config().clone();
+    let hr_before = hr_working.clone();
+    let hr_hint = app
+        .diff_hint_for("process.height_ranges")
+        .map(str::to_owned);
+    let hr_highlight = if app.settings_scope == SettingsScope::ActivePlate {
+        p.accent
+    } else {
+        p.warning
+    };
     inspector_section(
         ui,
         p,
@@ -1515,8 +1868,8 @@ fn draw_plate_tab(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) 
         hr_badge.as_deref(),
         hr_count > 0,
         |ui| {
-            let max_nozzle_h = (app.session.config.machine.nozzle_diameter_mm * 1.25).max(0.04);
-            let proc_cfg = &mut app.session.config.process;
+            let max_nozzle_h = (hr_working.machine.nozzle_diameter_mm * 1.25).max(0.04);
+            let proc_cfg = &mut hr_working.process;
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("Override layer height by Z range")
@@ -1536,6 +1889,20 @@ fn draw_plate_tab(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) 
                             layer_height_mm: Some(proc_cfg.layer_height_mm),
                             overrides: ModifierOverrides::default(),
                         });
+                    }
+                    if let Some(hint) = &hr_hint
+                        && ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("↺").size(11.0).color(hr_highlight),
+                                )
+                                .frame(false)
+                                .min_size(vec2(16.0, 18.0)),
+                            )
+                            .on_hover_text(format!("Revert Z bands (baseline: {hint})"))
+                            .clicked()
+                    {
+                        revert_height_ranges = true;
                     }
                 });
             });
@@ -1594,11 +1961,25 @@ fn draw_plate_tab(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) 
             }
         },
     );
+    if revert_height_ranges {
+        app.revert_setting("process.height_ranges");
+    } else if hr_working != hr_before {
+        app.apply_scope_config_edit(&hr_before, &hr_working);
+    }
 
     // 6. Pause / Color Change / Custom Z Events Section
     ui.add_space(6.0);
-    let ze_count = app.session.config.process.z_events.len();
+    let ze_count = app.active_scope_config().process.z_events.len();
     let ze_badge = (ze_count > 0).then(|| ze_count.to_string());
+    let mut revert_z_events = false;
+    let mut ze_working = app.active_scope_config().clone();
+    let ze_before = ze_working.clone();
+    let ze_hint = app.diff_hint_for("process.z_events").map(str::to_owned);
+    let ze_highlight = if app.settings_scope == SettingsScope::ActivePlate {
+        p.accent
+    } else {
+        p.warning
+    };
     inspector_section(
         ui,
         p,
@@ -1607,8 +1988,8 @@ fn draw_plate_tab(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) 
         ze_badge.as_deref(),
         ze_count > 0,
         |ui| {
-            let max_bed_z = app.session.config.machine.bed_height_mm;
-            let proc_cfg = &mut app.session.config.process;
+            let max_bed_z = ze_working.machine.bed_height_mm;
+            let proc_cfg = &mut ze_working.process;
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("Insert M601/PAUSE, M600, or custom G-code at Z")
@@ -1629,6 +2010,20 @@ fn draw_plate_tab(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) 
                             message: None,
                             custom_gcode: None,
                         });
+                    }
+                    if let Some(hint) = &ze_hint
+                        && ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("↺").size(11.0).color(ze_highlight),
+                                )
+                                .frame(false)
+                                .min_size(vec2(16.0, 18.0)),
+                            )
+                            .on_hover_text(format!("Revert Z events (baseline: {hint})"))
+                            .clicked()
+                    {
+                        revert_z_events = true;
                     }
                 });
             });
@@ -1697,6 +2092,11 @@ fn draw_plate_tab(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) 
             }
         },
     );
+    if revert_z_events {
+        app.revert_setting("process.z_events");
+    } else if ze_working != ze_before {
+        app.apply_scope_config_edit(&ze_before, &ze_working);
+    }
 
     // 5. Mesh Summary Card
     if let Some(insp) = app.session.plate_inspection.clone() {
@@ -1815,16 +2215,14 @@ fn draw_plate_tab(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) 
         let mesh_needs_repair = insp.needs_repair;
         let layout_has_issues = app.session.plate_layout.has_issues;
         let can_arrange = app.session.objects.len() > 1;
-        let support_enabled = app.session.config.process.support.enabled;
-        let has_outer_adhesion = app.session.config.process.raft_layers > 0
-            || matches!(
-                app.session.config.process.effective_brim_type(),
-                BrimType::MouseEars
-            )
+        let eff_cfg = &app.plate_effective_config;
+        let support_enabled = eff_cfg.process.support.enabled;
+        let has_outer_adhesion = eff_cfg.process.raft_layers > 0
+            || matches!(eff_cfg.process.effective_brim_type(), BrimType::MouseEars)
             || (matches!(
-                app.session.config.process.effective_brim_type(),
+                eff_cfg.process.effective_brim_type(),
                 BrimType::OuterOnly | BrimType::OuterAndInner
-            ) && app.session.config.process.brim_width_mm >= 5.0);
+            ) && eff_cfg.process.brim_width_mm >= 5.0);
 
         let show_dfm_open = app.printability_report.is_some();
         inspector_section(
@@ -2133,7 +2531,7 @@ fn render_settings_cards_for(
     let mut rendered = 0usize;
     for meta in SETTINGS_CARDS {
         if meta.requires_tree_support
-            && app.session.config.process.support.style != SupportStyle::Tree
+            && app.active_scope_config().process.support.style != SupportStyle::Tree
         {
             continue;
         }
@@ -2159,8 +2557,28 @@ fn diff_row(
     path: &str,
     control: impl FnOnce(&mut egui::Ui, &mut PrintConfig),
 ) {
+    let is_plate_scope = app.settings_scope == SettingsScope::ActivePlate;
+    let is_machine_path = path.starts_with("machine.");
     let hint = app.diff_hint_for(path).map(str::to_owned);
-    if setting_row_diff(ui, p, label, hint.as_deref(), |ui| {
+    if is_plate_scope {
+        let mut working_cfg = app.active_scope_config().clone();
+        let before_cfg = working_cfg.clone();
+        if is_machine_path {
+            setting_row(ui, p, label, |ui| {
+                ui.add_enabled_ui(false, |ui| {
+                    control(ui, &mut working_cfg);
+                })
+                .response
+                .on_hover_text("Project-wide machine setting (switch to Project scope to edit)");
+            });
+        } else if setting_row_diff_scoped(ui, p, label, hint.as_deref(), true, |ui| {
+            control(ui, &mut working_cfg);
+        }) {
+            app.revert_setting(path);
+        } else if working_cfg != before_cfg {
+            app.apply_plate_config_diff(&before_cfg, &working_cfg);
+        }
+    } else if setting_row_diff_scoped(ui, p, label, hint.as_deref(), false, |ui| {
         control(ui, &mut app.session.config);
     }) {
         app.revert_setting_to_preset(path);
@@ -2239,7 +2657,7 @@ fn sec_quality_layer_shells(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &Them
 }
 
 fn sec_quality_adaptive(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) {
-    let max_nozzle_h = (app.session.config.machine.nozzle_diameter_mm * 1.25).max(0.04);
+    let max_nozzle_h = (app.active_scope_config().machine.nozzle_diameter_mm * 1.25).max(0.04);
     diff_row(
         app,
         ui,
@@ -2423,7 +2841,7 @@ fn sec_quality_walls_seam(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemeP
         },
     );
 
-    if app.session.config.process.wall_generator == WallGenerator::Arachne {
+    if app.active_scope_config().process.wall_generator == WallGenerator::Arachne {
         diff_row(
             app,
             ui,
@@ -2682,7 +3100,7 @@ fn sec_strength_walls_solid(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &Them
             toggle_switch(ui, p, &mut cfg.process.gap_fill_enabled);
         },
     );
-    if app.session.config.process.gap_fill_enabled {
+    if app.active_scope_config().process.gap_fill_enabled {
         diff_row(
             app,
             ui,
@@ -2833,7 +3251,7 @@ fn sec_strength_sparse_infill(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &Th
 }
 
 fn sec_strength_bed_adhesion(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) {
-    let eff_brim = app.session.config.process.effective_brim_type();
+    let eff_brim = app.active_scope_config().process.effective_brim_type();
 
     diff_row(app, ui, p, "Brim type", "process.brim_type", |ui, cfg| {
         egui::ComboBox::from_id_salt("adhesion_brim_type")
@@ -2860,7 +3278,7 @@ fn sec_strength_bed_adhesion(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &The
             });
     });
 
-    match app.session.config.process.effective_brim_type() {
+    match app.active_scope_config().process.effective_brim_type() {
         BrimType::NoBrim => {}
         BrimType::OuterOnly | BrimType::InnerOnly | BrimType::OuterAndInner => {
             diff_row(
@@ -2942,8 +3360,8 @@ fn sec_strength_bed_adhesion(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &The
         }
     }
 
-    if app.session.config.process.raft_layers > 0
-        && app.session.config.process.effective_brim_type() != BrimType::NoBrim
+    if app.active_scope_config().process.raft_layers > 0
+        && app.active_scope_config().process.effective_brim_type() != BrimType::NoBrim
     {
         ui.label(
             RichText::new("Brim is bypassed while Raft is active.")
@@ -2999,7 +3417,7 @@ fn sec_strength_bed_adhesion(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &The
             unit_drag(ui, &mut cfg.process.skirt_loops, 0..=20, 0.25, "");
         },
     );
-    if app.session.config.process.effective_skirt_loops() > 0 {
+    if app.active_scope_config().process.effective_skirt_loops() > 0 {
         diff_row(
             app,
             ui,
@@ -3016,7 +3434,7 @@ fn sec_strength_bed_adhesion(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &The
                 );
             },
         );
-        if app.session.config.process.draft_shield != DraftShieldMode::Enabled {
+        if app.active_scope_config().process.draft_shield != DraftShieldMode::Enabled {
             diff_row(
                 app,
                 ui,
@@ -3040,7 +3458,7 @@ fn sec_strength_bed_adhesion(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &The
             unit_drag(ui, &mut cfg.process.raft_layers, 0..=10, 0.25, "");
         },
     );
-    if app.session.config.process.raft_layers > 0 {
+    if app.active_scope_config().process.raft_layers > 0 {
         diff_row(
             app,
             ui,
@@ -3170,7 +3588,12 @@ fn sec_speed_print(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette)
             );
         },
     );
-    if app.session.config.process.small_perimeter_threshold_mm > 0.0 {
+    if app
+        .active_scope_config()
+        .process
+        .small_perimeter_threshold_mm
+        > 0.0
+    {
         diff_row(
             app,
             ui,
@@ -3411,7 +3834,7 @@ fn sec_speed_cooling_flow(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemeP
             toggle_switch(ui, p, &mut cfg.process.outer_wall_speed_smoothing);
         },
     );
-    if app.session.config.process.outer_wall_speed_smoothing {
+    if app.active_scope_config().process.outer_wall_speed_smoothing {
         diff_row(
             app,
             ui,
@@ -3892,6 +4315,24 @@ fn filament_opt_drag_row(
 
 fn draw_machine_tab(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) {
     let mut bed_changed = false;
+    let is_plate_scope = app.settings_scope == SettingsScope::ActivePlate;
+    if is_plate_scope {
+        egui::Frame::NONE
+            .fill(p.bg_card)
+            .stroke(Stroke::new(1.0, p.border_subtle))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Printer hardware & machine retraction are project-wide. Filament & Travel process settings below override the active plate.",
+                    )
+                    .size(11.0)
+                    .color(p.text_muted),
+                );
+            });
+        ui.add_space(6.0);
+    }
 
     inspector_section(
         ui,
@@ -4247,7 +4688,7 @@ fn draw_machine_tab(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette
                     toggle_switch(ui, p, &mut cfg.process.reduce_infill_retraction);
                 },
             );
-            if app.session.config.process.reduce_infill_retraction {
+            if app.active_scope_config().process.reduce_infill_retraction {
                 diff_row(
                     app,
                     ui,
@@ -4319,21 +4760,23 @@ fn draw_machine_tab(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette
             );
             let m = &mut app.session.config.machine;
             let mut start_buf = m.start_gcode.clone().unwrap_or_default();
-            if ui
-                .add(
-                    egui::TextEdit::multiline(&mut start_buf)
-                        .desired_rows(4)
-                        .desired_width(f32::INFINITY)
-                        .code_editor(),
-                )
-                .changed()
-            {
-                m.start_gcode = if start_buf.trim().is_empty() {
-                    None
-                } else {
-                    Some(start_buf)
-                };
-            }
+            ui.add_enabled_ui(!is_plate_scope, |ui| {
+                if ui
+                    .add(
+                        egui::TextEdit::multiline(&mut start_buf)
+                            .desired_rows(4)
+                            .desired_width(f32::INFINITY)
+                            .code_editor(),
+                    )
+                    .changed()
+                {
+                    m.start_gcode = if start_buf.trim().is_empty() {
+                        None
+                    } else {
+                        Some(start_buf)
+                    };
+                }
+            });
 
             ui.add_space(6.0);
             diff_row(
@@ -4346,21 +4789,23 @@ fn draw_machine_tab(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette
             );
             let m = &mut app.session.config.machine;
             let mut end_buf = m.end_gcode.clone().unwrap_or_default();
-            if ui
-                .add(
-                    egui::TextEdit::multiline(&mut end_buf)
-                        .desired_rows(4)
-                        .desired_width(f32::INFINITY)
-                        .code_editor(),
-                )
-                .changed()
-            {
-                m.end_gcode = if end_buf.trim().is_empty() {
-                    None
-                } else {
-                    Some(end_buf)
-                };
-            }
+            ui.add_enabled_ui(!is_plate_scope, |ui| {
+                if ui
+                    .add(
+                        egui::TextEdit::multiline(&mut end_buf)
+                            .desired_rows(4)
+                            .desired_width(f32::INFINITY)
+                            .code_editor(),
+                    )
+                    .changed()
+                {
+                    m.end_gcode = if end_buf.trim().is_empty() {
+                        None
+                    } else {
+                        Some(end_buf)
+                    };
+                }
+            });
         },
     );
 
