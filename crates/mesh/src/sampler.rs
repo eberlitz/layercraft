@@ -1,5 +1,7 @@
 //! Grid-accelerated top-surface sampling and nozzle clearance cone queries.
 
+use std::collections::HashSet;
+
 use layercraft_geom::{Aabb3, Point3, Triangle, TriangleMesh};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -50,16 +52,19 @@ pub struct MeshTopSurfaceSampler {
     nx: usize,
     ny: usize,
     upward_tris: Vec<UpwardTri>,
-    upward_cells: Vec<Vec<usize>>,
+    upward_offsets: Vec<usize>,
+    upward_indices: Vec<usize>,
     all_tris: Vec<AllTri>,
-    all_cells: Vec<Vec<usize>>,
+    all_offsets: Vec<usize>,
+    all_indices: Vec<usize>,
+    all_cell_max_z: Vec<f64>,
 }
 
 impl MeshTopSurfaceSampler {
     /// Build a spatial sampler over all finite, non-degenerate triangles of `mesh`.
     pub fn new(mesh: &TriangleMesh) -> Self {
         let mut upward_tris = Vec::new();
-        let mut all_tris = Vec::new();
+        let mut all_tris = Vec::with_capacity(mesh.triangles.len());
         let mut min_x = f64::INFINITY;
         let mut min_y = f64::INFINITY;
         let mut min_z = f64::INFINITY;
@@ -132,9 +137,12 @@ impl MeshTopSurfaceSampler {
                 nx: 0,
                 ny: 0,
                 upward_tris,
-                upward_cells: Vec::new(),
+                upward_offsets: Vec::new(),
+                upward_indices: Vec::new(),
                 all_tris,
-                all_cells: Vec::new(),
+                all_offsets: Vec::new(),
+                all_indices: Vec::new(),
+                all_cell_max_z: Vec::new(),
             };
         }
 
@@ -144,39 +152,50 @@ impl MeshTopSurfaceSampler {
         });
         let span_x = (max_x - min_x).max(1.0);
         let span_y = (max_y - min_y).max(1.0);
-        let max_dim = 64usize;
+        let max_dim = 128usize;
         let cell_size = (span_x / (max_dim as f64))
             .max(span_y / (max_dim as f64))
-            .max(1.5);
+            .max(0.5);
         let nx = ((span_x / cell_size).ceil() as usize).clamp(1, max_dim);
         let ny = ((span_y / cell_size).ceil() as usize).clamp(1, max_dim);
         let total_cells = nx.saturating_mul(ny);
 
-        let mut upward_cells = vec![Vec::new(); total_cells];
-        for (idx, t) in upward_tris.iter().enumerate() {
-            let (gx0, gx1, gy0, gy1) = cell_range(
-                t.min_x, t.max_x, t.min_y, t.max_y, min_x, min_y, cell_size, nx, ny,
-            );
-            for gy in gy0..=gy1 {
-                for gx in gx0..=gx1 {
-                    if let Some(cell) = upward_cells.get_mut(gy * nx + gx) {
-                        cell.push(idx);
-                    }
-                }
-            }
-        }
+        let (upward_offsets, upward_indices) = build_csr_grid(
+            total_cells,
+            nx,
+            ny,
+            min_x,
+            min_y,
+            cell_size,
+            upward_tris
+                .iter()
+                .map(|t| (t.min_x, t.max_x, t.min_y, t.max_y)),
+        );
 
-        let mut all_cells = vec![Vec::new(); total_cells];
-        for (idx, t) in all_tris.iter().enumerate() {
-            let (gx0, gx1, gy0, gy1) = cell_range(
-                t.min_x, t.max_x, t.min_y, t.max_y, min_x, min_y, cell_size, nx, ny,
-            );
-            for gy in gy0..=gy1 {
-                for gx in gx0..=gx1 {
-                    if let Some(cell) = all_cells.get_mut(gy * nx + gx) {
-                        cell.push(idx);
+        let (all_offsets, all_indices) = build_csr_grid(
+            total_cells,
+            nx,
+            ny,
+            min_x,
+            min_y,
+            cell_size,
+            all_tris
+                .iter()
+                .map(|t| (t.min_x, t.max_x, t.min_y, t.max_y)),
+        );
+
+        let mut all_cell_max_z = vec![f64::NEG_INFINITY; total_cells];
+        for (cell_idx, max_slot) in all_cell_max_z.iter_mut().enumerate() {
+            let start = all_offsets.get(cell_idx).copied().unwrap_or(0);
+            let end = all_offsets.get(cell_idx + 1).copied().unwrap_or(start);
+            if let Some(slice) = all_indices.get(start..end) {
+                let mut mz = f64::NEG_INFINITY;
+                for &tri_idx in slice {
+                    if let Some(t) = all_tris.get(tri_idx) {
+                        mz = mz.max(t.max_z);
                     }
                 }
+                *max_slot = mz;
             }
         }
 
@@ -188,9 +207,12 @@ impl MeshTopSurfaceSampler {
             nx,
             ny,
             upward_tris,
-            upward_cells,
+            upward_offsets,
+            upward_indices,
             all_tris,
-            all_cells,
+            all_offsets,
+            all_indices,
+            all_cell_max_z,
         }
     }
 
@@ -217,7 +239,10 @@ impl MeshTopSurfaceSampler {
             .clamp(0, (self.nx - 1) as isize) as usize;
         let gy = (((y_mm - self.min_y) / self.cell_size).floor() as isize)
             .clamp(0, (self.ny - 1) as isize) as usize;
-        let cell = self.upward_cells.get(gy * self.nx + gx)?;
+        let cell_idx = gy * self.nx + gx;
+        let start = self.upward_offsets.get(cell_idx).copied()?;
+        let end = self.upward_offsets.get(cell_idx + 1).copied()?;
+        let cell = self.upward_indices.get(start..end)?;
 
         let mut best: Option<TopSurfaceSample> = None;
         for &tri_idx in cell {
@@ -296,20 +321,51 @@ impl MeshTopSurfaceSampler {
             self.ny,
         );
 
-        let mut visited = vec![false; self.all_tris.len()];
+        let mut visited: Option<HashSet<usize>> = None;
         for gy in gy0..=gy1 {
+            let cy0 = self.min_y + (gy as f64) * self.cell_size;
+            let cy1 = cy0 + self.cell_size;
+            let dy_cell = if y_mm < cy0 {
+                cy0 - y_mm
+            } else if y_mm > cy1 {
+                y_mm - cy1
+            } else {
+                0.0
+            };
             for gx in gx0..=gx1 {
-                let Some(cell) = self.all_cells.get(gy * self.nx + gx) else {
+                let cell_idx = gy * self.nx + gx;
+                let cell_mz = self
+                    .all_cell_max_z
+                    .get(cell_idx)
+                    .copied()
+                    .unwrap_or(f64::NEG_INFINITY);
+                if cell_mz <= z_mm + eps {
+                    continue;
+                }
+                let cx0 = self.min_x + (gx as f64) * self.cell_size;
+                let cx1 = cx0 + self.cell_size;
+                let dx_cell = if x_mm < cx0 {
+                    cx0 - x_mm
+                } else if x_mm > cx1 {
+                    x_mm - cx1
+                } else {
+                    0.0
+                };
+                let cell_r_max = cone_radius_at_dz(cell_mz - z_mm, tip_clear, tan_tip, tan_shroud);
+                if dx_cell.hypot(dy_cell) > cell_r_max + 1e-4 {
+                    continue;
+                }
+
+                let start = self.all_offsets.get(cell_idx).copied().unwrap_or(0);
+                let end = self.all_offsets.get(cell_idx + 1).copied().unwrap_or(start);
+                let Some(cell) = self.all_indices.get(start..end) else {
                     continue;
                 };
+                let seen_set = visited.get_or_insert_with(HashSet::new);
                 for &tri_idx in cell {
-                    let Some(seen) = visited.get_mut(tri_idx) else {
-                        continue;
-                    };
-                    if *seen {
+                    if !seen_set.insert(tri_idx) {
                         continue;
                     }
-                    *seen = true;
 
                     let Some(tri) = self.all_tris.get(tri_idx) else {
                         continue;
@@ -343,6 +399,63 @@ impl MeshTopSurfaceSampler {
         }
         true
     }
+}
+
+fn build_csr_grid<I>(
+    total_cells: usize,
+    nx: usize,
+    ny: usize,
+    min_x: f64,
+    min_y: f64,
+    cell_size: f64,
+    boxes: I,
+) -> (Vec<usize>, Vec<usize>)
+where
+    I: Iterator<Item = (f64, f64, f64, f64)> + Clone,
+{
+    let mut counts = vec![0usize; total_cells];
+    for (tmin_x, tmax_x, tmin_y, tmax_y) in boxes.clone() {
+        let (gx0, gx1, gy0, gy1) = cell_range(
+            tmin_x, tmax_x, tmin_y, tmax_y, min_x, min_y, cell_size, nx, ny,
+        );
+        for gy in gy0..=gy1 {
+            for gx in gx0..=gx1 {
+                if let Some(c) = counts.get_mut(gy * nx + gx) {
+                    *c += 1;
+                }
+            }
+        }
+    }
+
+    let mut offsets = Vec::with_capacity(total_cells + 1);
+    let mut running = 0usize;
+    offsets.push(0);
+    for &c in &counts {
+        running = running.saturating_add(c);
+        offsets.push(running);
+    }
+
+    let mut cursors = offsets.get(..total_cells).unwrap_or(&[]).to_vec();
+    let mut indices = vec![0usize; running];
+    for (tri_idx, (tmin_x, tmax_x, tmin_y, tmax_y)) in boxes.enumerate() {
+        let (gx0, gx1, gy0, gy1) = cell_range(
+            tmin_x, tmax_x, tmin_y, tmax_y, min_x, min_y, cell_size, nx, ny,
+        );
+        for gy in gy0..=gy1 {
+            for gx in gx0..=gx1 {
+                let cell_idx = gy * nx + gx;
+                if let Some(pos) = cursors.get_mut(cell_idx) {
+                    let write_at = *pos;
+                    *pos += 1;
+                    if let Some(slot) = indices.get_mut(write_at) {
+                        *slot = tri_idx;
+                    }
+                }
+            }
+        }
+    }
+
+    (offsets, indices)
 }
 
 fn cone_radius_at_dz(dz: f64, tip_clear: f64, tan_tip: f64, tan_shroud: f64) -> f64 {

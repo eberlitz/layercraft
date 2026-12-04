@@ -575,14 +575,19 @@ pub fn emit_gcode(plate: &SlicedPlate, config: &PrintConfig) -> Result<GcodeOutp
             true
         } else if retracted && config.machine.z_hop_mm > 0.0 {
             let hop_z = layer.z_top_mm + config.machine.z_hop_mm;
-            writeln!(out, "G0 Z{hop_z:.3} F{zhop_f:.0}").map_err(|_| GcodeError::FormatError)?;
-            total_time_s += estimate_trapezoid_move_time_s(
-                (hop_z - cur_z).abs(),
-                config.machine.z_hop_speed_mm_s,
-                DEFAULT_Z_ACCEL_MM_S2,
-            );
-            cur_z = hop_z;
-            true
+            if is_non_planar_layer && hop_z <= cur_z + 1e-4 {
+                false
+            } else {
+                writeln!(out, "G0 Z{hop_z:.3} F{zhop_f:.0}")
+                    .map_err(|_| GcodeError::FormatError)?;
+                total_time_s += estimate_trapezoid_move_time_s(
+                    (hop_z - cur_z).abs(),
+                    config.machine.z_hop_speed_mm_s,
+                    DEFAULT_Z_ACCEL_MM_S2,
+                );
+                cur_z = hop_z;
+                true
+            }
         } else if is_non_planar_layer && layer.z_top_mm <= cur_z + 1e-4 {
             false
         } else {
@@ -7011,6 +7016,212 @@ G1 X51.000 Y60.000 Z4.500 E2.00000 F1800
         assert_eq!(
             emit_gcode(&hostile_plate, &PrintConfig::default()),
             Err(GcodeError::InvalidParameter("point_z_mm"))
+        );
+    }
+
+    #[test]
+    fn tall_terrain_z_banded_conformal_gcode_is_collision_free_and_fast() {
+        use layercraft_geom::{Point3, Triangle, TriangleMesh};
+        use layercraft_mesh::prepare_for_plate;
+        use layercraft_slice::slice_single_mesh;
+
+        let nx = 64usize;
+        let ny = 64usize;
+        let w = 80.0_f64;
+        let d = 80.0_f64;
+        let height_at = |x: f64, y: f64| -> f64 {
+            let z_roll = 8.8
+                + 1.9 * (TAU * x / 72.0).sin()
+                + 1.5 * (TAU * y / 72.0).cos()
+                + 0.5 * (TAU * (x - y) / 96.0).sin();
+            let r_peak = (x - 20.0).hypot(y - 60.0);
+            let peak_r = 19.5_f64;
+            let bump = if r_peak < peak_r {
+                let c = (0.5 * PI * r_peak / peak_r).cos();
+                8.829 * c * c
+            } else {
+                0.0
+            };
+            z_roll + bump
+        };
+        let grid_pt = |ix: usize, iy: usize| -> Point3 {
+            let x = w * (ix as f64) / (nx as f64);
+            let y = d * (iy as f64) / (ny as f64);
+            Point3::new(x, y, height_at(x, y))
+        };
+        let bot_pt = |ix: usize, iy: usize| -> Point3 {
+            let x = w * (ix as f64) / (nx as f64);
+            let y = d * (iy as f64) / (ny as f64);
+            Point3::new(x, y, 0.0)
+        };
+        let mut tris = Vec::with_capacity(nx * ny * 2 + 2 * (nx + ny) * 4);
+        for iy in 0..ny {
+            for ix in 0..nx {
+                let p00 = grid_pt(ix, iy);
+                let p10 = grid_pt(ix + 1, iy);
+                let p11 = grid_pt(ix + 1, iy + 1);
+                let p01 = grid_pt(ix, iy + 1);
+                tris.push(Triangle::new(p00, p10, p11));
+                tris.push(Triangle::new(p00, p11, p01));
+            }
+        }
+        for ix in 0..nx {
+            tris.push(Triangle::new(
+                bot_pt(ix, 0),
+                bot_pt(ix + 1, 0),
+                grid_pt(ix + 1, 0),
+            ));
+            tris.push(Triangle::new(
+                bot_pt(ix, 0),
+                grid_pt(ix + 1, 0),
+                grid_pt(ix, 0),
+            ));
+            tris.push(Triangle::new(
+                bot_pt(ix + 1, ny),
+                bot_pt(ix, ny),
+                grid_pt(ix, ny),
+            ));
+            tris.push(Triangle::new(
+                bot_pt(ix + 1, ny),
+                grid_pt(ix, ny),
+                grid_pt(ix + 1, ny),
+            ));
+        }
+        for iy in 0..ny {
+            tris.push(Triangle::new(
+                bot_pt(nx, iy),
+                bot_pt(nx, iy + 1),
+                grid_pt(nx, iy + 1),
+            ));
+            tris.push(Triangle::new(
+                bot_pt(nx, iy),
+                grid_pt(nx, iy + 1),
+                grid_pt(nx, iy),
+            ));
+            tris.push(Triangle::new(
+                bot_pt(0, iy + 1),
+                bot_pt(0, iy),
+                grid_pt(0, iy),
+            ));
+            tris.push(Triangle::new(
+                bot_pt(0, iy + 1),
+                grid_pt(0, iy),
+                grid_pt(0, iy + 1),
+            ));
+        }
+        let bc = Point3::new(0.5 * w, 0.5 * d, 0.0);
+        for ix in 0..nx {
+            tris.push(Triangle::new(bc, bot_pt(ix + 1, 0), bot_pt(ix, 0)));
+            tris.push(Triangle::new(bc, bot_pt(ix, ny), bot_pt(ix + 1, ny)));
+        }
+        for iy in 0..ny {
+            tris.push(Triangle::new(bc, bot_pt(nx, iy + 1), bot_pt(nx, iy)));
+            tris.push(Triangle::new(bc, bot_pt(0, iy), bot_pt(0, iy + 1)));
+        }
+        let raw_terrain = TriangleMesh::new(tris).unwrap();
+        assert!(raw_terrain.triangles.len() >= 8000);
+
+        let mut cfg = PrintConfig::default();
+        cfg.machine.flavor = GcodeFlavor::MarlinBuddy;
+        cfg.process.arc_fitting = true;
+        cfg.filament.max_volumetric_speed_mm3_s = 12.0;
+        cfg.non_planar.enabled = true;
+        cfg.non_planar.mode = layercraft_config::NonPlanarMode::ConformalTop;
+        cfg.non_planar.conformal_layers = 2;
+        cfg.non_planar.max_slope_deg = 15.0;
+        cfg.non_planar.nozzle_clearance_deg = 20.0;
+        cfg.non_planar.nozzle_tip_clearance_mm = 2.5;
+        cfg.non_planar.chord_length_mm = 0.6;
+
+        let prepared = prepare_for_plate(
+            &raw_terrain,
+            cfg.machine.bed_width_mm,
+            cfg.machine.bed_depth_mm,
+        )
+        .unwrap();
+
+        let t0 = std::time::Instant::now();
+        let plate = slice_single_mesh(&prepared, &cfg).unwrap();
+        let slice_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let out = emit_gcode(&plate, &cfg).unwrap();
+        let (rep, _) = evaluate_gcode_with_cone_params(
+            &out.gcode,
+            cfg.filament.diameter_mm,
+            cfg.machine.bed_width_mm,
+            cfg.machine.bed_depth_mm,
+            cfg.non_planar.nozzle_clearance_deg,
+            cfg.non_planar.nozzle_tip_clearance_mm,
+        )
+        .unwrap();
+
+        let mut interleaved_bands = 0usize;
+        let mut non_planar_layers = 0usize;
+        let mut prev_layer_np = false;
+        let mut cur_layer_np = false;
+        let mut saw_layer = false;
+        for line in out.gcode.lines() {
+            if line == ";LAYER_CHANGE" {
+                if saw_layer {
+                    if cur_layer_np {
+                        non_planar_layers += 1;
+                        if !prev_layer_np {
+                            interleaved_bands += 1;
+                        }
+                    }
+                    prev_layer_np = cur_layer_np;
+                }
+                saw_layer = true;
+                cur_layer_np = false;
+            } else if line == ";NONPLANAR_LAYER" {
+                cur_layer_np = true;
+            }
+        }
+        if saw_layer && cur_layer_np {
+            non_planar_layers += 1;
+            if !prev_layer_np {
+                interleaved_bands += 1;
+            }
+        }
+
+        assert!(
+            interleaved_bands >= 3,
+            "expected >= 3 interleaved conformal bands, got {interleaved_bands}"
+        );
+        assert!(rep.safety.is_clean(), "safety={:?}", rep.safety);
+        assert_eq!(rep.safety.z_regressions, 0);
+        assert_eq!(rep.nozzle_cone_collisions, 0);
+        assert!(
+            rep.non_planar_extrusion_segments > 5000,
+            "expected > 5000 non_planar_extrusion_segments, got {}",
+            rep.non_planar_extrusion_segments
+        );
+        assert!(
+            rep.max_non_planar_slope_deg <= 16.0,
+            "max_non_planar_slope_deg={} > 16.0",
+            rep.max_non_planar_slope_deg
+        );
+        assert!(
+            rep.max_volumetric_flow_mm3_s <= cfg.filament.max_volumetric_speed_mm3_s + 0.05,
+            "volumetric flow exceeded cap: {}",
+            rep.max_volumetric_flow_mm3_s
+        );
+        assert!(
+            (rep.total_filament_volume_mm3 - out.stats.filament_volume_mm3).abs() < 2.0,
+            "volume mismatch: eval={} vs emit={}",
+            rep.total_filament_volume_mm3,
+            out.stats.filament_volume_mm3
+        );
+        println!(
+            "TallTerrain(gcode): tris={}, bands={}, np_layers={}, total_layers={}, np_segs={}, max_slope={:.2}deg, z_reg={}, collisions={}, slice_time={slice_ms:.1}ms",
+            raw_terrain.triangles.len(),
+            interleaved_bands,
+            non_planar_layers,
+            rep.active_layer_count,
+            rep.non_planar_extrusion_segments,
+            rep.max_non_planar_slope_deg,
+            rep.safety.z_regressions,
+            rep.nozzle_cone_collisions,
         );
     }
 }

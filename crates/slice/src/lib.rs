@@ -472,19 +472,16 @@ pub fn slice_prepared_mesh_with_progress(
     }
     let mut layers =
         slice_raw_layers_internal(&raw_layers, config, modifiers, true, None, progress)?;
-    let conformal = non_planar::apply_conformal_top_to_object_layers(
+    let raft_z = config.process.raft_total_z_shift_mm();
+    let conformal_bands = non_planar::apply_conformal_top_to_object_layers(
         prepared,
         &mut layers,
         config,
         None,
-        config.process.raft_total_z_shift_mm(),
+        raft_z,
+        true,
     )?;
-    if !conformal.is_empty() {
-        layers.extend(conformal);
-        for (i, l) in layers.iter_mut().enumerate() {
-            l.index = i;
-        }
-    }
+    non_planar::interleave_conformal_bands(&mut layers, conformal_bands, raft_z);
     Ok(SlicedPlate {
         layers,
         objects: Vec::new(),
@@ -735,20 +732,24 @@ pub fn slice_plate_objects_with_progress(
                         path.object_id = Some(obj.id);
                     }
                 }
-                let mut conformal = non_planar::apply_conformal_top_to_object_layers(
+                let raft_z = obj_cfg.process.raft_total_z_shift_mm();
+                let mut conformal_bands = non_planar::apply_conformal_top_to_object_layers(
                     obj.prepared_mesh,
                     &mut layers,
                     &obj_cfg,
                     Some(obj.id),
-                    obj_cfg.process.raft_total_z_shift_mm(),
+                    raft_z,
+                    true,
                 )?;
-                for layer in &mut conformal {
-                    layer.object_id = Some(obj.id);
-                    for path in &mut layer.paths {
-                        path.object_id = Some(obj.id);
+                for band in &mut conformal_bands {
+                    for layer in &mut band.layers {
+                        layer.object_id = Some(obj.id);
+                        for path in &mut layer.paths {
+                            path.object_id = Some(obj.id);
+                        }
                     }
                 }
-                layers.extend(conformal);
+                non_planar::interleave_conformal_bands(&mut layers, conformal_bands, raft_z);
                 all_layers.extend(layers);
             }
             for (i, l) in all_layers.iter_mut().enumerate() {
@@ -853,7 +854,7 @@ pub fn slice_plate_objects_with_progress(
 
             let mut per_obj_layers: Vec<(u64, Vec<SlicedLayer>)> =
                 Vec::with_capacity(raw_per_obj.len());
-            let mut conformal_per_obj: Vec<Vec<SlicedLayer>> = Vec::new();
+            let mut conformal_per_obj: Vec<Vec<non_planar::ConformalBand>> = Vec::new();
             for (obj_id, obj_cfg, raw) in raw_per_obj {
                 if progress.is_some_and(SliceProgress::is_cancelled) {
                     return Err(SliceError::Cancelled);
@@ -873,6 +874,7 @@ pub fn slice_plate_objects_with_progress(
                         &obj_cfg,
                         Some(obj_id),
                         0.0,
+                        false,
                     )?;
                     if !conf.is_empty() {
                         conformal_per_obj.push(conf);
@@ -920,43 +922,82 @@ pub fn slice_plate_objects_with_progress(
 
             if !conformal_per_obj.is_empty() {
                 let raft_z = config.process.raft_total_z_shift_mm();
-                for obj_conf in &mut conformal_per_obj {
-                    non_planar::shift_conformal_layers_z(obj_conf, raft_z);
+                for obj_bands in &mut conformal_per_obj {
+                    non_planar::shift_conformal_bands_z(obj_bands, raft_z);
                 }
-                let max_conf = conformal_per_obj.iter().map(Vec::len).max().unwrap_or(0);
-                for k in 0..max_conf {
-                    let mut slice_regions = Vec::new();
-                    let mut layer_paths = Vec::new();
-                    let mut z_top_mm = 0.0_f64;
-                    let mut height_mm = config.process.layer_height_mm;
-                    for obj_conf in &conformal_per_obj {
-                        if let Some(cl) = obj_conf.get(k) {
-                            z_top_mm = z_top_mm.max(cl.z_top_mm);
-                            height_mm = cl.height_mm;
-                            slice_regions.extend(cl.slice_regions.iter().cloned());
-                            layer_paths.extend(cl.paths.iter().cloned());
+                let n_planar = combined_layers.len();
+                let mut per_planar_buckets: Vec<Vec<Vec<SlicedLayer>>> = vec![Vec::new(); n_planar];
+                let mut trailing_buckets: Vec<Vec<SlicedLayer>> = Vec::new();
+                for obj_bands in conformal_per_obj {
+                    for band in obj_bands {
+                        if band.layers.is_empty() {
+                            continue;
+                        }
+                        if let Some(p_idx) = non_planar::find_planar_insertion_idx(
+                            &combined_layers,
+                            band.z_band_hi_eff,
+                            raft_z,
+                        ) && let Some(bucket) = per_planar_buckets.get_mut(p_idx)
+                        {
+                            bucket.push(band.layers);
+                        } else {
+                            trailing_buckets.push(band.layers);
                         }
                     }
-                    if layer_paths.is_empty() {
-                        continue;
-                    }
-                    let idx = combined_layers.len();
-                    let (fan_percent, estimated_time_s) =
-                        apply_flow_and_cooling(idx, &mut layer_paths, config);
-                    combined_layers.push(SlicedLayer {
-                        index: idx,
-                        z_top_mm,
-                        height_mm,
-                        slice_regions,
-                        paths: layer_paths,
-                        fan_percent,
-                        estimated_time_s,
-                        object_id: None,
-                    });
                 }
-                for (i, l) in combined_layers.iter_mut().enumerate() {
+
+                let merge_bucket_layers =
+                    |groups: Vec<Vec<SlicedLayer>>, out: &mut Vec<SlicedLayer>| {
+                        let max_conf = groups.iter().map(Vec::len).max().unwrap_or(0);
+                        for k in 0..max_conf {
+                            let mut slice_regions = Vec::new();
+                            let mut layer_paths = Vec::new();
+                            let mut z_top_mm = 0.0_f64;
+                            let mut height_mm = config.process.layer_height_mm;
+                            for grp in &groups {
+                                if let Some(cl) = grp.get(k) {
+                                    z_top_mm = z_top_mm.max(cl.z_top_mm);
+                                    height_mm = cl.height_mm;
+                                    slice_regions.extend(cl.slice_regions.iter().cloned());
+                                    layer_paths.extend(cl.paths.iter().cloned());
+                                }
+                            }
+                            if layer_paths.is_empty() {
+                                continue;
+                            }
+                            let idx = out.len();
+                            let (fan_percent, estimated_time_s) =
+                                apply_flow_and_cooling(idx, &mut layer_paths, config);
+                            out.push(SlicedLayer {
+                                index: idx,
+                                z_top_mm,
+                                height_mm,
+                                slice_regions,
+                                paths: layer_paths,
+                                fan_percent,
+                                estimated_time_s,
+                                object_id: None,
+                            });
+                        }
+                    };
+
+                let planar = std::mem::take(&mut combined_layers);
+                let mut final_layers = Vec::with_capacity(planar.len() + 8);
+                for (p_idx, layer) in planar.into_iter().enumerate() {
+                    final_layers.push(layer);
+                    if let Some(groups) = per_planar_buckets.get_mut(p_idx)
+                        && !groups.is_empty()
+                    {
+                        merge_bucket_layers(std::mem::take(groups), &mut final_layers);
+                    }
+                }
+                if !trailing_buckets.is_empty() {
+                    merge_bucket_layers(trailing_buckets, &mut final_layers);
+                }
+                for (i, l) in final_layers.iter_mut().enumerate() {
                     l.index = i;
                 }
+                combined_layers = final_layers;
             }
 
             Ok(SlicedPlate {
