@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 
 use base64::Engine as _;
 use combing::CombingLayer;
+use heightfield::PrintedHeightfield;
 use layercraft_config::{
     GcodeFlavor, PrintConfig, PrintSequence, SeamPosition, ThumbnailFormat, ZEventAction, ZHopType,
 };
@@ -28,6 +29,7 @@ use thumbnail::{
 pub mod arc;
 pub mod bgcode;
 pub mod combing;
+mod heightfield;
 pub mod template;
 pub mod thumbnail;
 pub use arc::MotionCmd;
@@ -414,7 +416,12 @@ pub fn emit_gcode(plate: &SlicedPlate, config: &PrintConfig) -> Result<GcodeOutp
     let mut cur_seq_object_max_z = 0.0_f64;
     let mut transitioned_from_first_layer = false;
     let mut prev_layer_seams: Vec<(f64, f64)> = Vec::new();
-    let mut last_path_trail: Vec<(f64, f64)> = Vec::new();
+    let mut last_path_trail: Vec<(f64, f64, f64)> = Vec::new();
+    let mut heightfield = PrintedHeightfield::new(
+        config.machine.bed_width_mm,
+        config.machine.bed_depth_mm,
+        0.75,
+    );
 
     let mut sorted_z_events = config.process.z_events.clone();
     sorted_z_events.sort_by(|a, b| a.z_mm.total_cmp(&b.z_mm));
@@ -422,6 +429,7 @@ pub fn emit_gcode(plate: &SlicedPlate, config: &PrintConfig) -> Result<GcodeOutp
 
     for (layer_seq_idx, layer) in plate.layers.iter().enumerate() {
         last_path_trail.clear();
+        let is_non_planar_layer = layer.paths.iter().any(|p| p.has_non_planar_z());
         let mut cur_layer_seams: Vec<(f64, f64)> = Vec::new();
         let combing = config.process.avoid_crossing_perimeters.then(|| {
             CombingLayer::from_regions(&layer.slice_regions, config.process.outer_wall_width_mm)
@@ -473,6 +481,9 @@ pub fn emit_gcode(plate: &SlicedPlate, config: &PrintConfig) -> Result<GcodeOutp
         writeln!(out, ";LAYER_CHANGE").map_err(|_| GcodeError::FormatError)?;
         writeln!(out, ";Z:{:.3}", layer.z_top_mm).map_err(|_| GcodeError::FormatError)?;
         writeln!(out, ";HEIGHT:{:.3}", layer.height_mm).map_err(|_| GcodeError::FormatError)?;
+        if is_non_planar_layer {
+            writeln!(out, ";NONPLANAR_LAYER").map_err(|_| GcodeError::FormatError)?;
+        }
         if config.machine.relative_extrusion && layer_seq_idx > 0 {
             writeln!(out, "G92 E0").map_err(|_| GcodeError::FormatError)?;
         }
@@ -572,6 +583,8 @@ pub fn emit_gcode(plate: &SlicedPlate, config: &PrintConfig) -> Result<GcodeOutp
             );
             cur_z = hop_z;
             true
+        } else if is_non_planar_layer && layer.z_top_mm <= cur_z + 1e-4 {
+            false
         } else {
             writeln!(out, "G0 Z{:.3} F{zhop_f:.0}", layer.z_top_mm)
                 .map_err(|_| GcodeError::FormatError)?;
@@ -658,7 +671,9 @@ pub fn emit_gcode(plate: &SlicedPlate, config: &PrintConfig) -> Result<GcodeOutp
             out: &mut out,
             config,
             layer,
+            is_non_planar_layer,
             combing: combing.as_ref(),
+            heightfield: &mut heightfield,
             travel_f,
             retract_len,
             retract_f,
@@ -782,6 +797,7 @@ pub fn emit_gcode(plate: &SlicedPlate, config: &PrintConfig) -> Result<GcodeOutp
                     config,
                     &mut cur_x,
                     &mut cur_y,
+                    &mut cur_z,
                     &mut cur_e,
                     &last_path_trail,
                     prev_role,
@@ -815,6 +831,7 @@ pub fn emit_gcode(plate: &SlicedPlate, config: &PrintConfig) -> Result<GcodeOutp
             config,
             &mut cur_x,
             &mut cur_y,
+            &mut cur_z,
             &mut cur_e,
             &last_path_trail,
             prev_role,
@@ -1157,6 +1174,7 @@ const SPIRAL_Z_HOP_RADIUS_MM: f64 = 0.5;
 const SPIRAL_Z_HOP_SEGMENTS: usize = 8;
 const SLOPE_Z_HOP_MAX_LEN_MM: f64 = 4.0;
 const SLOPE_Z_HOP_MIN_FIRST_SEG_MM: f64 = 0.1;
+const TRAVEL_HEIGHTFIELD_CLEARANCE_MM: f64 = 0.4;
 
 fn is_internal_infill(role: ExtrusionRole) -> bool {
     matches!(
@@ -1419,6 +1437,7 @@ fn compute_scarf_plan(
         && layer_idx > 0
         && path.closed
         && path.role == ExtrusionRole::OuterWall
+        && !path.has_non_planar_z()
         && !is_varying_w
         && total_loop_len >= scarf.min_length_mm;
     if !use_scarf {
@@ -1558,7 +1577,9 @@ struct LayerEmitState<'a> {
     out: &'a mut String,
     config: &'a PrintConfig,
     layer: &'a SlicedLayer,
+    is_non_planar_layer: bool,
     combing: Option<&'a CombingLayer>,
+    heightfield: &'a mut PrintedHeightfield,
     travel_f: f64,
     retract_len: f64,
     retract_f: f64,
@@ -1583,8 +1604,20 @@ struct LayerEmitState<'a> {
     object_table: &'a HashMap<u64, (usize, String)>,
     cur_layer_seams: &'a mut Vec<(f64, f64)>,
     prev_layer_seams: &'a [(f64, f64)],
-    last_path_trail: &'a mut Vec<(f64, f64)>,
+    last_path_trail: &'a mut Vec<(f64, f64, f64)>,
     fil_area: f64,
+}
+
+fn expand_closed_scalar(vals: &[f64], expected_len: usize, closed: bool) -> Vec<f64> {
+    if vals.is_empty() || vals.len() != expected_len {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(vals.len() + usize::from(closed));
+    out.extend_from_slice(vals);
+    if closed && let Some(&first) = vals.first() {
+        out.push(first);
+    }
+    out
 }
 
 fn emit_single_layer_path(
@@ -1597,8 +1630,14 @@ fn emit_single_layer_path(
     }
     let config = st.config;
     let layer = st.layer;
+    let is_non_planar = path.has_non_planar_z();
 
-    let (ordered, ordered_widths) = orient_path_for_seam(
+    let OrientedPath3d {
+        points: ordered,
+        widths: ordered_widths,
+        zs: ordered_zs,
+        heights: ordered_heights,
+    } = orient_path_3d_for_seam(
         path,
         layer.index,
         path_idx,
@@ -1607,6 +1646,9 @@ fn emit_single_layer_path(
         st.prev_layer_seams,
         config,
     );
+    if is_non_planar && ordered_zs.iter().any(|z| !z.is_finite()) {
+        return Err(GcodeError::InvalidParameter("point_z_mm"));
+    }
     let Some(OrientedPtsMm {
         start_xy: (sx, sy),
         pts_mm,
@@ -1615,18 +1657,19 @@ fn emit_single_layer_path(
         return Ok(());
     };
 
-    let widths_mm = if !ordered_widths.is_empty() && ordered_widths.len() == ordered.len() {
-        let mut w = Vec::with_capacity(ordered_widths.len() + usize::from(path.closed));
-        w.extend_from_slice(&ordered_widths);
-        if path.closed
-            && let Some(&fw) = ordered_widths.first()
-        {
-            w.push(fw);
-        }
-        w
+    let widths_mm = expand_closed_scalar(&ordered_widths, ordered.len(), path.closed);
+    let zs_mm: Vec<f64> = if is_non_planar {
+        expand_closed_scalar(&ordered_zs, ordered.len(), path.closed)
+            .into_iter()
+            .map(round3)
+            .collect()
     } else {
         Vec::new()
     };
+    let heights_mm = expand_closed_scalar(&ordered_heights, ordered.len(), path.closed);
+    if heights_mm.iter().any(|h| !h.is_finite() || *h <= 0.0) {
+        return Err(GcodeError::InvalidParameter("point_heights_mm"));
+    }
 
     if !st.object_table.is_empty() && *st.current_object_id != path.object_id {
         if let Some(prev_id) = *st.current_object_id
@@ -1716,6 +1759,15 @@ fn emit_single_layer_path(
         (sx, sy),
     );
 
+    let start_z = if is_non_planar {
+        zs_mm.first().copied().unwrap_or(layer.z_top_mm)
+    } else {
+        layer.z_top_mm
+    };
+    let landing_z = scarf_plan
+        .as_ref()
+        .map_or(start_z, |(_, _, z_start)| *z_start);
+
     let mut travel_dist = (sx - *st.cur_x).hypot(sy - *st.cur_y);
     if !skip_infill_retract
         && *st.has_extruded
@@ -1728,6 +1780,7 @@ fn emit_single_layer_path(
             config,
             st.cur_x,
             st.cur_y,
+            st.cur_z,
             st.cur_e,
             st.last_path_trail,
             *st.prev_role,
@@ -1753,7 +1806,47 @@ fn emit_single_layer_path(
         None
     };
 
-    if *st.retracted && config.machine.z_hop_mm > 0.0 && !*st.z_hopped {
+    if travel_dist > 1e-4 {
+        let mut travel_pts = Vec::with_capacity(combing_waypoints.as_ref().map_or(0, Vec::len) + 2);
+        travel_pts.push((*st.cur_x, *st.cur_y));
+        if let Some(ref wps) = combing_waypoints {
+            for &(wx, wy) in wps {
+                travel_pts.push((round3(wx), round3(wy)));
+            }
+        }
+        travel_pts.push((sx, sy));
+
+        let max_obs_z = st.heightfield.max_z_along_polyline(&travel_pts, 0.35);
+        let z_min_end = (*st.cur_z).min(landing_z);
+        let heightfield_obstructed = max_obs_z.is_some_and(|mz| mz > z_min_end + 0.02);
+
+        if st.is_non_planar_layer || heightfield_obstructed {
+            let peak_z = max_obs_z.unwrap_or(z_min_end).max(*st.cur_z).max(landing_z);
+            let hop_extra = if *st.retracted {
+                config.machine.z_hop_mm.max(0.0)
+            } else {
+                0.0
+            };
+            let safe_travel_z = round3(
+                (peak_z + TRAVEL_HEIGHTFIELD_CLEARANCE_MM + hop_extra)
+                    .min(config.machine.bed_height_mm),
+            );
+            if safe_travel_z > *st.cur_z + 1e-4 {
+                writeln!(st.out, "G0 Z{safe_travel_z:.3} F{:.0}", st.zhop_f)
+                    .map_err(|_| GcodeError::FormatError)?;
+                *st.total_time_s += estimate_trapezoid_move_time_s(
+                    safe_travel_z - *st.cur_z,
+                    config.machine.z_hop_speed_mm_s,
+                    DEFAULT_Z_ACCEL_MM_S2,
+                );
+                *st.cur_z = safe_travel_z;
+                *st.z_hopped = true;
+            }
+        } else if *st.retracted && config.machine.z_hop_mm > 0.0 && !*st.z_hopped {
+            emit_z_hop_lift(st, sx, sy, combing_waypoints.as_deref())?;
+            travel_dist = (sx - *st.cur_x).hypot(sy - *st.cur_y);
+        }
+    } else if *st.retracted && config.machine.z_hop_mm > 0.0 && !*st.z_hopped {
         emit_z_hop_lift(st, sx, sy, combing_waypoints.as_deref())?;
         travel_dist = (sx - *st.cur_x).hypot(sy - *st.cur_y);
     }
@@ -1809,9 +1902,6 @@ fn emit_single_layer_path(
         }
     }
 
-    let landing_z = scarf_plan
-        .as_ref()
-        .map_or(layer.z_top_mm, |(_, _, z_start)| *z_start);
     let mut scarf_started = false;
     if *st.z_hopped || (*st.cur_z - landing_z).abs() > 1e-4 {
         if scarf_plan.is_some() {
@@ -1863,7 +1953,7 @@ fn emit_single_layer_path(
         .or_default();
 
     let mut path_trail = Vec::with_capacity(pts_mm.len() + 1);
-    path_trail.push((*st.cur_x, *st.cur_y));
+    path_trail.push((*st.cur_x, *st.cur_y, *st.cur_z));
 
     let role_accel = effective_role_accel_mm_s2(layer.index, path.role, config);
     let mut emitted_pts = Vec::with_capacity(pts_mm.len() + 4);
@@ -1874,12 +1964,14 @@ fn emit_single_layer_path(
         out: st.out,
         cur_x: st.cur_x,
         cur_y: st.cur_y,
+        cur_z: st.cur_z,
         cur_e: st.cur_e,
         total_e_mm: st.total_e_mm,
         total_time_s: st.total_time_s,
         has_extruded: st.has_extruded,
         f_entry,
         path_trail: &mut path_trail,
+        heightfield: st.heightfield,
         emitted_pts,
         emitted_speeds,
         accel_mm_s2: role_accel,
@@ -1901,15 +1993,15 @@ fn emit_single_layer_path(
         if !scarf_started {
             writeln!(emit_ctx.out, ";SCARF_START").map_err(|_| GcodeError::FormatError)?;
         }
-        if (*st.cur_z - z_start).abs() > 1e-4 {
+        if (*emit_ctx.cur_z - z_start).abs() > 1e-4 {
             writeln!(emit_ctx.out, "G0 Z{z_start:.3} F{:.0}", st.zhop_f)
                 .map_err(|_| GcodeError::FormatError)?;
             *emit_ctx.total_time_s += estimate_trapezoid_move_time_s(
-                (*st.cur_z - z_start).abs(),
+                (*emit_ctx.cur_z - z_start).abs(),
                 config.machine.z_hop_speed_mm_s,
                 DEFAULT_Z_ACCEL_MM_S2,
             );
-            *st.cur_z = z_start;
+            *emit_ctx.cur_z = z_start;
         }
 
         // Phase A: ascending Z & flow ramp over [0..L].
@@ -1934,7 +2026,7 @@ fn emit_single_layer_path(
             writeln!(emit_ctx.out, "G0 Z{:.3} F{:.0}", layer.z_top_mm, st.zhop_f)
                 .map_err(|_| GcodeError::FormatError)?;
         }
-        *st.cur_z = layer.z_top_mm;
+        *emit_ctx.cur_z = layer.z_top_mm;
 
         // Phase B: constant-Z body over [L..P].
         if sub.body_pts.len() >= 2 {
@@ -1964,7 +2056,11 @@ fn emit_single_layer_path(
     }
 
     if !scarf_done {
-        emit_ctx.emit_xy_sequence_variable(&pts_mm, &widths_mm, config)?;
+        if is_non_planar {
+            emit_ctx.emit_3d_sequence(&pts_mm, &zs_mm, &widths_mm, &heights_mm)?;
+        } else {
+            emit_ctx.emit_xy_sequence_variable(&pts_mm, &widths_mm, config)?;
+        }
     }
     emit_ctx.finish_kinematic_time();
 
@@ -1977,12 +2073,14 @@ struct PathEmitCtx<'a> {
     out: &'a mut String,
     cur_x: &'a mut f64,
     cur_y: &'a mut f64,
+    cur_z: &'a mut f64,
     cur_e: &'a mut f64,
     total_e_mm: &'a mut f64,
     total_time_s: &'a mut f64,
     has_extruded: &'a mut bool,
     f_entry: &'a mut FeatureStats,
-    path_trail: &'a mut Vec<(f64, f64)>,
+    path_trail: &'a mut Vec<(f64, f64, f64)>,
+    heightfield: &'a mut PrintedHeightfield,
     emitted_pts: Vec<(f64, f64)>,
     emitted_speeds: Vec<f64>,
     accel_mm_s2: f64,
@@ -2001,7 +2099,11 @@ struct PathEmitCtx<'a> {
 
 impl PathEmitCtx<'_> {
     fn compute_segment_feed(&self, width_mm: f64) -> (f64, f64) {
-        let area = bead_area_mm2(width_mm, self.height_mm) * self.base_flow;
+        self.compute_segment_feed_with_height(width_mm, self.height_mm)
+    }
+
+    fn compute_segment_feed_with_height(&self, width_mm: f64, height_mm: f64) -> (f64, f64) {
+        let area = bead_area_mm2(width_mm, height_mm) * self.base_flow;
         let eff_speed =
             if area > 1e-9 && self.max_vol_flow.is_finite() && self.max_vol_flow > 0.0 {
                 self.base_speed_mm_s.min(self.max_vol_flow / area)
@@ -2015,18 +2117,18 @@ impl PathEmitCtx<'_> {
 
     fn account_segment(&mut self, len_mm: f64, flow_mult: f64) -> f64 {
         let width_mm = self.width_mm;
-        let actual_speed = self.actual_speed;
-        self.account_segment_with_width(len_mm, width_mm, actual_speed, flow_mult)
+        let height_mm = self.height_mm;
+        self.account_segment_with_dims(len_mm, width_mm, height_mm, flow_mult)
     }
 
-    fn account_segment_with_width(
+    fn account_segment_with_dims(
         &mut self,
         len_mm: f64,
         width_mm: f64,
-        _speed_mm_s: f64,
+        height_mm: f64,
         flow_mult: f64,
     ) -> f64 {
-        let de = extrusion_delta_mm(len_mm, width_mm, self.height_mm, self.fil_diam)
+        let de = extrusion_delta_mm(len_mm, width_mm, height_mm, self.fil_diam)
             * self.base_flow
             * flow_mult;
         let vol = de * self.fil_area;
@@ -2074,30 +2176,126 @@ impl PathEmitCtx<'_> {
     ) -> Result<(), GcodeError> {
         let qx0 = round3(*self.cur_x);
         let qy0 = round3(*self.cur_y);
+        let qz0 = round3(*self.cur_z);
         let qx1 = round3(to.0);
         let qy1 = round3(to.1);
         let actual_len = (qx1 - qx0).hypot(qy1 - qy0);
         if actual_len <= 1e-6 && z_override.is_none() {
             return Ok(());
         }
-        let de = self.account_segment_with_width(actual_len, width_mm, speed_mm_s, flow_mult);
+        let de = self.account_segment_with_dims(actual_len, width_mm, self.height_mm, flow_mult);
         let e_val = next_e_val(self.relative_e, self.cur_e, de);
-        if let Some(z) = z_override {
+        let qz1 = if let Some(z) = z_override {
+            let rz = round3(z);
             writeln!(
                 self.out,
                 "G1 X{qx1:.3} Y{qy1:.3} Z{z:.3} E{e_val:.5} F{feed:.0}"
             )
             .map_err(|_| GcodeError::FormatError)?;
+            *self.cur_z = rz;
+            rz
+        } else {
+            writeln!(self.out, "G1 X{qx1:.3} Y{qy1:.3} E{e_val:.5} F{feed:.0}")
+                .map_err(|_| GcodeError::FormatError)?;
+            qz0
+        };
+        self.heightfield
+            .deposit_segment(qx0, qy0, qz0, qx1, qy1, qz1);
+        *self.cur_x = qx1;
+        *self.cur_y = qy1;
+        self.path_trail.push((qx1, qy1, qz1));
+        self.emitted_pts.push((qx1, qy1));
+        self.emitted_speeds.push(speed_mm_s);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_linear_3d(
+        &mut self,
+        to: (f64, f64),
+        to_z: f64,
+        width_mm: f64,
+        height_mm: f64,
+        feed: f64,
+        speed_mm_s: f64,
+        flow_mult: f64,
+    ) -> Result<(), GcodeError> {
+        let qx0 = round3(*self.cur_x);
+        let qy0 = round3(*self.cur_y);
+        let qz0 = round3(*self.cur_z);
+        let qx1 = round3(to.0);
+        let qy1 = round3(to.1);
+        let qz1 = round3(to_z);
+        let dx = qx1 - qx0;
+        let dy = qy1 - qy0;
+        let dz = qz1 - qz0;
+        let xy_len = dx.hypot(dy);
+        if xy_len <= 1e-6 && dz.abs() <= 1e-4 {
+            return Ok(());
+        }
+        let len_3d = (dx * dx + dy * dy + dz * dz).sqrt();
+        let de = self.account_segment_with_dims(len_3d, width_mm, height_mm, flow_mult);
+        let e_val = next_e_val(self.relative_e, self.cur_e, de);
+        if dz.abs() > 1e-4 {
+            writeln!(
+                self.out,
+                "G1 X{qx1:.3} Y{qy1:.3} Z{qz1:.3} E{e_val:.5} F{feed:.0}"
+            )
+            .map_err(|_| GcodeError::FormatError)?;
+            *self.cur_z = qz1;
         } else {
             writeln!(self.out, "G1 X{qx1:.3} Y{qy1:.3} E{e_val:.5} F{feed:.0}")
                 .map_err(|_| GcodeError::FormatError)?;
         }
+        self.heightfield
+            .deposit_segment(qx0, qy0, qz0, qx1, qy1, qz1);
         *self.cur_x = qx1;
         *self.cur_y = qy1;
-        let q_pt = (qx1, qy1);
-        self.path_trail.push(q_pt);
-        self.emitted_pts.push(q_pt);
+        self.path_trail.push((qx1, qy1, *self.cur_z));
+        self.emitted_pts.push((qx1, qy1));
         self.emitted_speeds.push(speed_mm_s);
+        Ok(())
+    }
+
+    fn emit_3d_sequence(
+        &mut self,
+        pts_mm: &[(f64, f64)],
+        zs_mm: &[f64],
+        widths_mm: &[f64],
+        heights_mm: &[f64],
+    ) -> Result<(), GcodeError> {
+        let has_w = widths_mm.len() == pts_mm.len();
+        let has_h = heights_mm.len() == pts_mm.len();
+        for i in 0..pts_mm.len().saturating_sub(1) {
+            let (Some(&a), Some(&b), Some(&z1)) =
+                (pts_mm.get(i), pts_mm.get(i + 1), zs_mm.get(i + 1))
+            else {
+                continue;
+            };
+            let z0 = zs_mm.get(i).copied().unwrap_or(z1);
+            let seg_len_3d = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2) + (z1 - z0).powi(2)).sqrt();
+            if seg_len_3d <= 1e-6 {
+                continue;
+            }
+            let seg_w = if has_w {
+                let (Some(&w0), Some(&w1)) = (widths_mm.get(i), widths_mm.get(i + 1)) else {
+                    continue;
+                };
+                0.5 * (w0 + w1)
+            } else {
+                self.width_mm
+            };
+            let seg_h = if has_h {
+                let (Some(&h0), Some(&h1)) = (heights_mm.get(i), heights_mm.get(i + 1)) else {
+                    continue;
+                };
+                0.5 * (h0 + h1)
+            } else {
+                self.height_mm
+            };
+            let (feed, spd) = self.compute_segment_feed_with_height(seg_w, seg_h);
+            self.emit_linear_3d(b, z1, seg_w, seg_h, feed, spd, 1.0)?;
+        }
         Ok(())
     }
 
@@ -2111,6 +2309,7 @@ impl PathEmitCtx<'_> {
         len_mm: f64,
     ) -> Result<(), GcodeError> {
         let from = (round3(*self.cur_x), round3(*self.cur_y));
+        let cur_z = round3(*self.cur_z);
         let qx1 = round3(to.0);
         let qy1 = round3(to.1);
         let i_off = center.0 - from.0;
@@ -2125,11 +2324,15 @@ impl PathEmitCtx<'_> {
         )
         .map_err(|_| GcodeError::FormatError)?;
         let samples = arc::sample_arc_points(from, center, radius, cw, sweep_rad, 0.25);
+        let mut prev_s = from;
         for &sp in &samples {
+            self.heightfield
+                .deposit_segment(prev_s.0, prev_s.1, cur_z, sp.0, sp.1, cur_z);
             self.emitted_pts.push(sp);
             self.emitted_speeds.push(self.actual_speed);
+            self.path_trail.push((sp.0, sp.1, cur_z));
+            prev_s = sp;
         }
-        self.path_trail.extend(samples);
         *self.cur_x = qx1;
         *self.cur_y = qy1;
         Ok(())
@@ -2359,7 +2562,10 @@ fn has_nonzero_segment(first_pt: Point2, rest: &[Point2]) -> bool {
     false
 }
 
-fn collect_wipe_segments(trail: &[(f64, f64)], max_dist_mm: f64) -> (Vec<(f64, f64, f64)>, f64) {
+fn collect_wipe_segments(
+    trail: &[(f64, f64, f64)],
+    max_dist_mm: f64,
+) -> (Vec<(f64, f64, f64, f64)>, f64) {
     let mut segs = Vec::new();
     if trail.len() < 2 || max_dist_mm <= 1e-6 {
         return (segs, 0.0);
@@ -2373,18 +2579,20 @@ fn collect_wipe_segments(trail: &[(f64, f64)], max_dist_mm: f64) -> (Vec<(f64, f
         };
         let dx = prev.0 - cur.0;
         let dy = prev.1 - cur.1;
+        let dz = prev.2 - cur.2;
         let len = dx.hypot(dy);
         if len > 1e-6 {
             if len <= remaining + 1e-6 {
                 let take = len.min(remaining);
-                segs.push((prev.0, prev.1, len));
+                segs.push((prev.0, prev.1, prev.2, len));
                 remaining -= take;
                 total_wiped += len;
             } else {
                 let frac = remaining / len;
                 let wx = cur.0 + dx * frac;
                 let wy = cur.1 + dy * frac;
-                segs.push((wx, wy, remaining));
+                let wz = cur.2 + dz * frac;
+                segs.push((wx, wy, wz, remaining));
                 total_wiped += remaining;
                 remaining = 0.0;
             }
@@ -2394,22 +2602,23 @@ fn collect_wipe_segments(trail: &[(f64, f64)], max_dist_mm: f64) -> (Vec<(f64, f
     (segs, total_wiped)
 }
 
-type WipePlan = (Vec<(f64, f64, f64)>, f64);
+type WipePlan = (Vec<(f64, f64, f64, f64)>, f64);
 
 fn build_inward_outer_wall_wipe(
-    start_xy: (f64, f64),
-    trail: &[(f64, f64)],
+    start_xyz: (f64, f64, f64),
+    trail: &[(f64, f64, f64)],
     wipe_dist: f64,
     outer_wall_width_mm: f64,
     wipe_regions: &[ExPolygon],
 ) -> Option<WipePlan> {
+    let start_xy = (start_xyz.0, start_xyz.1);
     let w = outer_wall_width_mm.max(0.2);
     let tuck_dist = (0.9 * w).clamp(0.25, 0.6);
     let probe_dist = (2.0 * w).clamp(0.6, 1.2);
     let (raw_segs, _) = collect_wipe_segments(trail, wipe_dist.max(0.5));
-    let (rx0, ry0) = raw_segs
-        .iter()
-        .find_map(|&(x, y, _)| ((x - start_xy.0).hypot(y - start_xy.1) > 1e-6).then_some((x, y)))?;
+    let (rx0, ry0) = raw_segs.iter().find_map(|&(x, y, _, _)| {
+        ((x - start_xy.0).hypot(y - start_xy.1) > 1e-6).then_some((x, y))
+    })?;
     let dx0 = rx0 - start_xy.0;
     let dy0 = ry0 - start_xy.1;
     let len0 = dx0.hypot(dy0);
@@ -2451,13 +2660,13 @@ fn build_inward_outer_wall_wipe(
     let q0 = (start_xy.0 + nx0 * tuck_dist, start_xy.1 + ny0 * tuck_dist);
 
     let mut out_segs = Vec::with_capacity(raw_segs.len() + 1);
-    out_segs.push((q0.0, q0.1, tuck_dist));
+    out_segs.push((q0.0, q0.1, start_xyz.2, tuck_dist));
     let mut total_wiped = tuck_dist;
     let mut rem_budget = (wipe_dist - tuck_dist).max(0.0);
     let mut prev_raw = start_xy;
     let mut prev_q = q0;
 
-    for &(rx, ry, _) in &raw_segs {
+    for &(rx, ry, rz, _) in &raw_segs {
         if rem_budget <= 1e-6 {
             break;
         }
@@ -2495,7 +2704,7 @@ fn build_inward_outer_wall_wipe(
         {
             break;
         }
-        out_segs.push((qx, qy, q_len));
+        out_segs.push((qx, qy, rz, q_len));
         total_wiped += q_len;
         rem_budget -= q_len;
         prev_q = (qx, qy);
@@ -2511,8 +2720,9 @@ fn perform_retract(
     config: &PrintConfig,
     cur_x: &mut f64,
     cur_y: &mut f64,
+    cur_z: &mut f64,
     cur_e: &mut f64,
-    trail: &[(f64, f64)],
+    trail: &[(f64, f64, f64)],
     prev_role: Option<ExtrusionRole>,
     wipe_regions: &[ExPolygon],
     retract_len: f64,
@@ -2528,7 +2738,7 @@ fn perform_retract(
         ) && !wipe_regions.is_empty()
         {
             build_inward_outer_wall_wipe(
-                (*cur_x, *cur_y),
+                (*cur_x, *cur_y, *cur_z),
                 trail,
                 wipe_dist,
                 config.process.outer_wall_width_mm,
@@ -2572,9 +2782,10 @@ fn perform_retract(
             let mut wipe_pts = Vec::with_capacity(wipe_segs.len() + 1);
             wipe_pts.push((*cur_x, *cur_y));
             let mut e_emitted = 0.0;
-            for (idx, &(wx_raw, wy_raw, seg_len)) in wipe_segs.iter().enumerate() {
+            for (idx, &(wx_raw, wy_raw, wz_raw, seg_len)) in wipe_segs.iter().enumerate() {
                 let wx = round3(wx_raw);
                 let wy = round3(wy_raw);
+                let wz = round3(wz_raw);
                 let step_mag = if idx + 1 == wipe_segs.len() {
                     wipe_e_total - e_emitted
                 } else {
@@ -2582,8 +2793,17 @@ fn perform_retract(
                 };
                 e_emitted += step_mag;
                 let e_val = next_e_val(config.machine.relative_extrusion, cur_e, -step_mag);
-                writeln!(out, "G1 X{wx:.3} Y{wy:.3} E{e_val:.5} F{wipe_f:.0}")
+                if (wz - *cur_z).abs() > 1e-4 {
+                    writeln!(
+                        out,
+                        "G1 X{wx:.3} Y{wy:.3} Z{wz:.3} E{e_val:.5} F{wipe_f:.0}"
+                    )
                     .map_err(|_| GcodeError::FormatError)?;
+                    *cur_z = wz;
+                } else {
+                    writeln!(out, "G1 X{wx:.3} Y{wy:.3} E{e_val:.5} F{wipe_f:.0}")
+                        .map_err(|_| GcodeError::FormatError)?;
+                }
                 *cur_x = wx;
                 *cur_y = wy;
                 *total_travel_mm += seg_len;
@@ -2639,49 +2859,77 @@ fn rotate_closed_slice<T: Copy>(items: &[T], start_idx: usize) -> Vec<T> {
     rotated
 }
 
-fn orient_path_nearest(path: &ExtrusionPath, cur_x: f64, cur_y: f64) -> (Vec<Point2>, Vec<f64>) {
+struct OrientedPath3d {
+    points: Vec<Point2>,
+    widths: Vec<f64>,
+    zs: Vec<f64>,
+    heights: Vec<f64>,
+}
+
+fn orient_path_3d_nearest(path: &ExtrusionPath, cur_x: f64, cur_y: f64) -> OrientedPath3d {
     let n = path.points.len();
     let var_w = path.has_variable_width();
+    let var_z = path.has_non_planar_z();
+    let var_h = !path.point_heights_mm.is_empty() && path.point_heights_mm.len() == n;
+    let clone_opt = |flag: bool, v: &[f64]| if flag { v.to_vec() } else { Vec::new() };
+
     if n <= 1 {
-        let ws = if var_w {
-            path.point_widths_mm.clone()
-        } else {
-            Vec::new()
+        return OrientedPath3d {
+            points: path.points.clone(),
+            widths: clone_opt(var_w, &path.point_widths_mm),
+            zs: clone_opt(var_z, &path.point_z_mm),
+            heights: clone_opt(var_h, &path.point_heights_mm),
         };
-        return (path.points.clone(), ws);
     }
     if path.closed {
         let best_idx = closest_vertex_index(&path.points, cur_x, cur_y);
-        let pts = rotate_closed_slice(&path.points, best_idx);
-        let ws = if var_w {
-            rotate_closed_slice(&path.point_widths_mm, best_idx)
-        } else {
-            Vec::new()
+        let rot_opt = |flag: bool, v: &[f64]| {
+            if flag {
+                rotate_closed_slice(v, best_idx)
+            } else {
+                Vec::new()
+            }
         };
-        (pts, ws)
+        OrientedPath3d {
+            points: rotate_closed_slice(&path.points, best_idx),
+            widths: rot_opt(var_w, &path.point_widths_mm),
+            zs: rot_opt(var_z, &path.point_z_mm),
+            heights: rot_opt(var_h, &path.point_heights_mm),
+        }
     } else {
         let (Some(first), Some(last)) = (path.points.first(), path.points.last()) else {
-            return (path.points.clone(), Vec::new());
+            return OrientedPath3d {
+                points: path.points.clone(),
+                widths: Vec::new(),
+                zs: Vec::new(),
+                heights: Vec::new(),
+            };
         };
         let (fx, fy) = first.to_mm();
         let (lx, ly) = last.to_mm();
         let df = (fx - cur_x).powi(2) + (fy - cur_y).powi(2);
         let dl = (lx - cur_x).powi(2) + (ly - cur_y).powi(2);
         if dl < df {
-            let pts = path.points.iter().rev().copied().collect();
-            let ws = if var_w {
-                path.point_widths_mm.iter().rev().copied().collect()
-            } else {
-                Vec::new()
+            let rev_opt = |flag: bool, v: &[f64]| {
+                if flag {
+                    v.iter().rev().copied().collect()
+                } else {
+                    Vec::new()
+                }
             };
-            (pts, ws)
+            OrientedPath3d {
+                points: path.points.iter().rev().copied().collect(),
+                widths: rev_opt(var_w, &path.point_widths_mm),
+                zs: rev_opt(var_z, &path.point_z_mm),
+                heights: rev_opt(var_h, &path.point_heights_mm),
+            }
         } else {
-            let ws = if var_w {
-                path.point_widths_mm.clone()
-            } else {
-                Vec::new()
-            };
-            (path.points.clone(), ws)
+            OrientedPath3d {
+                points: path.points.clone(),
+                widths: clone_opt(var_w, &path.point_widths_mm),
+                zs: clone_opt(var_z, &path.point_z_mm),
+                heights: clone_opt(var_h, &path.point_heights_mm),
+            }
         }
     }
 }
@@ -2907,8 +3155,7 @@ fn shift_closed_index_by_fraction(points: &[Point2], start_idx: usize, frac: f64
     (start_idx + best_step) % n
 }
 
-/// Rotate a closed wall path so index 0 sits at the configured seam vertex (matching G-code emission).
-pub fn orient_path_for_seam(
+fn orient_path_3d_for_seam(
     path: &ExtrusionPath,
     layer_idx: usize,
     path_idx: usize,
@@ -2916,26 +3163,32 @@ pub fn orient_path_for_seam(
     cur_y: f64,
     prev_layer_seams: &[(f64, f64)],
     config: &PrintConfig,
-) -> (Vec<Point2>, Vec<f64>) {
+) -> OrientedPath3d {
+    let n = path.points.len();
+    let var_w = path.has_variable_width();
+    let var_z = path.has_non_planar_z();
+    let var_h = !path.point_heights_mm.is_empty() && path.point_heights_mm.len() == n;
+    let clone_opt = |flag: bool, v: &[f64]| if flag { v.to_vec() } else { Vec::new() };
+
     if !path.closed
         && matches!(
             path.role,
             ExtrusionRole::OuterWall | ExtrusionRole::InnerWall | ExtrusionRole::OverhangWall
         )
     {
-        let ws = if path.has_variable_width() {
-            path.point_widths_mm.clone()
-        } else {
-            Vec::new()
+        return OrientedPath3d {
+            points: path.points.clone(),
+            widths: clone_opt(var_w, &path.point_widths_mm),
+            zs: clone_opt(var_z, &path.point_z_mm),
+            heights: clone_opt(var_h, &path.point_heights_mm),
         };
-        return (path.points.clone(), ws);
     }
     let is_wall = matches!(
         path.role,
         ExtrusionRole::OuterWall | ExtrusionRole::InnerWall
     );
-    if !path.closed || !is_wall || path.points.len() <= 1 {
-        return orient_path_nearest(path, cur_x, cur_y);
+    if !path.closed || !is_wall || n <= 1 {
+        return orient_path_3d_nearest(path, cur_x, cur_y);
     }
 
     let base_idx = match config.process.seam_position {
@@ -2948,21 +3201,47 @@ pub fn orient_path_for_seam(
         SeamPosition::Aligned => aligned_seam_index(&path.points, prev_layer_seams, config),
         SeamPosition::Random => random_seam_index(&path.points, layer_idx, path_idx),
     };
-    let start_idx = if config.process.scarf_seam.enabled
-        && path.role == ExtrusionRole::InnerWall
-        && path.points.len() >= 4
-    {
-        shift_closed_index_by_fraction(&path.points, base_idx, 0.5)
-    } else {
-        base_idx
+    let start_idx =
+        if config.process.scarf_seam.enabled && path.role == ExtrusionRole::InnerWall && n >= 4 {
+            shift_closed_index_by_fraction(&path.points, base_idx, 0.5)
+        } else {
+            base_idx
+        };
+    let rot_opt = |flag: bool, v: &[f64]| {
+        if flag {
+            rotate_closed_slice(v, start_idx)
+        } else {
+            Vec::new()
+        }
     };
-    let pts = rotate_closed_slice(&path.points, start_idx);
-    let ws = if path.has_variable_width() {
-        rotate_closed_slice(&path.point_widths_mm, start_idx)
-    } else {
-        Vec::new()
-    };
-    (pts, ws)
+    OrientedPath3d {
+        points: rotate_closed_slice(&path.points, start_idx),
+        widths: rot_opt(var_w, &path.point_widths_mm),
+        zs: rot_opt(var_z, &path.point_z_mm),
+        heights: rot_opt(var_h, &path.point_heights_mm),
+    }
+}
+
+/// Rotate a closed wall path so index 0 sits at the configured seam vertex (matching G-code emission).
+pub fn orient_path_for_seam(
+    path: &ExtrusionPath,
+    layer_idx: usize,
+    path_idx: usize,
+    cur_x: f64,
+    cur_y: f64,
+    prev_layer_seams: &[(f64, f64)],
+    config: &PrintConfig,
+) -> (Vec<Point2>, Vec<f64>) {
+    let oriented = orient_path_3d_for_seam(
+        path,
+        layer_idx,
+        path_idx,
+        cur_x,
+        cur_y,
+        prev_layer_seams,
+        config,
+    );
+    (oriented.points, oriented.widths)
 }
 
 /// An extruded 2D XY segment parsed from G-code.
@@ -3047,6 +3326,12 @@ pub struct GcodeReport {
     pub object_label_commands_count: usize,
     #[serde(default)]
     pub z_event_commands_count: usize,
+    #[serde(default)]
+    pub non_planar_extrusion_segments: usize,
+    #[serde(default)]
+    pub max_non_planar_slope_deg: f64,
+    #[serde(default)]
+    pub nozzle_cone_collisions: usize,
 }
 
 fn default_wall_variation_ratio() -> f64 {
@@ -3203,15 +3488,45 @@ fn verify_pending_thumbnail(thumb: &PendingThumbnail) -> bool {
     }
 }
 
-/// Evaluate physical invariants from any Marlin/Klipper G-code file (LayerCraft or external oracle).
+const DEFAULT_EVAL_NOZZLE_CLEARANCE_DEG: f64 = 20.0;
+const DEFAULT_EVAL_NOZZLE_TIP_CLEARANCE_MM: f64 = 2.5;
+
+/// Evaluate physical invariants from any Marlin/Klipper G-code file (LayerCraft or external oracle)
+/// using the default nozzle clearance cone (`20°` slope, `2.5 mm` tip cone height).
 pub fn evaluate_gcode(
     gcode: &str,
     filament_diameter_mm: f64,
     bed_width_mm: f64,
     bed_depth_mm: f64,
 ) -> Result<(GcodeReport, Vec<GcodeExtrusionSegment>), GcodeError> {
+    evaluate_gcode_with_cone_params(
+        gcode,
+        filament_diameter_mm,
+        bed_width_mm,
+        bed_depth_mm,
+        DEFAULT_EVAL_NOZZLE_CLEARANCE_DEG,
+        DEFAULT_EVAL_NOZZLE_TIP_CLEARANCE_MM,
+    )
+}
+
+/// Evaluate physical invariants from any Marlin/Klipper G-code file using custom nozzle clearance
+/// cone parameters (`nozzle_clearance_deg` from horizontal and `nozzle_tip_clearance_mm`).
+pub fn evaluate_gcode_with_cone_params(
+    gcode: &str,
+    filament_diameter_mm: f64,
+    bed_width_mm: f64,
+    bed_depth_mm: f64,
+    nozzle_clearance_deg: f64,
+    nozzle_tip_clearance_mm: f64,
+) -> Result<(GcodeReport, Vec<GcodeExtrusionSegment>), GcodeError> {
     if !filament_diameter_mm.is_finite() || filament_diameter_mm <= 0.0 {
         return Err(GcodeError::InvalidParameter("filament_diameter_mm"));
+    }
+    if !nozzle_clearance_deg.is_finite() || nozzle_clearance_deg <= 0.0 {
+        return Err(GcodeError::InvalidParameter("nozzle_clearance_deg"));
+    }
+    if !nozzle_tip_clearance_mm.is_finite() || nozzle_tip_clearance_mm < 0.0 {
+        return Err(GcodeError::InvalidParameter("nozzle_tip_clearance_mm"));
     }
     let fil_area = filament_area_mm2(filament_diameter_mm);
 
@@ -3227,12 +3542,14 @@ pub fn evaluate_gcode(
     let mut current_feature = "Unknown".to_owned();
     let mut in_scarf = false;
     let mut in_combing = false;
+    let mut in_non_planar_layer = false;
     let mut pending_thumb: Option<PendingThumbnail> = None;
     let mut layer_change_count = 0usize;
     let mut retraction_debt_mm = 0.0;
     let mut max_retraction_imbalance_mm = 0.0f64;
 
     let mut wall_variation = WallVariationState::new();
+    let mut heightfield = PrintedHeightfield::new(bed_width_mm, bed_depth_mm, 0.5);
 
     let mut total_e_mm = 0.0;
     let mut total_travel_mm = 0.0;
@@ -3261,6 +3578,9 @@ pub fn evaluate_gcode(
     let mut object_label_commands_count = 0usize;
     let mut z_event_commands_count = 0usize;
     let mut pending_z_event_marker = false;
+    let mut non_planar_extrusion_segments = 0usize;
+    let mut max_non_planar_slope_deg = 0.0f64;
+    let mut nozzle_cone_collisions = 0usize;
 
     let mut min_ex_x = f64::INFINITY;
     let mut min_ex_y = f64::INFINITY;
@@ -3320,6 +3640,7 @@ pub fn evaluate_gcode(
             max_active_z = 0.0;
             last_extrusion_z = None;
             current_declared_layer_z = None;
+            in_non_planar_layer = false;
             continue;
         }
         if trimmed.starts_with(";Z_EVENT:") {
@@ -3332,6 +3653,11 @@ pub fn evaluate_gcode(
             prev_layer_max_z = prev_layer_max_z.max(max_active_z);
             current_declared_layer_z = None;
             pending_z_event_marker = false;
+            in_non_planar_layer = false;
+            continue;
+        }
+        if trimmed == ";NONPLANAR_LAYER" {
+            in_non_planar_layer = true;
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix(";Z:") {
@@ -3532,7 +3858,32 @@ pub fn evaluate_gcode(
                     };
 
                     if net_de > 1e-7 && xy_dist > 1e-5 && !is_custom {
-                        if current_declared_layer_z.is_some() {
+                        let dz_abs = (tz - cur_z).abs();
+                        let move_dist_3d = xy_dist.hypot(tz - cur_z);
+                        let is_non_planar_seg = !in_scarf
+                            && (in_non_planar_layer || (next_z.is_some() && dz_abs > 1e-4));
+
+                        if is_non_planar_seg {
+                            non_planar_extrusion_segments += 1;
+                            if xy_dist >= 0.02 {
+                                let slope_deg = dz_abs.atan2(xy_dist).to_degrees();
+                                max_non_planar_slope_deg = max_non_planar_slope_deg.max(slope_deg);
+                            }
+                            if has_xy
+                                && heightfield.segment_hits_cone(
+                                    cur_x,
+                                    cur_y,
+                                    cur_z,
+                                    tx,
+                                    ty,
+                                    tz,
+                                    nozzle_clearance_deg,
+                                    nozzle_tip_clearance_mm,
+                                )
+                            {
+                                nozzle_cone_collisions += 1;
+                            }
+                        } else if current_declared_layer_z.is_some() {
                             if tz + 1e-4 < prev_layer_max_z {
                                 safety.z_regressions += 1;
                             }
@@ -3543,7 +3894,7 @@ pub fn evaluate_gcode(
                         }
                         last_extrusion_z = Some(tz);
 
-                        if current_feature == "Outer wall" && (tz - cur_z).abs() > 1e-4 {
+                        if current_feature == "Outer wall" && dz_abs > 1e-4 {
                             scarf_ramp_moves_count += 1;
                         }
 
@@ -3555,7 +3906,7 @@ pub fn evaluate_gcode(
 
                         if cur_feed_mm_min > 0.0 {
                             let speed_mm_s = cur_feed_mm_min / 60.0;
-                            let dt = xy_dist / speed_mm_s;
+                            let dt = move_dist_3d / speed_mm_s;
                             if dt > 1e-9 {
                                 max_speed_mm_s = max_speed_mm_s.max(speed_mm_s);
                                 max_volumetric_flow_mm3_s = max_volumetric_flow_mm3_s.max(vol / dt);
@@ -3581,6 +3932,7 @@ pub fn evaluate_gcode(
                         }
 
                         if has_xy {
+                            heightfield.deposit_segment(cur_x, cur_y, cur_z, tx, ty, tz);
                             min_ex_x = min_ex_x.min(cur_x).min(tx);
                             min_ex_y = min_ex_y.min(cur_y).min(ty);
                             max_ex_x = max_ex_x.max(cur_x).max(tx);
@@ -3779,6 +4131,9 @@ pub fn evaluate_gcode(
                                 {
                                     safety.out_of_bounds_moves += 1;
                                 }
+                                heightfield.deposit_segment(
+                                    prev_p.0, prev_p.1, tz, p_next.0, p_next.1, tz,
+                                );
                                 segments.push(GcodeExtrusionSegment {
                                     z_mm: record_z,
                                     x0_mm: prev_p.0,
@@ -3867,6 +4222,9 @@ pub fn evaluate_gcode(
         thumbnail_count,
         object_label_commands_count,
         z_event_commands_count,
+        non_planar_extrusion_segments,
+        max_non_planar_slope_deg,
+        nozzle_cone_collisions,
     };
 
     Ok((report, segments))
@@ -4777,6 +5135,8 @@ mod tests {
                     closed: false,
                     object_id: None,
                     fan_percent: None,
+                    point_z_mm: Vec::new(),
+                    point_heights_mm: Vec::new(),
                 }],
                 fan_percent: 0,
                 estimated_time_s: 1.0,
@@ -5480,6 +5840,8 @@ mod tests {
                         closed: false,
                         object_id: None,
                         fan_percent: None,
+                        point_z_mm: Vec::new(),
+                        point_heights_mm: Vec::new(),
                     },
                     ExtrusionPath {
                         role: ExtrusionRole::Bridge,
@@ -5495,6 +5857,8 @@ mod tests {
                         closed: false,
                         object_id: None,
                         fan_percent: Some(100),
+                        point_z_mm: Vec::new(),
+                        point_heights_mm: Vec::new(),
                     },
                     ExtrusionPath {
                         role: ExtrusionRole::SparseInfill,
@@ -5510,6 +5874,8 @@ mod tests {
                         closed: false,
                         object_id: None,
                         fan_percent: None,
+                        point_z_mm: Vec::new(),
+                        point_heights_mm: Vec::new(),
                     },
                 ],
                 fan_percent: 40,
@@ -6228,5 +6594,423 @@ mod tests {
 
         // Verify Bridge/OverhangWall emit boosted fan M106 S255 around cutout bridge.
         assert!(out.gcode.contains("M106 S255"));
+    }
+
+    #[test]
+    fn wave_crest_tile_planar_vs_conformal_gcode_and_bgcode_roundtrip() {
+        use layercraft_mesh::{SampleShape, build_sample_shape};
+
+        let raw_tile = build_sample_shape(SampleShape::WaveCrestTile).unwrap();
+
+        // 1. Planar baseline must emit zero non-planar segments and zero collisions.
+        let mut cfg_planar = PrintConfig::default();
+        cfg_planar.non_planar.enabled = false;
+        cfg_planar.process.arc_fitting = true;
+        let plate_planar = slice_single_mesh(&raw_tile, &cfg_planar).unwrap();
+        let out_planar = emit_gcode(&plate_planar, &cfg_planar).unwrap();
+        let (rep_planar, _) = evaluate_gcode(
+            &out_planar.gcode,
+            cfg_planar.filament.diameter_mm,
+            cfg_planar.machine.bed_width_mm,
+            cfg_planar.machine.bed_depth_mm,
+        )
+        .unwrap();
+        assert!(rep_planar.safety.is_clean(), "{:?}", rep_planar.safety);
+        assert_eq!(rep_planar.non_planar_extrusion_segments, 0);
+        assert_eq!(rep_planar.max_non_planar_slope_deg, 0.0);
+        assert_eq!(rep_planar.nozzle_cone_collisions, 0);
+        assert!(!out_planar.gcode.contains(";NONPLANAR_LAYER"));
+
+        // 2. Conformal Top across Klipper, Marlin, and MarlinBuddy + .bgcode v1 roundtrip.
+        for flavor in [
+            GcodeFlavor::Klipper,
+            GcodeFlavor::Marlin,
+            GcodeFlavor::MarlinBuddy,
+        ] {
+            let mut cfg = PrintConfig::default();
+            cfg.machine.flavor = flavor;
+            cfg.machine.thumbnails = vec![layercraft_config::ThumbnailSize {
+                width: 64,
+                height: 64,
+                format: ThumbnailFormat::Png,
+            }];
+            cfg.process.arc_fitting = true;
+            cfg.filament.max_volumetric_speed_mm3_s = 12.0;
+            cfg.non_planar.enabled = true;
+
+            let plate = slice_single_mesh(&raw_tile, &cfg).unwrap();
+            let out = emit_gcode(&plate, &cfg).unwrap();
+            assert!(out.gcode.contains(";NONPLANAR_LAYER"), "flavor={flavor:?}");
+
+            // Arc fitting must be bypassed on non-planar layers (no G2/G3 after first ;NONPLANAR_LAYER).
+            let np_section = out.gcode.split(";NONPLANAR_LAYER").nth(1).unwrap();
+            assert!(
+                !np_section
+                    .lines()
+                    .any(|l| l.starts_with("G2 ") || l.starts_with("G3 ")),
+                "unexpected G2/G3 arc on non-planar layer for flavor={flavor:?}"
+            );
+
+            let (rep, _) = evaluate_gcode(
+                &out.gcode,
+                cfg.filament.diameter_mm,
+                cfg.machine.bed_width_mm,
+                cfg.machine.bed_depth_mm,
+            )
+            .unwrap();
+            assert!(
+                rep.safety.is_clean(),
+                "flavor={flavor:?} safety={:?}",
+                rep.safety
+            );
+            assert!(
+                rep.non_planar_extrusion_segments > 0,
+                "flavor={flavor:?} expected non_planar_extrusion_segments > 0"
+            );
+            assert!(
+                rep.max_non_planar_slope_deg > 2.0 && rep.max_non_planar_slope_deg <= 15.5,
+                "flavor={flavor:?} unexpected max_non_planar_slope_deg={}",
+                rep.max_non_planar_slope_deg
+            );
+            assert_eq!(
+                rep.nozzle_cone_collisions,
+                0,
+                "flavor={flavor:?} reported {} collisions (np_segs={}, max_slope={:.2}deg, safety={:?}, max_flow={:.2})",
+                rep.nozzle_cone_collisions,
+                rep.non_planar_extrusion_segments,
+                rep.max_non_planar_slope_deg,
+                rep.safety,
+                rep.max_volumetric_flow_mm3_s,
+            );
+            assert!(
+                rep.max_volumetric_flow_mm3_s <= cfg.filament.max_volumetric_speed_mm3_s + 0.05,
+                "flavor={flavor:?} volumetric flow {} exceeded cap {}",
+                rep.max_volumetric_flow_mm3_s,
+                cfg.filament.max_volumetric_speed_mm3_s
+            );
+            assert!(
+                (rep.total_filament_volume_mm3 - out.stats.filament_volume_mm3).abs() < 1.0,
+                "flavor={flavor:?} volume mismatch: eval={} vs emit={}",
+                rep.total_filament_volume_mm3,
+                out.stats.filament_volume_mm3
+            );
+
+            // .bgcode v1 encode/decode roundtrip + re-eval.
+            let bg = encode_bgcode(&out, &cfg, &BgcodeOptions::default()).unwrap();
+            assert!(is_bgcode(&bg));
+            let dec = decode_bgcode(&bg).unwrap();
+            assert_eq!(dec.thumbnails.len(), 1);
+            let (rep_bg, _) = evaluate_gcode(
+                &dec.gcode,
+                cfg.filament.diameter_mm,
+                cfg.machine.bed_width_mm,
+                cfg.machine.bed_depth_mm,
+            )
+            .unwrap();
+            assert!(rep_bg.safety.is_clean());
+            assert_eq!(
+                rep_bg.non_planar_extrusion_segments,
+                rep.non_planar_extrusion_segments
+            );
+            assert_eq!(rep_bg.nozzle_cone_collisions, 0);
+            println!(
+                "WaveCrestTile[{flavor:?}]: layers={}, np_segs={}, max_slope={:.2}deg, collisions={}, max_flow={:.2}mm3/s, vol={:.2}mm3, travel={:.2}mm",
+                rep.active_layer_count,
+                rep.non_planar_extrusion_segments,
+                rep.max_non_planar_slope_deg,
+                rep.nozzle_cone_collisions,
+                rep.max_volumetric_flow_mm3_s,
+                rep.total_filament_volume_mm3,
+                rep.total_travel_mm
+            );
+        }
+    }
+
+    #[test]
+    fn non_planar_3d_extrusion_computes_3d_e_height_and_caps_flow() {
+        let mut cfg = PrintConfig::default();
+        cfg.machine.relative_extrusion = true;
+        cfg.machine.start_gcode = None;
+        cfg.machine.end_gcode = None;
+        cfg.process.arc_fitting = true;
+        cfg.filament.max_volumetric_speed_mm3_s = 6.0;
+
+        // 20 mm XY move climbing 5.0 mm in Z (~14.0 deg) with varying point heights [0.20, 0.16],
+        // followed by a flat 10 mm move where Z stays constant (must omit redundant Z).
+        let plate = SlicedPlate {
+            layers: vec![SlicedLayer {
+                index: 0,
+                z_top_mm: 5.2,
+                height_mm: 0.20,
+                slice_regions: Vec::new(),
+                paths: vec![ExtrusionPath {
+                    role: ExtrusionRole::TopSurface,
+                    width_mm: 0.45,
+                    point_widths_mm: Vec::new(),
+                    height_mm: 0.20,
+                    speed_mm_s: 200.0,
+                    flow_ratio: 1.0,
+                    points: vec![
+                        Point2::from_mm(50.0, 50.0).unwrap(),
+                        Point2::from_mm(70.0, 50.0).unwrap(),
+                        Point2::from_mm(80.0, 50.0).unwrap(),
+                    ],
+                    closed: false,
+                    object_id: None,
+                    fan_percent: None,
+                    point_z_mm: vec![0.20, 5.20, 5.20],
+                    point_heights_mm: vec![0.20, 0.16, 0.16],
+                }],
+                fan_percent: 0,
+                estimated_time_s: 1.0,
+                object_id: None,
+            }],
+            objects: Vec::new(),
+            print_sequence: PrintSequence::ByLayer,
+        };
+
+        let out = emit_gcode(&plate, &cfg).unwrap();
+        let (rep, _) = evaluate_gcode(
+            &out.gcode,
+            cfg.filament.diameter_mm,
+            cfg.machine.bed_width_mm,
+            cfg.machine.bed_depth_mm,
+        )
+        .unwrap();
+        assert!(rep.safety.is_clean(), "{:?}", rep.safety);
+        assert_eq!(rep.non_planar_extrusion_segments, 2);
+        assert_eq!(rep.nozzle_cone_collisions, 0);
+        assert!(
+            rep.max_volumetric_flow_mm3_s <= cfg.filament.max_volumetric_speed_mm3_s + 0.05,
+            "flow {} exceeded cap 6.0",
+            rep.max_volumetric_flow_mm3_s
+        );
+
+        let expected_e1 = extrusion_delta_mm(
+            20.0_f64.hypot(5.0),
+            0.45,
+            0.5 * (0.20 + 0.16),
+            cfg.filament.diameter_mm,
+        );
+        let expected_e2 = extrusion_delta_mm(10.0, 0.45, 0.16, cfg.filament.diameter_mm);
+        let expected_total_e = expected_e1 + expected_e2;
+        assert!(
+            (out.stats.filament_length_mm - expected_total_e).abs() < 0.01,
+            "expected 3D E {expected_total_e:.4}, got {:.4}",
+            out.stats.filament_length_mm
+        );
+
+        let g1_moves: Vec<&str> = out
+            .gcode
+            .lines()
+            .filter(|l| l.starts_with("G1 X") && l.contains(" E"))
+            .collect();
+        assert_eq!(g1_moves.len(), 2);
+        assert!(
+            g1_moves[0].contains("Z5.200"),
+            "expected Z5.200 on sloped move, got {}",
+            g1_moves[0]
+        );
+        assert!(
+            !g1_moves[1].contains(" Z"),
+            "expected no redundant Z on flat segment, got {}",
+            g1_moves[1]
+        );
+    }
+
+    #[test]
+    fn heightfield_lifts_travel_cleanly_over_deposited_ridge_and_descends() {
+        let mut cfg = PrintConfig::default();
+        cfg.machine.start_gcode = None;
+        cfg.machine.end_gcode = None;
+        cfg.machine.retraction_length_mm = 0.8;
+        cfg.machine.z_hop_mm = 0.2;
+        cfg.machine.wipe_on_retract = false;
+
+        // First deposit a 6.0 mm ridge at X=60..70, Y=50, then print a low non-planar bead
+        // on the left (X=40..45, Y=50, Z=3.0) and travel across X=65 to the right (X=80..85, Y=50, Z=3.0).
+        let plate = SlicedPlate {
+            layers: vec![
+                SlicedLayer {
+                    index: 0,
+                    z_top_mm: 6.0,
+                    height_mm: 0.2,
+                    slice_regions: Vec::new(),
+                    paths: vec![ExtrusionPath {
+                        role: ExtrusionRole::OuterWall,
+                        width_mm: 0.45,
+                        point_widths_mm: Vec::new(),
+                        height_mm: 0.2,
+                        speed_mm_s: 40.0,
+                        flow_ratio: 1.0,
+                        points: vec![
+                            Point2::from_mm(60.0, 50.0).unwrap(),
+                            Point2::from_mm(70.0, 50.0).unwrap(),
+                        ],
+                        closed: false,
+                        object_id: None,
+                        fan_percent: None,
+                        point_z_mm: Vec::new(),
+                        point_heights_mm: Vec::new(),
+                    }],
+                    fan_percent: 0,
+                    estimated_time_s: 1.0,
+                    object_id: None,
+                },
+                SlicedLayer {
+                    index: 1,
+                    z_top_mm: 3.5,
+                    height_mm: 0.2,
+                    slice_regions: Vec::new(),
+                    paths: vec![
+                        ExtrusionPath {
+                            role: ExtrusionRole::TopSurface,
+                            width_mm: 0.45,
+                            point_widths_mm: Vec::new(),
+                            height_mm: 0.2,
+                            speed_mm_s: 40.0,
+                            flow_ratio: 1.0,
+                            points: vec![
+                                Point2::from_mm(40.0, 50.0).unwrap(),
+                                Point2::from_mm(45.0, 50.0).unwrap(),
+                            ],
+                            closed: false,
+                            object_id: None,
+                            fan_percent: None,
+                            point_z_mm: vec![3.0, 3.2],
+                            point_heights_mm: vec![0.2, 0.2],
+                        },
+                        ExtrusionPath {
+                            role: ExtrusionRole::TopSurface,
+                            width_mm: 0.45,
+                            point_widths_mm: Vec::new(),
+                            height_mm: 0.2,
+                            speed_mm_s: 40.0,
+                            flow_ratio: 1.0,
+                            points: vec![
+                                Point2::from_mm(80.0, 50.0).unwrap(),
+                                Point2::from_mm(85.0, 50.0).unwrap(),
+                            ],
+                            closed: false,
+                            object_id: None,
+                            fan_percent: None,
+                            point_z_mm: vec![3.0, 3.2],
+                            point_heights_mm: vec![0.2, 0.2],
+                        },
+                    ],
+                    fan_percent: 0,
+                    estimated_time_s: 1.0,
+                    object_id: None,
+                },
+            ],
+            objects: Vec::new(),
+            print_sequence: PrintSequence::ByLayer,
+        };
+
+        let out = emit_gcode(&plate, &cfg).unwrap();
+        let np_part = out.gcode.split(";NONPLANAR_LAYER").nth(1).unwrap();
+        let lines: Vec<&str> = np_part.lines().collect();
+
+        // Find the XY travel to X80.000 and verify the preceding G0 Z lifted > 6.4 mm and
+        // the following G0 Z descended cleanly to 3.000 before extruding.
+        let travel_idx = lines
+            .iter()
+            .position(|l| l.starts_with("G0 X80.000 Y50.000"))
+            .expect("missing travel to X80");
+        let lift_z: f64 = lines[..travel_idx]
+            .iter()
+            .rev()
+            .find_map(|l| {
+                l.strip_prefix("G0 Z")
+                    .and_then(|r| r.split_whitespace().next())
+                    .and_then(|v| v.parse::<f64>().ok())
+            })
+            .expect("missing Z lift before travel");
+        assert!(
+            lift_z >= 6.0 + TRAVEL_HEIGHTFIELD_CLEARANCE_MM + cfg.machine.z_hop_mm - 1e-3,
+            "expected lift >= 6.6 mm over 6.0 ridge, got {lift_z}"
+        );
+        let descend_line = lines[travel_idx + 1..]
+            .iter()
+            .find(|l| l.starts_with("G0 Z"))
+            .expect("missing Z descent after travel");
+        assert!(
+            descend_line.starts_with("G0 Z3.000 "),
+            "expected descent to Z3.000, got {descend_line}"
+        );
+    }
+
+    #[test]
+    fn evaluate_gcode_detects_nozzle_cone_collision_and_handles_hostile_inputs() {
+        // Deposit a 6.0 mm tall wall at X=50, Y=40..60, then extrude a non-planar bead 1.0 mm away
+        // at X=51, Y=40..60 climbing from Z=4.0 to Z=4.5. With 20° clearance cone, dz=2.0 gives r=5.49mm > 1.0mm.
+        let colliding_gcode = "\
+;LAYER_CHANGE
+;Z:6.000
+;HEIGHT:0.200
+;TYPE:Outer wall
+G0 X50.000 Y40.000 Z6.000 F9000
+G1 X50.000 Y60.000 E1.00000 F1800
+;LAYER_CHANGE
+;Z:4.500
+;HEIGHT:0.200
+;NONPLANAR_LAYER
+;TYPE:Top surface
+G0 Z6.600 F720
+G0 X51.000 Y40.000 F9000
+G0 Z4.000 F720
+G1 X51.000 Y60.000 Z4.500 E2.00000 F1800
+";
+        let (rep_default, _) = evaluate_gcode(colliding_gcode, 1.75, 250.0, 250.0).unwrap();
+        assert_eq!(rep_default.non_planar_extrusion_segments, 1);
+        assert!(
+            rep_default.nozzle_cone_collisions > 0,
+            "expected cone collision with 20° cone"
+        );
+
+        // With an ultra-steep 80° needle cone (r(2.0) = 0.35 mm < 1.0 mm), it clears.
+        let (rep_steep, _) =
+            evaluate_gcode_with_cone_params(colliding_gcode, 1.75, 250.0, 250.0, 80.0, 2.5)
+                .unwrap();
+        assert_eq!(rep_steep.nozzle_cone_collisions, 0);
+
+        // Hostile inputs never panic.
+        assert!(evaluate_gcode_with_cone_params("", 1.75, 250.0, 250.0, f64::NAN, 2.5).is_err());
+        assert!(evaluate_gcode_with_cone_params("", 1.75, 250.0, 250.0, 20.0, -0.5).is_err());
+
+        let hostile_plate = SlicedPlate {
+            layers: vec![SlicedLayer {
+                index: 0,
+                z_top_mm: 1.0,
+                height_mm: 0.2,
+                slice_regions: Vec::new(),
+                paths: vec![ExtrusionPath {
+                    role: ExtrusionRole::TopSurface,
+                    width_mm: 0.45,
+                    point_widths_mm: Vec::new(),
+                    height_mm: 0.2,
+                    speed_mm_s: 40.0,
+                    flow_ratio: 1.0,
+                    points: vec![
+                        Point2::from_mm(10.0, 10.0).unwrap(),
+                        Point2::from_mm(20.0, 10.0).unwrap(),
+                    ],
+                    closed: false,
+                    object_id: None,
+                    fan_percent: None,
+                    point_z_mm: vec![1.0, f64::NAN],
+                    point_heights_mm: Vec::new(),
+                }],
+                fan_percent: 0,
+                estimated_time_s: 1.0,
+                object_id: None,
+            }],
+            objects: Vec::new(),
+            print_sequence: PrintSequence::ByLayer,
+        };
+        assert_eq!(
+            emit_gcode(&hostile_plate, &PrintConfig::default()),
+            Err(GcodeError::InvalidParameter("point_z_mm"))
+        );
     }
 }

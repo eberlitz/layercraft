@@ -35,10 +35,10 @@ impl OrthoIsoProj {
         let mut max = [f64::NEG_INFINITY; 3];
         let mut any = false;
         for layer in &plate.layers {
-            let z = layer.z_top_mm;
             for path in &layer.paths {
-                for pt in &path.points {
+                for (idx, pt) in path.points.iter().enumerate() {
                     let (x, y) = pt.to_mm();
+                    let z = path.vertex_z_mm(idx, layer.z_top_mm);
                     any = true;
                     min[0] = min[0].min(x);
                     min[1] = min[1].min(y);
@@ -252,13 +252,16 @@ fn render_gcode_thumbnail_rgb_canvas(
                 continue;
             }
             let rgb = role_rgb(path.role, z_frac);
-            for pair in path.points.windows(2) {
-                if let (Some(&p0), Some(&p1)) = (pair.first(), pair.get(1)) {
+            let n = path.points.len();
+            for i in 0..n.saturating_sub(1) {
+                if let (Some(&p0), Some(&p1)) = (path.points.get(i), path.points.get(i + 1)) {
                     let (x0, y0) = p0.to_mm();
                     let (x1, y1) = p1.to_mm();
+                    let z0 = path.vertex_z_mm(i, z);
+                    let z1 = path.vertex_z_mm(i + 1, z);
                     canvas.rasterize_line(
-                        proj.project([x0, y0, z]),
-                        proj.project([x1, y1, z]),
+                        proj.project([x0, y0, z0]),
+                        proj.project([x1, y1, z1]),
                         rgb,
                         line_radius,
                     );
@@ -270,9 +273,11 @@ fn render_gcode_thumbnail_rgb_canvas(
             {
                 let (x0, y0) = last.to_mm();
                 let (x1, y1) = first.to_mm();
+                let z0 = path.vertex_z_mm(n - 1, z);
+                let z1 = path.vertex_z_mm(0, z);
                 canvas.rasterize_line(
-                    proj.project([x0, y0, z]),
-                    proj.project([x1, y1, z]),
+                    proj.project([x0, y0, z0]),
+                    proj.project([x1, y1, z1]),
                     rgb,
                     line_radius,
                 );

@@ -22,4 +22,5 @@ serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+layercraft-mesh.workspace = true
 layercraft-testkit.workspace = true
