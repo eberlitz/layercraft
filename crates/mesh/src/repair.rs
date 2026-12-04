@@ -1115,9 +1115,48 @@ fn validate(config: &MeshRepairConfig) -> Result<(), MeshError> {
     Ok(())
 }
 
+fn topology_defect_score(i: &MeshInspection) -> (usize, usize, usize, usize, usize) {
+    (
+        i.boundary_edges,
+        i.non_manifold_edges,
+        i.inverted_shells,
+        i.inconsistent_winding_edges,
+        i.duplicate_triangles.saturating_add(i.degenerate_triangles),
+    )
+}
+
+fn unchanged_result(mesh: &TriangleMesh, before: MeshInspection) -> RepairedMesh {
+    let (ix, _, _) = weld(mesh, 0.0);
+    let edges = build_edges(&ix.tris);
+    let shells = orient_components(&ix.tris, &edges).count;
+    RepairedMesh {
+        report: MeshRepairReport {
+            input_triangles: mesh.triangles.len(),
+            output_triangles: mesh.triangles.len(),
+            welded_vertices: 0,
+            removed_degenerate: 0,
+            removed_duplicate: 0,
+            t_junctions_split: 0,
+            cracks_snapped: 0,
+            flipped_triangles: 0,
+            shells,
+            inverted_shells_fixed: 0,
+            internal_cavities_preserved: 0,
+            holes_filled: 0,
+            hole_triangles_added: 0,
+            holes_unfilled: 0,
+            changed: false,
+            after: before.clone(),
+            before,
+        },
+        mesh: mesh.clone(),
+    }
+}
+
 /// Repair a triangle mesh deterministically. Never panics on hostile input.
 ///
-/// Watertight, consistently wound meshes without near-coincident vertices are returned unchanged.
+/// Watertight, consistently wound meshes without defects are returned unchanged, and any repair
+/// pass that worsens edge topology falls back safely to a conservative pass or the original mesh.
 pub fn repair_mesh(
     mesh: &TriangleMesh,
     config: &MeshRepairConfig,
@@ -1127,6 +1166,46 @@ pub fn repair_mesh(
         return Err(GeomError::EmptyMesh.into());
     }
     let before = inspect_mesh(mesh);
+    if !before.needs_repair {
+        return Ok(unchanged_result(mesh, before));
+    }
+
+    let mut best = repair_mesh_pass(mesh, config, &before)?;
+    let before_score = topology_defect_score(&before);
+    let mut best_score = topology_defect_score(&best.report.after);
+
+    if best.report.after.boundary_edges > before.boundary_edges
+        || best.report.after.non_manifold_edges > before.non_manifold_edges
+        || best_score > before_score
+    {
+        if config.weld_tolerance_mm > 0.0 || config.crack_snap_mm > 0.0 {
+            let conservative = MeshRepairConfig {
+                weld_tolerance_mm: 0.0,
+                crack_snap_mm: 0.0,
+                ..*config
+            };
+            if let Ok(cand) = repair_mesh_pass(mesh, &conservative, &before) {
+                let cand_score = topology_defect_score(&cand.report.after);
+                if cand_score < best_score {
+                    best = cand;
+                    best_score = cand_score;
+                }
+            }
+        }
+        if best_score > before_score {
+            return Ok(unchanged_result(mesh, before));
+        }
+    }
+
+    Ok(best)
+}
+
+fn repair_mesh_pass(
+    mesh: &TriangleMesh,
+    config: &MeshRepairConfig,
+    before: &MeshInspection,
+) -> Result<RepairedMesh, MeshError> {
+    let before = before.clone();
 
     let (mut ix, nonfinite, welded_vertices) = weld(mesh, config.weld_tolerance_mm);
     let (mut removed_degenerate, mut removed_duplicate) =
@@ -1444,5 +1523,78 @@ mod tests {
             triangles: vec![nan_tri],
         };
         assert!(repair_mesh(&nan_mesh, &MeshRepairConfig::default()).is_err());
+    }
+
+    fn box_with_sub_weld_sliver(invert: bool) -> TriangleMesh {
+        let p000 = Point3::new(0.0, 0.0, 0.0);
+        let p100 = Point3::new(20.0, 0.0, 0.0);
+        let p110 = Point3::new(20.0, 20.0, 0.0);
+        let p010 = Point3::new(0.0, 20.0, 0.0);
+        let p001 = Point3::new(0.0, 0.0, 20.0);
+        let p101 = Point3::new(20.0, 0.0, 20.0);
+        let p111 = Point3::new(20.0, 20.0, 20.0);
+        let p011 = Point3::new(0.0, 20.0, 20.0);
+        // 2 um (< 0.005 mm default weld tolerance) from p000 along (p000, p100), splitting both adjacent faces cleanly.
+        let p_mid = Point3::new(0.002, 0.0, 0.0);
+        let mut tris = vec![
+            // Bottom (-Z)
+            Triangle::new(p000, p010, p_mid),
+            Triangle::new(p_mid, p010, p110),
+            Triangle::new(p_mid, p110, p100),
+            // Top (+Z)
+            Triangle::new(p001, p101, p111),
+            Triangle::new(p001, p111, p011),
+            // Front (-Y)
+            Triangle::new(p000, p_mid, p001),
+            Triangle::new(p_mid, p100, p101),
+            Triangle::new(p_mid, p101, p001),
+            // Back (+Y)
+            Triangle::new(p010, p011, p111),
+            Triangle::new(p010, p111, p110),
+            // Left (-X)
+            Triangle::new(p000, p001, p011),
+            Triangle::new(p000, p011, p010),
+            // Right (+X)
+            Triangle::new(p100, p110, p111),
+            Triangle::new(p100, p111, p101),
+        ];
+        if invert {
+            for t in &mut tris {
+                *t = t.flipped();
+            }
+        }
+        TriangleMesh::new(tris).unwrap()
+    }
+
+    #[test]
+    fn watertight_mesh_with_sub_weld_slivers_is_returned_unchanged() {
+        let mesh = box_with_sub_weld_sliver(false);
+        let before = inspect_mesh(&mesh);
+        assert_eq!(before.boundary_edges, 0);
+        assert_eq!(before.non_manifold_edges, 0);
+        assert!(!before.needs_repair);
+
+        let res = repair_mesh(&mesh, &MeshRepairConfig::default()).unwrap();
+        assert!(!res.report.changed);
+        assert_eq!(res.report.after.boundary_edges, 0);
+        assert_eq!(res.report.after.non_manifold_edges, 0);
+        assert_eq!(res.mesh.triangles.len(), mesh.triangles.len());
+    }
+
+    #[test]
+    fn inverted_mesh_with_fine_slivers_falls_back_without_opening_edges() {
+        let mesh = box_with_sub_weld_sliver(true);
+        let before = inspect_mesh(&mesh);
+        assert_eq!(before.boundary_edges, 0);
+        assert_eq!(before.non_manifold_edges, 0);
+        assert_eq!(before.inverted_shells, 1);
+        assert!(before.needs_repair);
+
+        let res = repair_mesh(&mesh, &MeshRepairConfig::default()).unwrap();
+        assert!(res.report.changed);
+        assert_eq!(res.report.after.inverted_shells, 0);
+        assert_eq!(res.report.after.boundary_edges, 0);
+        assert_eq!(res.report.after.non_manifold_edges, 0);
+        assert!(!res.report.after.needs_repair);
     }
 }

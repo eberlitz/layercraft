@@ -1275,9 +1275,94 @@ pub fn build_sample_shape(shape: SampleShape) -> Result<TriangleMesh, MeshError>
         SampleShape::Cube20 => sample_box(20.0, 20.0, 20.0, 0.0, 0.0, 0.0),
         SampleShape::ThinRib => sample_box(30.0, 1.6, 10.0, 0.0, 0.0, 0.0),
         SampleShape::BridgeArch => {
-            let mut t = sample_box(6.0, 10.0, 8.0, 0.0, 0.0, 0.0);
-            t.extend(sample_box(6.0, 10.0, 8.0, 24.0, 0.0, 0.0));
-            t.extend(sample_box(30.0, 10.0, 3.0, 0.0, 0.0, 8.0));
+            // Single watertight shell: two 6x10x8 pillars at X=[0..6] and X=[24..30]
+            // spanned by a 30x10x3 deck at Z=[8..11], subdivided at shared seam lines
+            // (X=6, X=24, Z=8) so there are zero T-junctions or non-manifold edges.
+            let p = Point3::new;
+            let mut t = Vec::with_capacity(36);
+            // Bottom of pillars (normal -Z)
+            for &(x0, x1) in &[(0.0, 6.0), (24.0, 30.0)] {
+                push_sample_quad(
+                    &mut t,
+                    p(x0, 0.0, 0.0),
+                    p(x0, 10.0, 0.0),
+                    p(x1, 10.0, 0.0),
+                    p(x1, 0.0, 0.0),
+                );
+            }
+            // Top of deck at Z = 11 (normal +Z)
+            for &(x0, x1) in &[(0.0, 6.0), (6.0, 24.0), (24.0, 30.0)] {
+                push_sample_quad(
+                    &mut t,
+                    p(x0, 0.0, 11.0),
+                    p(x1, 0.0, 11.0),
+                    p(x1, 10.0, 11.0),
+                    p(x0, 10.0, 11.0),
+                );
+            }
+            // Bridge underside at Z = 8 (normal -Z)
+            push_sample_quad(
+                &mut t,
+                p(6.0, 0.0, 8.0),
+                p(6.0, 10.0, 8.0),
+                p(24.0, 10.0, 8.0),
+                p(24.0, 0.0, 8.0),
+            );
+            // Outer -X (x = 0) and +X (x = 30)
+            for &(z0, z1) in &[(0.0, 8.0), (8.0, 11.0)] {
+                push_sample_quad(
+                    &mut t,
+                    p(0.0, 0.0, z0),
+                    p(0.0, 0.0, z1),
+                    p(0.0, 10.0, z1),
+                    p(0.0, 10.0, z0),
+                );
+                push_sample_quad(
+                    &mut t,
+                    p(30.0, 0.0, z0),
+                    p(30.0, 10.0, z0),
+                    p(30.0, 10.0, z1),
+                    p(30.0, 0.0, z1),
+                );
+            }
+            // Inner arch walls at X = 6 (+X normal) and X = 24 (-X normal)
+            push_sample_quad(
+                &mut t,
+                p(6.0, 0.0, 0.0),
+                p(6.0, 10.0, 0.0),
+                p(6.0, 10.0, 8.0),
+                p(6.0, 0.0, 8.0),
+            );
+            push_sample_quad(
+                &mut t,
+                p(24.0, 0.0, 0.0),
+                p(24.0, 0.0, 8.0),
+                p(24.0, 10.0, 8.0),
+                p(24.0, 10.0, 0.0),
+            );
+            // Front (-Y, y = 0) and Back (+Y, y = 10)
+            for &(x0, x1, z0, z1) in &[
+                (0.0, 6.0, 0.0, 8.0),
+                (0.0, 6.0, 8.0, 11.0),
+                (6.0, 24.0, 8.0, 11.0),
+                (24.0, 30.0, 0.0, 8.0),
+                (24.0, 30.0, 8.0, 11.0),
+            ] {
+                push_sample_quad(
+                    &mut t,
+                    p(x0, 0.0, z0),
+                    p(x1, 0.0, z0),
+                    p(x1, 0.0, z1),
+                    p(x0, 0.0, z1),
+                );
+                push_sample_quad(
+                    &mut t,
+                    p(x0, 10.0, z0),
+                    p(x0, 10.0, z1),
+                    p(x1, 10.0, z1),
+                    p(x1, 10.0, z0),
+                );
+            }
             t
         }
         SampleShape::SteppedBlock => {
@@ -1678,12 +1763,11 @@ mod tests {
             let insp = inspect_mesh(&mesh);
             assert_eq!(insp.boundary_edges, 0, "boundary edges on {shape:?}");
             assert!(insp.volume_mm3 > 0.0, "non-positive volume on {shape:?}");
-            if shape != SampleShape::BridgeArch {
-                assert_eq!(
-                    insp.non_manifold_edges, 0,
-                    "non-manifold edges on {shape:?}"
-                );
-            }
+            assert_eq!(
+                insp.non_manifold_edges, 0,
+                "non-manifold edges on {shape:?}"
+            );
+            assert!(!insp.needs_repair, "needs_repair on {shape:?}");
         }
 
         let wedge = build_sample_shape(SampleShape::TaperedWedge).unwrap();

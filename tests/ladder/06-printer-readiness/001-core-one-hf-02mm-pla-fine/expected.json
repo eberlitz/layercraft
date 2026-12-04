@@ -21,7 +21,7 @@
     "G29 P9 X208 Y-2.5 W32 H4",
     "M141 S0",
     "M106 P3 S127",
-    "; thumbnail_QOI begin 440x240",
+    "; thumbnail_QOI begin 480x240",
     "; estimated printing time (normal mode) =",
     "M572 S0.0500",
     "M204 P",
