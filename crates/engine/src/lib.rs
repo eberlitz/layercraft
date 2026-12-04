@@ -234,16 +234,16 @@ fn validate_plate_config_patch(patch: &Value) -> Result<(), EngineError> {
                 reason: "cannot override `machine` settings per plate (printer configuration is project-wide)",
             });
         }
-        if k != "filament" && k != "process" {
+        if k != "filament" && k != "process" && k != "non_planar" {
             return Err(EngineError::InvalidArgument {
                 field: "config_patch",
-                reason: "only `filament` and `process` top-level keys are allowed",
+                reason: "only `filament`, `process`, and `non_planar` top-level keys are allowed",
             });
         }
         if !v.is_null() && !v.is_object() {
             return Err(EngineError::InvalidArgument {
                 field: "config_patch",
-                reason: "`filament` and `process` overrides must be JSON objects",
+                reason: "`filament`, `process`, and `non_planar` overrides must be JSON objects",
             });
         }
     }
@@ -8057,5 +8057,47 @@ mod tests {
         .unwrap();
         assert!(ov.overrides.is_empty());
         assert_eq!(ov.plate_name, "Legacy Plate");
+    }
+
+    #[test]
+    fn wave_crest_tile_sample_shape_and_non_planar_plate_override_work() {
+        let mut sess = Session::default();
+        let insp: MeshInspection = serde_json::from_value(
+            execute(
+                &mut sess,
+                "plate.add_sample_shape",
+                serde_json::json!({ "shape": "wave_crest_tile" }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(insp.triangle_count > 100);
+        let aabb = insp.aabb.unwrap();
+        assert!((aabb.max.x - aabb.min.x - 60.0).abs() < 1e-6);
+
+        let desc = command_registry()
+            .into_iter()
+            .find(|c| c.name == "plate.add_sample_shape")
+            .unwrap();
+        let schema_str = serde_json::to_string(&desc.params_schema).unwrap();
+        assert!(schema_str.contains("wave_crest_tile"));
+
+        let ov: PlateOverridesResult = serde_json::from_value(
+            execute(
+                &mut sess,
+                "plates.set_overrides",
+                serde_json::json!({
+                    "overrides": {
+                        "config_patch": {
+                            "non_planar": { "enabled": true, "max_slope_deg": 18.0 }
+                        }
+                    }
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(ov.effective_config.non_planar.enabled);
+        assert!((ov.effective_config.non_planar.max_slope_deg - 18.0).abs() < 1e-6);
     }
 }

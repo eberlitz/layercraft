@@ -768,6 +768,17 @@ impl LayerCraftApp {
         self.theme_mode = mode;
     }
 
+    /// Enable or disable non-planar conformal top surface slicing on the session configuration.
+    pub fn set_non_planar_enabled(&mut self, enabled: bool) {
+        if self.session.config.non_planar.enabled != enabled {
+            self.session.config.non_planar.enabled = enabled;
+            self.session.sliced = None;
+            self.session.last_gcode = None;
+            self.printability_report = None;
+            self.preset_diff_dirty = true;
+        }
+    }
+
     /// Install an external frame poller callback (used by native Studio to pump IPC bridge requests).
     pub fn set_external_poller(&mut self, poller: ExternalPoller) {
         self.external_poller = Some(poller);
@@ -4640,7 +4651,7 @@ impl LayerCraftApp {
             return;
         };
         let mut root = serde_json::Map::new();
-        for key in ["filament", "process"] {
+        for key in ["filament", "process", "non_planar"] {
             if let (Some(b_sec), Some(a_sec)) = (before_val.get(key), after_val.get(key))
                 && let Some(sec_patch) =
                     collect_plate_patch_diff(base_val.get(key), b_sec, a_sec, false)
@@ -4714,13 +4725,15 @@ impl LayerCraftApp {
         match self.settings_scope {
             SettingsScope::Project => self.revert_section_to_preset(section),
             SettingsScope::ActivePlate => {
-                let key = match section {
+                let patch = match section {
                     ConfigSection::Machine => return,
-                    ConfigSection::Filament => "filament",
-                    ConfigSection::Process => "process",
+                    ConfigSection::Filament => serde_json::json!({ "filament": Value::Null }),
+                    ConfigSection::Process => {
+                        serde_json::json!({ "process": Value::Null, "non_planar": Value::Null })
+                    }
                 };
                 self.patch_active_plate_overrides(
-                    serde_json::json!({ "config_patch": { key: Value::Null } }),
+                    serde_json::json!({ "config_patch": patch }),
                     Some(&format!(
                         "Reset {} field overrides on active plate.",
                         section.label()
@@ -4739,6 +4752,7 @@ impl LayerCraftApp {
                         "config_patch": {
                             "filament": Value::Null,
                             "process": Value::Null,
+                            "non_planar": Value::Null,
                         }
                     }),
                     Some("Reset all field overrides on active plate."),
@@ -5964,5 +5978,50 @@ mod tests {
         app.redo_action();
         app.refresh_preset_diff_if_needed();
         assert!(!app.session.list_plates()[1].has_overrides);
+    }
+
+    #[test]
+    fn finish_tab_non_planar_diff_revert_and_wave_crest_tile_quick_start() {
+        assert!(SampleShape::ALL.contains(&SampleShape::WaveCrestTile));
+
+        let mut app = LayerCraftApp::new(Some(SampleShape::WaveCrestTile));
+        app.set_non_planar_enabled(true);
+        app.session.config.non_planar.max_slope_deg = 12.0;
+        app.refresh_preset_diff_if_needed();
+
+        assert!(sidebar::tab_has_preset_diff(
+            sidebar::SidebarTab::Finish,
+            &app.preset_diff
+        ));
+        assert!(app.diff_hint_for("non_planar.enabled").is_some());
+        assert!(app.diff_hint_for("non_planar.max_slope_deg").is_some());
+
+        app.sidebar_tab = sidebar::SidebarTab::Finish;
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw_input, |ui| app.render_ui(ui));
+        out.textures_delta.clear();
+
+        app.revert_setting("non_planar.max_slope_deg");
+        app.refresh_preset_diff_if_needed();
+        assert!(app.diff_hint_for("non_planar.max_slope_deg").is_none());
+        assert!(app.diff_hint_for("non_planar.enabled").is_some());
+
+        app.run_slice();
+        assert!(app.session.sliced.is_some());
+        assert!(!app.scene.toolpath_beads.is_empty());
+        assert!(
+            app.scene
+                .toolpath_beads
+                .iter()
+                .any(|b| (b[9] - b[8]).abs() > 0.01),
+            "WaveCrestTile conformal slice must produce sloped 3D GPU bead instances"
+        );
     }
 }

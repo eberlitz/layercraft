@@ -22,7 +22,7 @@ pub struct GpuSceneSnapshot {
     pub mesh_verts: Vec<[f32; 10]>,
     pub modifier_verts: Vec<[f32; 10]>,
     pub ghost_verts: Vec<[f32; 10]>,
-    pub toolpath_beads: Vec<[f32; 12]>,
+    pub toolpath_beads: Vec<[f32; 16]>,
     pub layer_ranges: Vec<Range<u32>>,
     pub travel_lines: Vec<[f32; 7]>,
     pub travel_layer_ranges: Vec<Range<u32>>,
@@ -363,7 +363,7 @@ impl ViewportGpuRenderer {
         );
 
         let tpl_attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x3];
-        let inst_attrs = wgpu::vertex_attr_array![2 => Float32x4, 3 => Float32x4, 4 => Float32x4];
+        let inst_attrs = wgpu::vertex_attr_array![2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4];
         let bead_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("layercraft_bead_pipeline"),
             layout: Some(&scene_layout),
@@ -378,7 +378,7 @@ impl ViewportGpuRenderer {
                         attributes: &tpl_attrs,
                     }),
                     Some(wgpu::VertexBufferLayout {
-                        array_stride: 48,
+                        array_stride: 64,
                         step_mode: wgpu::VertexStepMode::Instance,
                         attributes: &inst_attrs,
                     }),
@@ -1068,5 +1068,37 @@ mod tests {
         assert!(bed_plate_visible_for_eye_z(-0.04));
         assert!(!bed_plate_visible_for_eye_z(-0.05));
         assert!(!bed_plate_visible_for_eye_z(-45.0));
+    }
+
+    #[test]
+    fn gpu_scene_snapshot_packs_non_planar_bead_z_endpoints() {
+        let toolpaths = ToolpathInstances {
+            beads: vec![BeadInstance {
+                pa: [10.0, 20.0],
+                pb: [15.0, 20.0],
+                off_a: [0.0, 0.21],
+                off_b: [0.0, 0.21],
+                z_mid_a: 8.1,
+                z_mid_b: 9.4,
+                hz_a: 0.10,
+                hz_b: 0.08,
+                flags: 3,
+                color: [0.8, 0.4, 0.2, 1.0],
+            }],
+            layer_ranges: std::iter::once(0..1).collect(),
+            travel_lines: Vec::new(),
+            travel_layer_ranges: std::iter::once(0..0).collect(),
+            layer_steps: vec![Vec::new()],
+            seam_verts: Vec::new(),
+            seam_layer_ranges: std::iter::once(0..0).collect(),
+        };
+        let snap = GpuSceneSnapshot::from_geometry(1, &[], &[], &[], &[], &[], &toolpaths);
+        assert_eq!(snap.toolpath_beads.len(), 1);
+        let packed = snap.toolpath_beads[0];
+        assert!((packed[8] - 8.1).abs() < 1e-6);
+        assert!((packed[9] - 9.4).abs() < 1e-6);
+        assert!((packed[10] - 0.10).abs() < 1e-6);
+        assert!((packed[11] - 0.08).abs() < 1e-6);
+        assert_eq!(packed[12] as u32, 3);
     }
 }

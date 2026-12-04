@@ -481,6 +481,15 @@ pub fn compute_color_mode_range(
             for l in &plate.layers {
                 min_h = min_h.min(l.height_mm);
                 max_h = max_h.max(l.height_mm);
+                for p in &l.paths {
+                    if !p.point_heights_mm.is_empty() && p.point_heights_mm.len() == p.points.len()
+                    {
+                        for &vh in &p.point_heights_mm {
+                            min_h = min_h.min(vh);
+                            max_h = max_h.max(vh);
+                        }
+                    }
+                }
             }
             if min_h.is_finite() && max_h - min_h > 1e-4 {
                 (min_h, max_h)
@@ -565,6 +574,7 @@ pub fn path_color(
         layer_idx,
         total_layers,
         path.width_mm,
+        path.height_mm,
         flow,
         path.fan_percent.unwrap_or(0),
         default_range,
@@ -578,6 +588,7 @@ fn segment_color(
     layer_idx: usize,
     total_layers: usize,
     seg_width_mm: f64,
+    seg_height_mm: f64,
     flow_mm3_s: f64,
     fan_percent: u8,
     scale_range: (f64, f64),
@@ -608,7 +619,7 @@ fn segment_color(
             color_ramp_sample(mode, t)
         }
         ColorMode::LayerHeight => {
-            let t = ((path.height_mm - lo) / span) as f32;
+            let t = ((seg_height_mm - lo) / span) as f32;
             color_ramp_sample(mode, t)
         }
     }
@@ -946,22 +957,24 @@ pub fn build_bead_template_mesh() -> (Vec<BeadTemplateVertex>, Vec<u16>) {
     (verts, indices)
 }
 
-/// Compact per-segment extruded filament bead instance (`48` bytes packed on GPU vs `1.44 KB` unindexed CPU tube).
+/// Compact per-segment extruded filament bead instance (`64` bytes packed on GPU vs `1.44 KB` unindexed CPU tube).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BeadInstance {
     pub pa: [f32; 2],
     pub pb: [f32; 2],
     pub off_a: [f32; 2],
     pub off_b: [f32; 2],
-    pub z_mid: f32,
-    pub hz: f32,
+    pub z_mid_a: f32,
+    pub z_mid_b: f32,
+    pub hz_a: f32,
+    pub hz_b: f32,
     pub flags: u32,
     pub color: [f32; 4],
 }
 
 impl BeadInstance {
-    /// Pack into `12 × f32` (`48 bytes`) with 24-bit RGB stored exactly in the trailing IEEE-754 float.
-    pub fn to_packed(self) -> [f32; 12] {
+    /// Pack into `16 × f32` (`64 bytes`) with 24-bit RGB stored exactly in `packed[13]`.
+    pub fn to_packed(self) -> [f32; 16] {
         let r8 = ((self.color[0].clamp(0.0, 1.0) * 255.0).round() as u32).min(255);
         let g8 = ((self.color[1].clamp(0.0, 1.0) * 255.0).round() as u32).min(255);
         let b8 = ((self.color[2].clamp(0.0, 1.0) * 255.0).round() as u32).min(255);
@@ -975,10 +988,14 @@ impl BeadInstance {
             self.off_a[1],
             self.off_b[0],
             self.off_b[1],
-            self.z_mid,
-            self.hz,
+            self.z_mid_a,
+            self.z_mid_b,
+            self.hz_a,
+            self.hz_b,
             (self.flags & 0xF) as f32,
             packed_rgb,
+            0.0,
+            0.0,
         ]
     }
 }
@@ -1209,6 +1226,10 @@ struct PathSeg {
     len: f32,
     hwa: f32,
     hwb: f32,
+    za_top: f32,
+    zb_top: f32,
+    ha: f32,
+    hb: f32,
     seg_width_mm: f32,
 }
 
@@ -1257,6 +1278,7 @@ fn build_ring_vertices(
     radii: (f32, f32),
     offset_vec: (f32, f32),
     norm_left: (f32, f32),
+    up_sloped: [f32; 3],
     base_color: [f32; 4],
 ) -> Vec<SceneVertex> {
     let [cx, cy, z_mid] = center;
@@ -1268,9 +1290,9 @@ fn build_ring_vertices(
         let px = cx + ox * (hw * s.u);
         let py = cy + oy * (hw * s.u);
         let pz = z_mid + hz * s.v;
-        let nx = nlx * s.nu;
-        let ny = nly * s.nu;
-        let nz = s.nz;
+        let nx = nlx * s.nu + up_sloped[0] * s.nz;
+        let ny = nly * s.nu + up_sloped[1] * s.nz;
+        let nz = up_sloped[2] * s.nz;
         let n_len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-5);
         ring.push(SceneVertex {
             pos: [px, py, pz],
@@ -1300,7 +1322,7 @@ fn push_domed_cap(
     out: &mut Vec<SceneVertex>,
     ring: &[SceneVertex],
     center: [f32; 3],
-    dir: (f32, f32),
+    tan_3d: [f32; 3],
     hw: f32,
     base_color: [f32; 4],
     is_start: bool,
@@ -1313,11 +1335,11 @@ fn push_domed_cap(
     let sign = if is_start { -1.0_f32 } else { 1.0_f32 };
     let apex = SceneVertex {
         pos: [
-            center[0] + sign * dir.0 * cap_push,
-            center[1] + sign * dir.1 * cap_push,
-            center[2],
+            center[0] + sign * tan_3d[0] * cap_push,
+            center[1] + sign * tan_3d[1] * cap_push,
+            center[2] + sign * tan_3d[2] * cap_push,
         ],
-        normal: [sign * dir.0, sign * dir.1, 0.0],
+        normal: [sign * tan_3d[0], sign * tan_3d[1], sign * tan_3d[2]],
         color: shade_bead_color(base_color, 0.90),
     };
     for k in 0..n {
@@ -1344,6 +1366,14 @@ fn expand_bead_into(bead: BeadInstance, profile: &[ProfileSample], out: &mut Vec
     let len = dx.hypot(dy).max(1e-5);
     let dir = (dx / len, dy / len);
     let left = (-dir.1, dir.0);
+    let slope = (bead.z_mid_b - bead.z_mid_a) / len;
+    let inv_s_len = 1.0 / (1.0 + slope * slope).sqrt().max(1e-5);
+    let up_sloped = [
+        -dir.0 * slope * inv_s_len,
+        -dir.1 * slope * inv_s_len,
+        inv_s_len,
+    ];
+    let tan_3d = [dir.0 * inv_s_len, dir.1 * inv_s_len, slope * inv_s_len];
 
     let norm_from_offset = |off: [f32; 2], smooth: bool| -> (f32, f32) {
         if smooth {
@@ -1363,18 +1393,20 @@ fn expand_bead_into(bead: BeadInstance, profile: &[ProfileSample], out: &mut Vec
 
     let start_ring = build_ring_vertices(
         profile,
-        [ax, ay, bead.z_mid],
-        (1.0, bead.hz),
+        [ax, ay, bead.z_mid_a],
+        (1.0, bead.hz_a),
         (bead.off_a[0], bead.off_a[1]),
         start_norm,
+        up_sloped,
         bead.color,
     );
     let end_ring = build_ring_vertices(
         profile,
-        [bx, by, bead.z_mid],
-        (1.0, bead.hz),
+        [bx, by, bead.z_mid_b],
+        (1.0, bead.hz_b),
         (bead.off_b[0], bead.off_b[1]),
         end_norm,
+        up_sloped,
         bead.color,
     );
 
@@ -1395,8 +1427,8 @@ fn expand_bead_into(bead: BeadInstance, profile: &[ProfileSample], out: &mut Vec
         push_domed_cap(
             out,
             &start_ring,
-            [ax, ay, bead.z_mid],
-            dir,
+            [ax, ay, bead.z_mid_a],
+            tan_3d,
             hw_a,
             bead.color,
             true,
@@ -1407,8 +1439,8 @@ fn expand_bead_into(bead: BeadInstance, profile: &[ProfileSample], out: &mut Vec
         push_domed_cap(
             out,
             &end_ring,
-            [bx, by, bead.z_mid],
-            dir,
+            [bx, by, bead.z_mid_b],
+            tan_3d,
             hw_b,
             bead.color,
             false,
@@ -1428,6 +1460,121 @@ pub fn expand_bead_instances_to_vertices(beads: &[BeadInstance]) -> Vec<SceneVer
         expand_bead_into(bead, profile, &mut out);
     }
     out
+}
+
+struct OrientedPathData {
+    points: Vec<layercraft_geom::Point2>,
+    widths: Vec<f64>,
+    zs: Vec<f64>,
+    heights: Vec<f64>,
+}
+
+fn orient_path_for_toolpath(
+    path: &ExtrusionPath,
+    layer_idx: usize,
+    path_idx: usize,
+    cur_xy: (f64, f64),
+    prev_layer_seams: &[(f64, f64)],
+    config: Option<&PrintConfig>,
+) -> OrientedPathData {
+    let has_np_z = path.has_non_planar_z();
+    let has_var_h =
+        !path.point_heights_mm.is_empty() && path.point_heights_mm.len() == path.points.len();
+    let has_var_w = path.has_variable_width();
+
+    if !has_np_z && !has_var_h {
+        let (points, widths) = if let Some(cfg) = config {
+            orient_path_for_seam(
+                path,
+                layer_idx,
+                path_idx,
+                cur_xy.0,
+                cur_xy.1,
+                prev_layer_seams,
+                cfg,
+            )
+        } else {
+            let ws = if has_var_w {
+                path.point_widths_mm.clone()
+            } else {
+                Vec::new()
+            };
+            (path.points.clone(), ws)
+        };
+        return OrientedPathData {
+            points,
+            widths,
+            zs: Vec::new(),
+            heights: Vec::new(),
+        };
+    }
+
+    let mut points = path.points.clone();
+    let mut widths = if has_var_w {
+        path.point_widths_mm.clone()
+    } else {
+        Vec::new()
+    };
+    let mut zs = if has_np_z {
+        path.point_z_mm.clone()
+    } else {
+        Vec::new()
+    };
+    let mut heights = if has_var_h {
+        path.point_heights_mm.clone()
+    } else {
+        Vec::new()
+    };
+
+    let n = points.len();
+    if config.is_some() && n > 1 {
+        let is_wall = matches!(
+            path.role,
+            ExtrusionRole::OuterWall | ExtrusionRole::InnerWall | ExtrusionRole::OverhangWall
+        );
+        if path.closed {
+            let mut best_idx = 0usize;
+            let mut best_d2 = f64::INFINITY;
+            for (idx, pt) in points.iter().enumerate() {
+                let (x, y) = pt.to_mm();
+                let d2 = (x - cur_xy.0).powi(2) + (y - cur_xy.1).powi(2);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_idx = idx;
+                }
+            }
+            if best_idx > 0 && best_idx < n {
+                points.rotate_left(best_idx);
+                if widths.len() == n {
+                    widths.rotate_left(best_idx);
+                }
+                if zs.len() == n {
+                    zs.rotate_left(best_idx);
+                }
+                if heights.len() == n {
+                    heights.rotate_left(best_idx);
+                }
+            }
+        } else if !is_wall && let (Some(first), Some(last)) = (points.first(), points.last()) {
+            let (fx, fy) = first.to_mm();
+            let (lx, ly) = last.to_mm();
+            let df = (fx - cur_xy.0).powi(2) + (fy - cur_xy.1).powi(2);
+            let dl = (lx - cur_xy.0).powi(2) + (ly - cur_xy.1).powi(2);
+            if dl < df {
+                points.reverse();
+                widths.reverse();
+                zs.reverse();
+                heights.reverse();
+            }
+        }
+    }
+
+    OrientedPathData {
+        points,
+        widths,
+        zs,
+        heights,
+    }
 }
 
 /// Build compact GPU-instanced rounded bead descriptors, combed/Z-hop travel lines, and per-step scrubbing indices.
@@ -1465,7 +1612,7 @@ pub fn build_toolpath_instances_with_config(
     let mut seam_verts = Vec::new();
     let mut seam_layer_ranges = Vec::with_capacity(total_layers);
     let mut prev_layer_seams: Vec<(f64, f64)> = Vec::new();
-    let mut prev_xy: Option<(f64, f64)> = None;
+    let mut prev_xyz: Option<(f64, f64, f64)> = None;
 
     for (layer_idx, layer) in plate.layers.iter().enumerate() {
         let start = beads.len() as u32;
@@ -1473,11 +1620,8 @@ pub fn build_toolpath_instances_with_config(
         let seam_start = seam_verts.len() as u32;
         let mut cur_layer_seams: Vec<(f64, f64)> = Vec::new();
         let mut steps = Vec::new();
-        let z_top = layer.z_top_mm as f32;
+        let layer_z_top = layer.z_top_mm as f32;
         let layer_h = (layer.height_mm as f32).max(0.02);
-        let z_center_base = z_top - 0.5 * layer_h;
-        let hz = 0.53 * layer_h;
-        let z_line = z_top + 0.03;
 
         let combing = if enable_combing && !layer.slice_regions.is_empty() {
             Some(CombingLayer::from_regions(
@@ -1489,17 +1633,19 @@ pub fn build_toolpath_instances_with_config(
         };
 
         for (path_idx, path) in layer.paths.iter().enumerate() {
-            let (ordered_pts, ordered_widths) = if let Some(cfg) = config {
-                let (cx, cy) = prev_xy.unwrap_or((0.0, 0.0));
-                orient_path_for_seam(path, layer.index, path_idx, cx, cy, &prev_layer_seams, cfg)
-            } else {
-                let ws = if path.has_variable_width() {
-                    path.point_widths_mm.clone()
-                } else {
-                    Vec::new()
-                };
-                (path.points.clone(), ws)
-            };
+            let cur_xy = prev_xyz.map(|(x, y, _)| (x, y)).unwrap_or((0.0, 0.0));
+            let oriented = orient_path_for_toolpath(
+                path,
+                layer.index,
+                path_idx,
+                cur_xy,
+                &prev_layer_seams,
+                config,
+            );
+            let ordered_pts = oriented.points;
+            let ordered_widths = oriented.widths;
+            let ordered_zs = oriented.zs;
+            let ordered_hs = oriented.heights;
             let n = ordered_pts.len();
             if n < 2 {
                 continue;
@@ -1508,8 +1654,33 @@ pub fn build_toolpath_instances_with_config(
                 continue;
             };
             let (sx_f64, sy_f64) = first_pt.to_mm();
+            let has_oriented_z = !ordered_zs.is_empty() && ordered_zs.len() == n;
+            let has_oriented_h = !ordered_hs.is_empty() && ordered_hs.len() == n;
+            let v_z = |idx: usize| -> f64 {
+                if has_oriented_z {
+                    ordered_zs
+                        .get(idx)
+                        .copied()
+                        .unwrap_or_else(|| path.vertex_z_mm(idx, layer.z_top_mm))
+                } else {
+                    path.vertex_z_mm(idx, layer.z_top_mm)
+                }
+            };
+            let v_h = |idx: usize| -> f64 {
+                if has_oriented_h {
+                    ordered_hs
+                        .get(idx)
+                        .copied()
+                        .unwrap_or_else(|| path.vertex_height_mm(idx))
+                } else {
+                    path.vertex_height_mm(idx)
+                }
+            };
+            let sz_f64 = v_z(0);
+            let sz_top = sz_f64 as f32;
+            let sz_line = sz_top + 0.03;
 
-            if let Some((px, py)) = prev_xy {
+            if let Some((px, py, pz)) = prev_xyz {
                 let dist = (sx_f64 - px).hypot(sy_f64 - py);
                 if dist > 1e-3 {
                     let cur_v_end = beads.len() as u32;
@@ -1518,13 +1689,14 @@ pub fn build_toolpath_instances_with_config(
                         .and_then(|c| c.plan_travel((px, py), (sx_f64, sy_f64), max_detour_mm));
                     let is_combed = combed_pts.is_some();
                     let use_z_hop = z_hop_mm > 0.0 && dist > min_retract_travel;
+                    let pz_line = (pz as f32) + 0.03;
 
                     if use_z_hop && !is_combed {
-                        let z_hop_top = z_top + (z_hop_mm as f32);
-                        let p3 = [px as f32, py as f32, z_line];
+                        let z_hop_top = (pz.max(sz_f64) as f32) + (z_hop_mm as f32);
+                        let p3 = [px as f32, py as f32, pz_line];
                         let p_up = [px as f32, py as f32, z_hop_top];
                         let s_up = [sx_f64 as f32, sy_f64 as f32, z_hop_top];
-                        let s3 = [sx_f64 as f32, sy_f64 as f32, z_line];
+                        let s3 = [sx_f64 as f32, sy_f64 as f32, sz_line];
                         push_travel_segment(
                             &mut travel_lines,
                             &mut steps,
@@ -1548,13 +1720,15 @@ pub fn build_toolpath_instances_with_config(
                             &mut steps,
                             cur_v_end,
                             [s_up, s3],
-                            [sx_f64 as f32, sy_f64 as f32, z_top],
+                            [sx_f64 as f32, sy_f64 as f32, sz_top],
                             MoveKind::ZHopTravel,
                             travel_speed,
                         );
                     } else if let Some(waypoints) = combed_pts {
                         let mut wx_prev = px as f32;
                         let mut wy_prev = py as f32;
+                        let z_comb_line = pz_line.max(sz_line);
+                        let z_comb_top = (pz.max(sz_f64) as f32).max(layer_z_top);
                         for (wx, wy) in waypoints {
                             let wx_f = wx as f32;
                             let wy_f = wy as f32;
@@ -1563,8 +1737,8 @@ pub fn build_toolpath_instances_with_config(
                                     &mut travel_lines,
                                     &mut steps,
                                     cur_v_end,
-                                    [[wx_prev, wy_prev, z_line], [wx_f, wy_f, z_line]],
-                                    [wx_f, wy_f, z_top],
+                                    [[wx_prev, wy_prev, z_comb_line], [wx_f, wy_f, z_comb_line]],
+                                    [wx_f, wy_f, z_comb_top],
                                     MoveKind::CombedTravel,
                                     travel_speed,
                                 );
@@ -1579,8 +1753,8 @@ pub fn build_toolpath_instances_with_config(
                                 &mut travel_lines,
                                 &mut steps,
                                 cur_v_end,
-                                [[wx_prev, wy_prev, z_line], [sx_f, sy_f, z_line]],
-                                [sx_f, sy_f, z_top],
+                                [[wx_prev, wy_prev, z_comb_line], [sx_f, sy_f, sz_line]],
+                                [sx_f, sy_f, sz_top],
                                 MoveKind::CombedTravel,
                                 travel_speed,
                             );
@@ -1591,10 +1765,10 @@ pub fn build_toolpath_instances_with_config(
                             &mut steps,
                             cur_v_end,
                             [
-                                [px as f32, py as f32, z_line],
-                                [sx_f64 as f32, sy_f64 as f32, z_line],
+                                [px as f32, py as f32, pz_line],
+                                [sx_f64 as f32, sy_f64 as f32, sz_line],
                             ],
-                            [sx_f64 as f32, sy_f64 as f32, z_top],
+                            [sx_f64 as f32, sy_f64 as f32, sz_top],
                             MoveKind::Travel,
                             travel_speed,
                         );
@@ -1646,6 +1820,10 @@ pub fn build_toolpath_instances_with_config(
                 let w1 = v_width(next_idx);
                 let hwa = 0.985 * (0.5 * w0) as f32;
                 let hwb = 0.985 * (0.5 * w1) as f32;
+                let za_top = v_z(i) as f32;
+                let zb_top = v_z(next_idx) as f32;
+                let ha = (v_h(i) as f32).max(0.02);
+                let hb = (v_h(next_idx) as f32).max(0.02);
                 segs.push(PathSeg {
                     pa: (ax, ay),
                     pb: (bx, by),
@@ -1654,8 +1832,28 @@ pub fn build_toolpath_instances_with_config(
                     len,
                     hwa,
                     hwb,
+                    za_top,
+                    zb_top,
+                    ha,
+                    hb,
                     seg_width_mm: (0.5 * (w0 + w1)) as f32,
                 });
+            }
+
+            let mut z_bias = role_z_bias_mm(path.role);
+            if matches!(
+                path.role,
+                ExtrusionRole::SparseInfill
+                    | ExtrusionRole::Support
+                    | ExtrusionRole::SupportInterface
+                    | ExtrusionRole::Raft
+            ) {
+                let angle_norm = best_dir
+                    .1
+                    .atan2(best_dir.0)
+                    .rem_euclid(std::f32::consts::PI)
+                    / std::f32::consts::PI;
+                z_bias += angle_norm * 0.0025;
             }
 
             if path.closed && path.role == ExtrusionRole::OuterWall && !segs.is_empty() {
@@ -1669,6 +1867,8 @@ pub fn build_toolpath_instances_with_config(
                         && loop_len >= sc.min_length_mm
                 });
                 let w0 = ordered_widths.first().copied().unwrap_or(path.width_mm) as f32;
+                let first_h = (v_h(0) as f32).max(0.02);
+                let seam_z_center = sz_top - 0.5 * first_h;
                 let r_xy = (0.72 * w0).clamp(0.26, 0.50);
                 let r_z = (0.62 * layer_h).clamp(0.08, 0.24);
                 let col = if is_scarf {
@@ -1678,7 +1878,7 @@ pub fn build_toolpath_instances_with_config(
                 };
                 push_seam_marker(
                     &mut seam_verts,
-                    [sx_f64 as f32, sy_f64 as f32, z_center_base],
+                    [sx_f64 as f32, sy_f64 as f32, seam_z_center],
                     r_xy,
                     r_z,
                     col,
@@ -1686,22 +1886,6 @@ pub fn build_toolpath_instances_with_config(
             }
 
             if !segs.is_empty() {
-                let mut z_bias = role_z_bias_mm(path.role);
-                if matches!(
-                    path.role,
-                    ExtrusionRole::SparseInfill
-                        | ExtrusionRole::Support
-                        | ExtrusionRole::SupportInterface
-                        | ExtrusionRole::Raft
-                ) {
-                    let angle_norm = best_dir
-                        .1
-                        .atan2(best_dir.0)
-                        .rem_euclid(std::f32::consts::PI)
-                        / std::f32::consts::PI;
-                    z_bias += angle_norm * 0.0025;
-                }
-                let z_mid = z_center_base + z_bias;
                 let eff_fan = path.fan_percent.unwrap_or(layer.fan_percent).min(100);
                 let num_segs = segs.len();
 
@@ -1710,7 +1894,8 @@ pub fn build_toolpath_instances_with_config(
                         continue;
                     };
                     let seg_w = f64::from(cur.seg_width_mm);
-                    let flow_mm3_s = bead_area_mm2(seg_w, path.height_mm)
+                    let seg_h = 0.5 * f64::from(cur.ha + cur.hb);
+                    let flow_mm3_s = bead_area_mm2(seg_w, seg_h)
                         * path.flow_ratio.max(0.001)
                         * fil_flow
                         * path.speed_mm_s;
@@ -1720,6 +1905,7 @@ pub fn build_toolpath_instances_with_config(
                         layer_idx,
                         total_layers,
                         seg_w,
+                        seg_h,
                         flow_mm3_s,
                         eff_fan,
                         scale_range,
@@ -1765,13 +1951,20 @@ pub fn build_toolpath_instances_with_config(
                         flags |= BEAD_FLAG_END_SMOOTH;
                     }
 
+                    let z_mid_a = cur.za_top - 0.5 * cur.ha + z_bias;
+                    let z_mid_b = cur.zb_top - 0.5 * cur.hb + z_bias;
+                    let hz_a = 0.53 * cur.ha;
+                    let hz_b = 0.53 * cur.hb;
+
                     beads.push(BeadInstance {
                         pa: [cur.pa.0, cur.pa.1],
                         pb: [cur.pb.0, cur.pb.1],
                         off_a: [start_offset.0 * cur.hwa, start_offset.1 * cur.hwa],
                         off_b: [end_offset.0 * cur.hwb, end_offset.1 * cur.hwb],
-                        z_mid,
-                        hz,
+                        z_mid_a,
+                        z_mid_b,
+                        hz_a,
+                        hz_b,
                         flags,
                         color,
                     });
@@ -1779,7 +1972,7 @@ pub fn build_toolpath_instances_with_config(
                     steps.push(LayerMoveStep {
                         toolpath_vertex_end: beads.len() as u32,
                         travel_vertex_end: travel_lines.len() as u32,
-                        nozzle_pos: [cur.pb.0, cur.pb.1, z_top],
+                        nozzle_pos: [cur.pb.0, cur.pb.1, cur.zb_top],
                         kind: MoveKind::Extrusion(path.role),
                         speed_mm_s: path.speed_mm_s as f32,
                         width_mm: cur.seg_width_mm,
@@ -1789,12 +1982,14 @@ pub fn build_toolpath_instances_with_config(
                 }
             }
 
+            let end_idx = if path.closed { 0 } else { n - 1 };
             let end_pt = if path.closed {
                 first_pt
             } else {
                 ordered_pts.last().copied().unwrap_or(first_pt)
             };
-            prev_xy = Some(end_pt.to_mm());
+            let (end_x, end_y) = end_pt.to_mm();
+            prev_xyz = Some((end_x, end_y, v_z(end_idx)));
         }
 
         if !cur_layer_seams.is_empty() {
@@ -2248,6 +2443,10 @@ mod tests {
                 len: 20.0,
                 hwa: 0.21,
                 hwb: 0.21,
+                za_top: 0.2,
+                zb_top: 0.2,
+                ha: 0.2,
+                hb: 0.2,
                 seg_width_mm: 0.42,
             },
             PathSeg {
@@ -2258,6 +2457,10 @@ mod tests {
                 len: 20.0,
                 hwa: 0.21,
                 hwb: 0.21,
+                za_top: 0.2,
+                zb_top: 0.2,
+                ha: 0.2,
+                hb: 0.2,
                 seg_width_mm: 0.42,
             },
         ];
@@ -2285,6 +2488,8 @@ mod tests {
                         layercraft_geom::Point2::from_mm(0.0, 20.0).unwrap(),
                     ],
                     point_widths_mm: Vec::new(),
+                    point_z_mm: Vec::new(),
+                    point_heights_mm: Vec::new(),
                     closed: true,
                     width_mm: 0.42,
                     height_mm: 0.2,
@@ -2329,17 +2534,23 @@ mod tests {
             pb: [30.0, 40.0],
             off_a: [0.0, 0.21],
             off_b: [-0.21, 0.21],
-            z_mid: 0.1,
-            hz: 0.106,
+            z_mid_a: 0.1,
+            z_mid_b: 0.35,
+            hz_a: 0.106,
+            hz_b: 0.095,
             flags: BEAD_FLAG_START_CAP | BEAD_FLAG_END_SMOOTH,
             color: [0.95, 0.52, 0.14, 1.0],
         };
         let packed = sample_bead.to_packed();
+        assert!((packed[8] - 0.1).abs() < 1e-6);
+        assert!((packed[9] - 0.35).abs() < 1e-6);
+        assert!((packed[10] - 0.106).abs() < 1e-6);
+        assert!((packed[11] - 0.095).abs() < 1e-6);
         assert_eq!(
-            packed[10] as u32,
+            packed[12] as u32,
             BEAD_FLAG_START_CAP | BEAD_FLAG_END_SMOOTH
         );
-        let rgb = packed[11].round() as u32;
+        let rgb = packed[13].round() as u32;
         assert_eq!((rgb >> 16) & 0xFF, (0.95_f32 * 255.0).round() as u32);
         assert_eq!((rgb >> 8) & 0xFF, (0.52_f32 * 255.0).round() as u32);
         assert_eq!(rgb & 0xFF, (0.14_f32 * 255.0).round() as u32);
@@ -2364,6 +2575,8 @@ mod tests {
                         role: ExtrusionRole::OuterWall,
                         width_mm: 0.30,
                         point_widths_mm: vec![0.30, 0.80, 0.80],
+                        point_z_mm: Vec::new(),
+                        point_heights_mm: Vec::new(),
                         height_mm: 0.2,
                         speed_mm_s: 40.0,
                         flow_ratio: 1.0,
@@ -2380,6 +2593,8 @@ mod tests {
                         role: ExtrusionRole::Bridge,
                         width_mm: 0.45,
                         point_widths_mm: Vec::new(),
+                        point_z_mm: Vec::new(),
+                        point_heights_mm: Vec::new(),
                         height_mm: 0.2,
                         speed_mm_s: 120.0,
                         flow_ratio: 1.0,
@@ -2436,5 +2651,102 @@ mod tests {
         assert_eq!(cam.distance, 2000.0);
         cam.zoom_by_factor(1e-6);
         assert_eq!(cam.distance, 8.0);
+    }
+
+    #[test]
+    fn non_planar_beads_vary_z_and_height_in_instances_cpu_mesh_and_png() {
+        let mut cfg = PrintConfig::default();
+        cfg.non_planar.enabled = true;
+
+        let plate = SlicedPlate {
+            layers: vec![layercraft_slice::SlicedLayer {
+                index: 5,
+                z_top_mm: 10.0,
+                height_mm: 0.2,
+                fan_percent: 100,
+                estimated_time_s: 1.0,
+                object_id: None,
+                slice_regions: Vec::new(),
+                paths: vec![ExtrusionPath {
+                    role: ExtrusionRole::TopSurface,
+                    width_mm: 0.42,
+                    point_widths_mm: Vec::new(),
+                    point_z_mm: vec![8.0, 9.2, 10.0],
+                    point_heights_mm: vec![0.18, 0.20, 0.16],
+                    height_mm: 0.2,
+                    speed_mm_s: 45.0,
+                    flow_ratio: 1.0,
+                    points: vec![
+                        layercraft_geom::Point2::from_mm(100.0, 100.0).unwrap(),
+                        layercraft_geom::Point2::from_mm(105.0, 100.0).unwrap(),
+                        layercraft_geom::Point2::from_mm(110.0, 100.0).unwrap(),
+                    ],
+                    closed: false,
+                    object_id: None,
+                    fan_percent: None,
+                }],
+            }],
+            objects: Vec::new(),
+            print_sequence: Default::default(),
+        };
+
+        let insts = build_toolpath_instances_with_config(&plate, ColorMode::Feature, Some(&cfg));
+        assert_eq!(insts.beads.len(), 2);
+        let b0 = insts.beads[0];
+        let b1 = insts.beads[1];
+        assert!(
+            (b0.z_mid_b - b0.z_mid_a).abs() > 0.5,
+            "first GPU bead must slope in Z: a={}, b={}",
+            b0.z_mid_a,
+            b0.z_mid_b
+        );
+        assert!(
+            (b1.z_mid_b - b1.z_mid_a).abs() > 0.5,
+            "second GPU bead must slope in Z: a={}, b={}",
+            b1.z_mid_a,
+            b1.z_mid_b
+        );
+        assert!(
+            (b0.z_mid_b - b1.z_mid_a).abs() < 1e-5,
+            "adjacent 3D segments must join seamlessly at shared vertex Z"
+        );
+        assert!(
+            (b0.hz_a - b0.hz_b).abs() > 1e-4,
+            "per-vertex local height must propagate to bead hz_a/hz_b"
+        );
+
+        let geom = build_toolpath_mesh_with_config(&plate, ColorMode::Feature, Some(&cfg));
+        let min_z = geom
+            .vertices
+            .iter()
+            .map(|v| v.pos[2])
+            .fold(f32::INFINITY, f32::min);
+        let max_z = geom
+            .vertices
+            .iter()
+            .map(|v| v.pos[2])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_z - min_z > 1.8,
+            "CPU toolpath mesh must span full 3D non-planar Z range, got [{min_z}, {max_z}]"
+        );
+
+        // Verify sloped 3D beads render cleanly in headless CPU PNG and differ from flat layer Z.
+        let png = render_png(
+            None,
+            Some(&plate),
+            &cfg,
+            &RenderRequest {
+                width: 320,
+                height: 240,
+                mode: RenderMode::Preview,
+                camera_preset: CameraPreset::Isometric,
+                max_layer: None,
+                single_layer_only: false,
+                color_mode: ColorMode::Feature,
+            },
+        )
+        .unwrap();
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
     }
 }

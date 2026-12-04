@@ -60,7 +60,8 @@ struct BeadVertIn {
     @location(1) norm_ao: vec3<f32>,
     @location(2) p01: vec4<f32>,
     @location(3) off01: vec4<f32>,
-    @location(4) bead_meta: vec4<f32>,
+    @location(4) z_hz01: vec4<f32>,
+    @location(5) bead_meta: vec4<f32>,
 };
 
 @vertex
@@ -69,10 +70,12 @@ fn vs_bead(in: BeadVertIn) -> LitOut {
     let pb = in.p01.zw;
     let off_a = in.off01.xy;
     let off_b = in.off01.zw;
-    let z_mid = in.bead_meta.x;
-    let hz = in.bead_meta.y;
-    let flags = u32(max(in.bead_meta.z, 0.0) + 0.5);
-    let packed_rgb = u32(max(in.bead_meta.w, 0.0) + 0.5);
+    let z_mid_a = in.z_hz01.x;
+    let z_mid_b = in.z_hz01.y;
+    let hz_a = in.z_hz01.z;
+    let hz_b = in.z_hz01.w;
+    let flags = u32(max(in.bead_meta.x, 0.0) + 0.5);
+    let packed_rgb = u32(max(in.bead_meta.y, 0.0) + 0.5);
     let base_rgb = vec3<f32>(
         f32((packed_rgb >> 16u) & 255u) / 255.0,
         f32((packed_rgb >> 8u) & 255u) / 255.0,
@@ -83,6 +86,10 @@ fn vs_bead(in: BeadVertIn) -> LitOut {
     let len = max(length(d), 1e-5);
     let dir = d / len;
     let left = vec2<f32>(-dir.y, dir.x);
+    let dz = z_mid_b - z_mid_a;
+    let slope = dz / len;
+    let up_sloped = normalize(vec3<f32>(-dir.x * slope, -dir.y * slope, 1.0));
+    let tan_3d = normalize(vec3<f32>(dir.x, dir.y, slope));
 
     let cap_push = in.uv_t_cap.w;
     var world_pos: vec3<f32>;
@@ -93,13 +100,13 @@ fn vs_bead(in: BeadVertIn) -> LitOut {
         if cap_push < 0.0 {
             let has_cap = (flags & 1u) != 0u;
             let push = select(0.0, min(0.35 * length(off_a), 0.25), has_cap);
-            world_pos = vec3<f32>(pa - dir * push, z_mid);
-            normal = vec3<f32>(-dir.x, -dir.y, 0.0);
+            world_pos = vec3<f32>(pa, z_mid_a) - tan_3d * push;
+            normal = -tan_3d;
         } else {
             let has_cap = (flags & 2u) != 0u;
             let push = select(0.0, min(0.35 * length(off_b), 0.25), has_cap);
-            world_pos = vec3<f32>(pb + dir * push, z_mid);
-            normal = vec3<f32>(dir.x, dir.y, 0.0);
+            world_pos = vec3<f32>(pb, z_mid_b) + tan_3d * push;
+            normal = tan_3d;
         }
     } else {
         let u = in.uv_t_cap.x;
@@ -109,6 +116,8 @@ fn vs_bead(in: BeadVertIn) -> LitOut {
         let nz = in.norm_ao.y;
 
         let center_xy = mix(pa, pb, t);
+        let z_mid = mix(z_mid_a, z_mid_b, t);
+        let hz = mix(hz_a, hz_b, t);
         let off_vec = mix(off_a, off_b, t);
         world_pos = vec3<f32>(center_xy + off_vec * u, z_mid + hz * v);
 
@@ -117,7 +126,7 @@ fn vs_bead(in: BeadVertIn) -> LitOut {
         if use_smooth && length(off_vec) > 1e-5 {
             norm_xy = normalize(off_vec);
         }
-        normal = normalize(vec3<f32>(norm_xy * nu, nz));
+        normal = normalize(vec3<f32>(norm_xy * nu, 0.0) + up_sloped * nz);
     }
 
     var out: LitOut;

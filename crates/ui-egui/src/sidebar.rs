@@ -64,7 +64,7 @@ impl SidebarTab {
     }
 }
 
-fn tab_has_preset_diff(tab: SidebarTab, diff: &ConfigDiffReport) -> bool {
+pub(crate) fn tab_has_preset_diff(tab: SidebarTab, diff: &ConfigDiffReport) -> bool {
     if diff.is_empty() {
         return false;
     }
@@ -180,6 +180,7 @@ fn tab_has_preset_diff(tab: SidebarTab, diff: &ConfigDiffReport) -> bool {
         SidebarTab::Finish => diff.entries.iter().any(|e| {
             e.path.starts_with("process.ironing.")
                 || e.path.starts_with("process.scarf_seam.")
+                || e.path.starts_with("non_planar.")
                 || matches!(
                     e.path.as_str(),
                     "process.arc_fitting" | "process.arc_tolerance_mm"
@@ -2520,6 +2521,14 @@ const SETTINGS_CARDS: &[SettingsCardMeta] = &[
         requires_tree_support: false,
         body: sec_finish_arc,
     },
+    SettingsCardMeta {
+        tab: SidebarTab::Finish,
+        id: "fin_non_planar",
+        title: "Non-Planar Top Surface (Experimental)",
+        keywords: "non-planar nonplanar conformal top surface slope clearance chord layers finish",
+        requires_tree_support: false,
+        body: sec_finish_non_planar,
+    },
 ];
 
 fn render_settings_cards_for(
@@ -4284,6 +4293,87 @@ fn sec_finish_arc(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) 
                 &mut cfg.process.arc_tolerance_mm,
                 0.002..=0.5,
                 0.005,
+                "mm",
+            );
+        },
+    );
+}
+
+fn sec_finish_non_planar(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) {
+    diff_row(
+        app,
+        ui,
+        p,
+        "Enable conformal top",
+        "non_planar.enabled",
+        |ui, cfg| {
+            toggle_switch(ui, p, &mut cfg.non_planar.enabled);
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Max slope",
+        "non_planar.max_slope_deg",
+        |ui, cfg| {
+            unit_drag(ui, &mut cfg.non_planar.max_slope_deg, 1.0..=60.0, 0.5, "°");
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Nozzle clearance",
+        "non_planar.nozzle_clearance_deg",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.non_planar.nozzle_clearance_deg,
+                1.0..=85.0,
+                0.5,
+                "°",
+            );
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Tip clearance",
+        "non_planar.nozzle_tip_clearance_mm",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.non_planar.nozzle_tip_clearance_mm,
+                0.1..=50.0,
+                0.1,
+                "mm",
+            );
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Conformal layers",
+        "non_planar.conformal_layers",
+        |ui, cfg| {
+            unit_drag(ui, &mut cfg.non_planar.conformal_layers, 1..=20, 0.25, "");
+        },
+    );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Chord length",
+        "non_planar.chord_length_mm",
+        |ui, cfg| {
+            unit_drag(
+                ui,
+                &mut cfg.non_planar.chord_length_mm,
+                0.05..=10.0,
+                0.05,
                 "mm",
             );
         },

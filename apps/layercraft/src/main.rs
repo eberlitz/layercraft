@@ -21,7 +21,7 @@ use layercraft_viewport_gpu::{ViewportGpuRenderer, install_renderer};
 struct Args {
     /// Optional STL or 3MF file to open at startup.
     file: Option<PathBuf>,
-    /// Optional built-in sample primitive (`cube20`, `cylinder`, `hollow_tube`, `stepped_block`, `thin_rib`, `bridge_arch`, `dome`, `tapered_wedge`).
+    /// Optional built-in sample primitive (`cube20`, `cylinder`, `hollow_tube`, `stepped_block`, `thin_rib`, `bridge_arch`, `dome`, `tapered_wedge`, `wave_crest_tile`).
     #[arg(long)]
     sample: Option<String>,
     /// Optional initial color theme (`dark`, `light`, `system`).
@@ -30,6 +30,9 @@ struct Args {
     /// Automatically slice on startup and switch to Preview view.
     #[arg(long)]
     preview: bool,
+    /// Enable non-planar conformal top surface slicing before slicing.
+    #[arg(long)]
+    non_planar: bool,
     /// Open directly on the Home / Recent Projects launcher view.
     #[arg(long)]
     home: bool,
@@ -59,6 +62,7 @@ fn parse_sample(name: &str) -> SampleShape {
         "bridge_arch" | "bridge" => SampleShape::BridgeArch,
         "dome" | "hemisphere" => SampleShape::Dome,
         "tapered_wedge" | "wedge" => SampleShape::TaperedWedge,
+        "wave_crest_tile" | "wave_tile" | "wave" => SampleShape::WaveCrestTile,
         _ => SampleShape::Cube20,
     }
 }
@@ -76,6 +80,7 @@ fn build_app(
     sample: Option<SampleShape>,
     theme: Option<ThemeMode>,
     preview: bool,
+    non_planar: bool,
     home: bool,
 ) -> LayerCraftApp {
     let mut app = if home || (initial_bytes.is_none() && sample.is_none() && !preview) {
@@ -90,6 +95,9 @@ fn build_app(
     }
     if let Some(mode) = theme {
         app.set_theme_mode(mode);
+    }
+    if non_planar {
+        app.set_non_planar_enabled(true);
     }
     if preview {
         app.run_slice();
@@ -291,6 +299,7 @@ fn main() -> ExitCode {
     let sample = args.sample.as_deref().map(parse_sample);
     let theme = args.theme.as_deref().map(parse_theme);
     let preview = args.preview;
+    let non_planar = args.non_planar;
 
     let initial_bytes = match args.file {
         Some(path) => match std::fs::read(&path) {
@@ -306,7 +315,7 @@ fn main() -> ExitCode {
     let home = args.home;
 
     if let Some(screenshot_path) = args.screenshot {
-        let mut app = build_app(initial_bytes, sample, theme, preview, home);
+        let mut app = build_app(initial_bytes, sample, theme, preview, non_planar, home);
         let w = args.width.clamp(320, 3840);
         let h = args.height.clamp(240, 2160);
         if let Err(e) = render_headless_screenshot(&mut app, &screenshot_path, w, h) {
@@ -336,7 +345,7 @@ fn main() -> ExitCode {
             if let Some(rs) = cc.wgpu_render_state.as_ref() {
                 install_renderer(rs);
             }
-            let mut app = build_app(initial_bytes, sample, theme, preview, home);
+            let mut app = build_app(initial_bytes, sample, theme, preview, non_planar, home);
             if !args.no_bridge {
                 let ctx = cc.egui_ctx.clone();
                 match StudioBridgeHost::bind(
