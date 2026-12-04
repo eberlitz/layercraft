@@ -154,8 +154,9 @@ impl MeshTopSurfaceSampler {
 
         let mut upward_cells = vec![Vec::new(); total_cells];
         for (idx, t) in upward_tris.iter().enumerate() {
-            let (gx0, gx1, gy0, gy1) =
-                cell_range(t.min_x, t.max_x, t.min_y, t.max_y, min_x, min_y, cell_size, nx, ny);
+            let (gx0, gx1, gy0, gy1) = cell_range(
+                t.min_x, t.max_x, t.min_y, t.max_y, min_x, min_y, cell_size, nx, ny,
+            );
             for gy in gy0..=gy1 {
                 for gx in gx0..=gx1 {
                     if let Some(cell) = upward_cells.get_mut(gy * nx + gx) {
@@ -167,8 +168,9 @@ impl MeshTopSurfaceSampler {
 
         let mut all_cells = vec![Vec::new(); total_cells];
         for (idx, t) in all_tris.iter().enumerate() {
-            let (gx0, gx1, gy0, gy1) =
-                cell_range(t.min_x, t.max_x, t.min_y, t.max_y, min_x, min_y, cell_size, nx, ny);
+            let (gx0, gx1, gy0, gy1) = cell_range(
+                t.min_x, t.max_x, t.min_y, t.max_y, min_x, min_y, cell_size, nx, ny,
+            );
             for gy in gy0..=gy1 {
                 for gx in gx0..=gx1 {
                     if let Some(cell) = all_cells.get_mut(gy * nx + gx) {
@@ -366,12 +368,12 @@ fn cell_range(
     nx: usize,
     ny: usize,
 ) -> (usize, usize, usize, usize) {
-    let gx0 = (((min_x - grid_min_x) / cell_size).floor() as isize).clamp(0, (nx - 1) as isize)
-        as usize;
+    let gx0 =
+        (((min_x - grid_min_x) / cell_size).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
     let gx1 =
         (((max_x - grid_min_x) / cell_size).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
-    let gy0 = (((min_y - grid_min_y) / cell_size).floor() as isize).clamp(0, (ny - 1) as isize)
-        as usize;
+    let gy0 =
+        (((min_y - grid_min_y) / cell_size).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
     let gy1 =
         (((max_y - grid_min_y) / cell_size).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
     (gx0.min(gx1), gx0.max(gx1), gy0.min(gy1), gy0.max(gy1))
@@ -431,7 +433,8 @@ fn triangle_hits_cone(
 
     // 2. Check if vertical ray at (ox, oy) passes through the clipped triangle above oz + eps.
     for i in 1..(clipped.len() - 1) {
-        if let (Some(&p0), Some(&p1), Some(&p2)) = (clipped.first(), clipped.get(i), clipped.get(i + 1))
+        if let (Some(&p0), Some(&p1), Some(&p2)) =
+            (clipped.first(), clipped.get(i), clipped.get(i + 1))
             && let Some(z_hit) = barycentric_z_if_inside(p0, p1, p2, ox, oy)
             && z_hit > z_cut
         {
@@ -497,11 +500,7 @@ fn segment_hits_cone(
     let dz1 = p1.z - z_split;
     if dz0 * dz1 < 0.0 && (p1.z - p0.z).abs() > 1e-12 {
         let t = ((z_split - p0.z) / (p1.z - p0.z)).clamp(0.0, 1.0);
-        let pm = Point3::new(
-            p0.x + t * (p1.x - p0.x),
-            p0.y + t * (p1.y - p0.y),
-            z_split,
-        );
+        let pm = Point3::new(p0.x + t * (p1.x - p0.x), p0.y + t * (p1.y - p0.y), z_split);
         return segment_piece_hits_cone(p0, pm, ox, oy, oz, eps, tip_clear, tan_tip, tan_shroud)
             || segment_piece_hits_cone(pm, p1, ox, oy, oz, eps, tip_clear, tan_tip, tan_shroud);
     }

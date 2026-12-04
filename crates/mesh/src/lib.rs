@@ -1618,7 +1618,11 @@ fn build_wave_crest_tile() -> Vec<Triangle> {
         for &(bx, by) in &perim {
             let x = t * bx;
             let y = t * by;
-            let z = if k == rings { bulk_z } else { top_z_at(t, x, y) };
+            let z = if k == rings {
+                bulk_z
+            } else {
+                top_z_at(t, x, y)
+            };
             pts.push(Point3::new(x, y, z));
         }
         ring_pts.push(pts);

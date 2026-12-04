@@ -8,9 +8,9 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::{
-    BrimType, ConfigError, DraftShieldMode, GcodeFlavor, InfillPattern, IroningType, NonPlanarConfig,
-    NonPlanarMode, PrintConfig, SeamPosition, SupportStyle, SurfacePattern, ThumbnailFormat,
-    ThumbnailSize, WallGenerator, WallOrder, ZHopType,
+    BrimType, ConfigError, DraftShieldMode, GcodeFlavor, InfillPattern, IroningType,
+    NonPlanarConfig, NonPlanarMode, PrintConfig, SeamPosition, SupportStyle, SurfacePattern,
+    ThumbnailFormat, ThumbnailSize, WallGenerator, WallOrder, ZHopType,
 };
 
 /// Maximum inheritance chain length allowed when resolving profiles.

@@ -45,7 +45,8 @@ pub(crate) fn apply_conformal_top_to_object_layers(
         return Ok(Vec::new());
     }
 
-    let Some(analysis) = analyze_conformal_regions(prepared_mesh, planar_layers, config, z_shift_mm)?
+    let Some(analysis) =
+        analyze_conformal_regions(prepared_mesh, planar_layers, config, z_shift_mm)?
     else {
         return Ok(Vec::new());
     };
@@ -527,7 +528,8 @@ fn trim_planar_layers_for_conformal(
     object_id: Option<u64>,
     z_shift_mm: f64,
 ) -> Result<(), SliceError> {
-    let shell_thickness = (config.non_planar.conformal_layers as f64) * config.process.layer_height_mm;
+    let shell_thickness =
+        (config.non_planar.conformal_layers as f64) * config.process.layer_height_mm;
     let z_cutoff_min = analysis.min_region_z - shell_thickness + 0.02;
 
     let mut emptied_by_trim = vec![false; planar_layers.len()];
@@ -559,7 +561,11 @@ fn trim_planar_layers_for_conformal(
             continue;
         }
         let trim_union = union_polygons(&trim_cells)?;
-        let trim_expanded = offset(&trim_union, mm_to_nm(0.5 * analysis.step)?, JoinType::Square)?;
+        let trim_expanded = offset(
+            &trim_union,
+            mm_to_nm(0.5 * analysis.step)?,
+            JoinType::Square,
+        )?;
         let region_expanded = offset(&analysis.regions, mm_to_nm(0.05)?, JoinType::Square)?;
         let trim_mask = intersection(&trim_expanded, &region_expanded)?;
         if trim_mask.is_empty() {
@@ -640,8 +646,9 @@ fn trim_path_against_mask(
             max_y = max_y.max(p.y);
         }
         let crosses_any = trim_mask.iter().any(|ex| {
-            ex.aabb()
-                .is_some_and(|bb| max_x >= bb.min.x && min_x <= bb.max.x && max_y >= bb.min.y && min_y <= bb.max.y)
+            ex.aabb().is_some_and(|bb| {
+                max_x >= bb.min.x && min_x <= bb.max.x && max_y >= bb.min.y && min_y <= bb.max.y
+            })
         });
         if !crosses_any {
             return Ok(vec![path]);
@@ -783,7 +790,8 @@ fn collect_planar_obstructions(
     object_id: Option<u64>,
     z_shift_mm: f64,
 ) -> PlanarObstructionGrid {
-    let shell_thickness = (config.non_planar.conformal_layers as f64) * config.process.layer_height_mm;
+    let shell_thickness =
+        (config.non_planar.conformal_layers as f64) * config.process.layer_height_mm;
     let min_relevant_z = analysis.min_region_z + z_shift_mm - shell_thickness - 0.1;
 
     let mut points = Vec::new();
@@ -1192,8 +1200,7 @@ fn sample_surface_with_fallback(
     for radius in [0.05, 0.2, 0.5] {
         for k in 0..8 {
             let ang = (k as f64) * std::f64::consts::FRAC_PI_4;
-            if let Some(s) =
-                sampler.sample_at(x_mm + radius * ang.cos(), y_mm + radius * ang.sin())
+            if let Some(s) = sampler.sample_at(x_mm + radius * ang.cos(), y_mm + radius * ang.sin())
             {
                 return Some(s);
             }
@@ -1385,12 +1392,42 @@ mod tests {
         // Completely shadowed by the 18 mm tall wall at x=8 (< 20 deg nozzle cone).
         let p = Point3::new;
         let quads = [
-            (p(8.0, 0.0, 0.0), p(8.0, 20.0, 0.0), p(16.0, 20.0, 0.0), p(16.0, 0.0, 0.0)),
-            (p(8.0, 0.0, 4.0), p(16.0, 0.0, 5.2), p(16.0, 20.0, 5.2), p(8.0, 20.0, 4.0)),
-            (p(8.0, 0.0, 0.0), p(16.0, 0.0, 0.0), p(16.0, 0.0, 5.2), p(8.0, 0.0, 4.0)),
-            (p(8.0, 20.0, 0.0), p(8.0, 20.0, 4.0), p(16.0, 20.0, 5.2), p(16.0, 20.0, 0.0)),
-            (p(8.0, 0.0, 0.0), p(8.0, 0.0, 4.0), p(8.0, 20.0, 4.0), p(8.0, 20.0, 0.0)),
-            (p(16.0, 0.0, 0.0), p(16.0, 20.0, 0.0), p(16.0, 20.0, 5.2), p(16.0, 0.0, 5.2)),
+            (
+                p(8.0, 0.0, 0.0),
+                p(8.0, 20.0, 0.0),
+                p(16.0, 20.0, 0.0),
+                p(16.0, 0.0, 0.0),
+            ),
+            (
+                p(8.0, 0.0, 4.0),
+                p(16.0, 0.0, 5.2),
+                p(16.0, 20.0, 5.2),
+                p(8.0, 20.0, 4.0),
+            ),
+            (
+                p(8.0, 0.0, 0.0),
+                p(16.0, 0.0, 0.0),
+                p(16.0, 0.0, 5.2),
+                p(8.0, 0.0, 4.0),
+            ),
+            (
+                p(8.0, 20.0, 0.0),
+                p(8.0, 20.0, 4.0),
+                p(16.0, 20.0, 5.2),
+                p(16.0, 20.0, 0.0),
+            ),
+            (
+                p(8.0, 0.0, 0.0),
+                p(8.0, 0.0, 4.0),
+                p(8.0, 20.0, 4.0),
+                p(8.0, 20.0, 0.0),
+            ),
+            (
+                p(16.0, 0.0, 0.0),
+                p(16.0, 20.0, 0.0),
+                p(16.0, 20.0, 5.2),
+                p(16.0, 0.0, 5.2),
+            ),
         ];
         for (a, b, c, d) in quads {
             valley_tris.push(Triangle::new(a, b, c));
