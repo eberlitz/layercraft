@@ -1,6 +1,6 @@
 # LayerCraft
 
-A clean-room, pure-Rust experimental 3D slicing workbench (`MIT OR Apache-2.0`).
+An independent, pure-Rust experimental 3D slicing workbench (`AGPL-3.0-or-later`).
 
 Built to cheaply prototype, verify, and physically print new slicing techniques—without fighting a 500k-LOC C++/AGPL monolith or rebuilding `.3mf` I/O, mesh repair, toolpath previewing, and printer uploads in throwaway scripts.
 
@@ -11,7 +11,7 @@ Built to cheaply prototype, verify, and physically print new slicing techniques�
 - **Isolated Rust crate seams:** Edit mesh repair, 2D offsetting, infill, tree supports, seam ramping, or G-code emission inside a single `L0`–`L5` layered crate without monolithic C++ rebuilds.
 - **Real printing plumbing already solved:** Multi-plate `.3mf` projects, topology-safe mesh repair, Arachne variable-width walls, organic tree supports, scarf seams, ironing, `.bgcode` v1 with thumbnails, and PrusaLink/OctoPrint/Moonraker LAN upload work out of the box.
 - **Built-in A/B verification & safety:** Compare experiments quantitatively (`compare_slices` 2D swept-width IoU), visually (`compare_screenshot` `A | B | Diff`), and physically (`evaluate_gcode`), backed by analytic + black-box `OrcaSlicer` oracle checks (`6/6`) and an 11-tier complexity ladder (`47/47`).
-- **Crash-free, permissive & WASM-ready:** `unsafe_code = "forbid"`, Clippy denies `unwrap`/`expect`/`panic`/unchecked indexing in non-test code, geometry runs in deterministic fixed-point `i64` nanometers, and `L0`–`L4` + Web Worker Studio compile to `wasm32-unknown-unknown` for zero-server browser demos.
+- **Crash-free & WASM-ready:** `unsafe_code = "forbid"`, Clippy denies `unwrap`/`expect`/`panic`/unchecked indexing in non-test code, geometry runs in deterministic fixed-point `i64` nanometers, and `L0`–`L4` + Web Worker Studio compile to `wasm32-unknown-unknown` for zero-server browser demos.
 - **Automatable & agent-drivable:** Every slicer and UI action goes through typed schemas in `layercraft-engine`, exposed via CLI (`layercraft-cli run`) and MCP (`layercraft-cli mcp` standalone or attached to a live Studio window).
 
 ## Non-Goals
@@ -83,8 +83,10 @@ See [docs/mcp.md](docs/mcp.md) for `--connect` / `--standalone` flags and tool s
 - [docs/core-one-signoff.md](docs/core-one-signoff.md) — physical validation log on Prusa CORE One+ HF
 - [ROADMAP.md](ROADMAP.md) & [AGENTS.md](AGENTS.md) — phase history, open work, and agent rules
 
-## Clean-Room Policy & Licence
+## Licence, Provenance & Safety
 
-Dual-licensed under **[MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE)** with **zero GPL, LGPL, or AGPL code**. Third-party dependencies are audited against a permissive allowlist in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt) (`cargo xtask licences --check`). Contributors and AI agents follow strict [clean-room rules](AGENTS.md) and never inspect, copy, translate, or link copyleft slicers (`OrcaSlicer`, `PrusaSlicer`, `BambuStudio`, `CuraEngine`, `Slic3r`) or C++ geometry kernels (`CGAL`, `OpenCASCADE`).
+Licensed under **[GNU AGPL-3.0-or-later](LICENSE)**.
 
-LayerCraft is an independent project and is not affiliated with, sponsored by, or endorsed by any third-party slicer or printer vendor; see [DISCLAIMER.md](DISCLAIMER.md) and [ATTRIBUTION.md](ATTRIBUTION.md).
+**Why AGPL-3.0-or-later?** LayerCraft was built with AI coding assistants whose foundation models were likely trained on public GPL/AGPL 3D slicer repositories (`Slic3r`, `PrusaSlicer`, `OrcaSlicer`, `BambuStudio`, `CuraEngine`). Even though contributors and agents do **not** read, copy, port, or link copyleft source code, assets, vendor profile trees, or dependencies during development—and all third-party crates remain audited permissive in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt) (`cargo xtask licences --check`)—AI-assisted code cannot claim strict legal "clean-room" isolation. Licensing under `AGPL-3.0-or-later` respects the copyleft ecosystem and avoids any ambiguity.
+
+**No Warranty & Hardware Safety:** This software is provided **AS-IS** without warranty of any kind ([LICENSE](LICENSE), [DISCLAIMER.md](DISCLAIMER.md)). Generated `.gcode` / `.bgcode` drives heated nozzles, beds, and motion hardware—always inspect toolpaths, temperatures, and travel bounds before printing. LayerCraft is an independent project and is not affiliated with, sponsored by, or endorsed by any third-party slicer or printer vendor; see [ATTRIBUTION.md](ATTRIBUTION.md).

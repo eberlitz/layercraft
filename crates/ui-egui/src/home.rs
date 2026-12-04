@@ -83,7 +83,7 @@ fn draw_hero_strip(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette,
                         );
                         ui.label(
                             RichText::new(
-                                "Clean-room 3D slicer for desktop & browser · Drop a .3mf or .stl anytime",
+                                "Pure-Rust 3D slicer for desktop & browser · Drop a .3mf or .stl anytime",
                             )
                             .size(12.0)
                             .color(p.text_secondary),

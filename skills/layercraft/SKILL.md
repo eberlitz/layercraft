@@ -1,6 +1,6 @@
 ---
 name: layercraft
-description: "Workflow guide for driving LayerCraft's clean-room 3D printer slicer over MCP, including connecting to a live LayerCraft Studio desktop window, running Printability/DFM diagnostics, comparing parameter variants, and exporting verified G-code."
+description: "Workflow guide for driving LayerCraft's pure-Rust 3D printer slicer over MCP, including connecting to a live LayerCraft Studio desktop window, running Printability/DFM diagnostics, comparing parameter variants, and exporting verified G-code."
 ---
 
 # LayerCraft Agent Slicing Guide

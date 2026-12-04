@@ -1,9 +1,9 @@
 ---
 name: layercraft-ground-rules
-description: "Use before adding any dependency, algorithm reference, test oracle, or profile asset to LayerCraft. Enforces strict clean-room independence from GPL/LGPL/AGPL slicers and permissive licensing."
+description: "Use before adding any dependency, algorithm reference, test oracle, or profile asset to LayerCraft. Enforces no-copying independence from GPL/LGPL/AGPL slicers and permissive third-party dependencies."
 ---
 
-# Clean-Room Independence & Permissive Licensing
+# No-Copying Independence & Permissive Dependencies
 
 ## Never Read or Link Copyleft Slicer Code
 - **Strictly forbidden sources (do not read, clone, decompile, copy, or link):** OrcaSlicer, PrusaSlicer, BambuStudio, SuperSlicer, CuraEngine, Slic3r, CGAL, OpenCASCADE, or any other `GPL`, `LGPL`, or `AGPL` codebase.

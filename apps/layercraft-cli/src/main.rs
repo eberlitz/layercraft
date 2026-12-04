@@ -28,7 +28,7 @@ const EMBEDDED_LICENSES: &str = include_str!("../../../THIRD-PARTY-LICENSES.txt"
 #[command(
     name = "layercraft-cli",
     version,
-    about = "LayerCraft clean-room pure-Rust 3D slicer"
+    about = "LayerCraft pure-Rust experimental 3D slicer"
 )]
 struct Cli {
     #[command(subcommand)]

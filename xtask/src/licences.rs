@@ -113,7 +113,7 @@ pub fn run(root: &Path, check: bool) -> Result<(), String> {
 
     if !violations.is_empty() {
         return Err(format!(
-            "copyleft or disallowed dependency license detected (AGENTS.md clean-room policy):\n{}",
+            "copyleft or disallowed dependency license detected (AGENTS.md dependency policy):\n{}",
             violations.join("\n")
         ));
     }

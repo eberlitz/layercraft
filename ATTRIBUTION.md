@@ -1,6 +1,6 @@
 # Attribution
 
-LayerCraft is an original, clean-room 3D printer slicer written in pure Rust and dual-licensed under `MIT OR Apache-2.0`.
+LayerCraft is an independent 3D printer slicer written in pure Rust and licensed under `AGPL-3.0-or-later`.
 
 ## Inspirations & Architectural Patterns
 - Governance, layered workspace checks (`cargo xtask layers`), license auditing (`cargo xtask licences`), and black-box oracle testing patterns were inspired by [SolidCraft](https://github.com/tangency-labs/solidcraft) (`MIT OR Apache-2.0`).
