@@ -17,6 +17,326 @@ pub struct TopSurfaceSample {
     pub normal: [f64; 3],
 }
 
+/// Single-pass streaming 2D heightfield of upward-facing mesh surfaces (`<= 256 x 256` cells).
+///
+/// Rasterizes triangles directly into a flat `nx * ny` grid of `Option<(f64, f64)>` (`z_mm`,
+/// `slope_deg`) without cloning triangle or cell-bucket vectors.
+#[derive(Debug, Clone)]
+pub struct TopSurfaceHeightfield {
+    aabb: Option<Aabb3>,
+    min_x: f64,
+    min_y: f64,
+    cell_size: f64,
+    nx: usize,
+    ny: usize,
+    cells: Vec<Option<(f64, f64)>>,
+}
+
+impl TopSurfaceHeightfield {
+    /// Rasterize all upward-facing finite triangles of `mesh` in one streaming `O(N_tris)` pass.
+    pub fn rasterize(mesh: &TriangleMesh) -> Self {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut min_z = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut max_z = f64::NEG_INFINITY;
+        let mut any_valid = false;
+
+        for tri in &mesh.triangles {
+            if !tri.is_finite() {
+                continue;
+            }
+            let len = tri.double_area_vec().length();
+            if !len.is_finite() || len <= 1e-12 {
+                continue;
+            }
+            min_x = min_x.min(tri.a.x.min(tri.b.x).min(tri.c.x));
+            max_x = max_x.max(tri.a.x.max(tri.b.x).max(tri.c.x));
+            min_y = min_y.min(tri.a.y.min(tri.b.y).min(tri.c.y));
+            max_y = max_y.max(tri.a.y.max(tri.b.y).max(tri.c.y));
+            min_z = min_z.min(tri.a.z.min(tri.b.z).min(tri.c.z));
+            max_z = max_z.max(tri.a.z.max(tri.b.z).max(tri.c.z));
+            any_valid = true;
+        }
+
+        if !any_valid
+            || !min_x.is_finite()
+            || !min_y.is_finite()
+            || !max_x.is_finite()
+            || !max_y.is_finite()
+        {
+            return Self {
+                aabb: None,
+                min_x: 0.0,
+                min_y: 0.0,
+                cell_size: 1.0,
+                nx: 0,
+                ny: 0,
+                cells: Vec::new(),
+            };
+        }
+
+        let aabb = Some(Aabb3 {
+            min: Point3::new(min_x, min_y, min_z),
+            max: Point3::new(max_x, max_y, max_z),
+        });
+        let span_x = (max_x - min_x).max(1.0);
+        let span_y = (max_y - min_y).max(1.0);
+        let max_dim = 256usize;
+        let cell_size = (span_x / (max_dim as f64))
+            .max(span_y / (max_dim as f64))
+            .max(0.1);
+        let nx = ((span_x / cell_size).ceil() as usize).clamp(1, max_dim);
+        let ny = ((span_y / cell_size).ceil() as usize).clamp(1, max_dim);
+        let mut cells: Vec<Option<(f64, f64)>> = vec![None; nx.saturating_mul(ny)];
+
+        for tri in &mesh.triangles {
+            if !tri.is_finite() {
+                continue;
+            }
+            let area2 = tri.double_area_vec();
+            let len = area2.length();
+            if !len.is_finite() || len <= 1e-12 {
+                continue;
+            }
+            let nz = area2.z / len;
+            if nz <= 1e-4 {
+                continue;
+            }
+            let slope_deg = nz.clamp(-1.0, 1.0).acos().to_degrees();
+            let tmin_x = tri.a.x.min(tri.b.x).min(tri.c.x);
+            let tmax_x = tri.a.x.max(tri.b.x).max(tri.c.x);
+            let tmin_y = tri.a.y.min(tri.b.y).min(tri.c.y);
+            let tmax_y = tri.a.y.max(tri.b.y).max(tri.c.y);
+
+            let gx_start = (((tmin_x - 1e-7 - min_x) / cell_size - 0.5).ceil() as isize).max(0);
+            let gx_end = (((tmax_x + 1e-7 - min_x) / cell_size - 0.5).floor() as isize)
+                .min((nx - 1) as isize);
+            let gy_start = (((tmin_y - 1e-7 - min_y) / cell_size - 0.5).ceil() as isize).max(0);
+            let gy_end = (((tmax_y + 1e-7 - min_y) / cell_size - 0.5).floor() as isize)
+                .min((ny - 1) as isize);
+
+            let mut hit_any = false;
+            if gx_start <= gx_end && gy_start <= gy_end {
+                for gy in (gy_start as usize)..=(gy_end as usize) {
+                    let cy = min_y + ((gy as f64) + 0.5) * cell_size;
+                    for gx in (gx_start as usize)..=(gx_end as usize) {
+                        let cx = min_x + ((gx as f64) + 0.5) * cell_size;
+                        if let Some(z_hit) = barycentric_z_if_inside(tri.a, tri.b, tri.c, cx, cy) {
+                            hit_any = true;
+                            if let Some(slot) = cells.get_mut(gy * nx + gx)
+                                && slot.is_none_or(|(prev_z, _)| z_hit > prev_z)
+                            {
+                                *slot = Some((z_hit, slope_deg));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // For sub-cell micro-triangles that fall between cell centers, update the centroid cell
+            // so dense terrain peaks are never dropped.
+            if !hit_any {
+                let mx = (tri.a.x + tri.b.x + tri.c.x) / 3.0;
+                let my = (tri.a.y + tri.b.y + tri.c.y) / 3.0;
+                let mz = (tri.a.z + tri.b.z + tri.c.z) / 3.0;
+                let cgx = (((mx - min_x) / cell_size).floor() as isize).clamp(0, (nx - 1) as isize)
+                    as usize;
+                let cgy = (((my - min_y) / cell_size).floor() as isize).clamp(0, (ny - 1) as isize)
+                    as usize;
+                if let Some(slot) = cells.get_mut(cgy * nx + cgx)
+                    && slot.is_none_or(|(prev_z, _)| mz > prev_z)
+                {
+                    *slot = Some((mz, slope_deg));
+                }
+            }
+        }
+
+        Self {
+            aabb,
+            min_x,
+            min_y,
+            cell_size,
+            nx,
+            ny,
+            cells,
+        }
+    }
+
+    /// Bounding box of all valid triangles in the rasterized mesh.
+    pub fn aabb(&self) -> Option<Aabb3> {
+        self.aabb
+    }
+
+    /// Grid dimensions `(nx, ny)`.
+    pub fn grid_dims(&self) -> (usize, usize) {
+        (self.nx, self.ny)
+    }
+
+    /// Grid cell size in millimeters.
+    pub fn cell_size_mm(&self) -> f64 {
+        self.cell_size
+    }
+
+    /// Sample Z height and local slope at `(x_mm, y_mm)` in `O(1)` via bilinear interpolation.
+    pub fn sample_at(&self, x_mm: f64, y_mm: f64) -> Option<TopSurfaceSample> {
+        self.sample_bilinear(x_mm, y_mm)
+    }
+
+    /// Bilinear `O(1)` Z interpolation across valid neighbor cells (falling back cleanly at edges)
+    /// and returning exact local slope.
+    pub fn sample_bilinear(&self, x_mm: f64, y_mm: f64) -> Option<TopSurfaceSample> {
+        if !x_mm.is_finite() || !y_mm.is_finite() || self.nx == 0 || self.ny == 0 {
+            return None;
+        }
+        let aabb = self.aabb?;
+        if x_mm < aabb.min.x - 1e-6
+            || x_mm > aabb.max.x + 1e-6
+            || y_mm < aabb.min.y - 1e-6
+            || y_mm > aabb.max.y + 1e-6
+        {
+            return None;
+        }
+
+        let fx = ((x_mm - self.min_x) / self.cell_size - 0.5).clamp(0.0, (self.nx - 1) as f64);
+        let fy = ((y_mm - self.min_y) / self.cell_size - 0.5).clamp(0.0, (self.ny - 1) as f64);
+        let gx0 = (fx.floor() as usize).min(self.nx - 1);
+        let gy0 = (fy.floor() as usize).min(self.ny - 1);
+        let gx1 = (gx0 + 1).min(self.nx - 1);
+        let gy1 = (gy0 + 1).min(self.ny - 1);
+        let tx = (fx - (gx0 as f64)).clamp(0.0, 1.0);
+        let ty = (fy - (gy0 as f64)).clamp(0.0, 1.0);
+
+        let corners = [
+            (gx0, gy0, (1.0 - tx) * (1.0 - ty)),
+            (gx1, gy0, tx * (1.0 - ty)),
+            (gx0, gy1, (1.0 - tx) * ty),
+            (gx1, gy1, tx * ty),
+        ];
+
+        let mut w_sum = 0.0_f64;
+        let mut z_acc = 0.0_f64;
+        let mut slope_acc = 0.0_f64;
+
+        for (gx, gy, w) in corners {
+            if w <= 0.0 {
+                continue;
+            }
+            let Some(Some((cz, cslope))) = self.cells.get(gy * self.nx + gx).copied() else {
+                continue;
+            };
+            w_sum += w;
+            z_acc += w * cz;
+            slope_acc += w * cslope;
+        }
+
+        if w_sum <= 1e-9 {
+            return None;
+        }
+
+        let z_mm = z_acc / w_sum;
+        let slope_deg = slope_acc / w_sum;
+        let rad = slope_deg.clamp(0.0, 90.0).to_radians();
+        Some(TopSurfaceSample {
+            z_mm,
+            slope_deg,
+            normal: [rad.sin(), 0.0, rad.cos()],
+        })
+    }
+
+    /// Check whether a conformal nozzle tip at `(x_mm, y_mm, z_mm)` clears the banded heightfield
+    /// up to `z_cap_mm` (planar ceiling) within the truncated nozzle clearance cone.
+    #[allow(clippy::too_many_arguments)]
+    pub fn is_cone_clear_in_band(
+        &self,
+        x_mm: f64,
+        y_mm: f64,
+        z_mm: f64,
+        z_cap_mm: f64,
+        z_offset_eff_mm: f64,
+        max_slope_deg: f64,
+        min_band_z_mm: f64,
+        clearance_deg: f64,
+        tip_clearance_mm: f64,
+    ) -> bool {
+        const EPS: f64 = 0.02;
+        if !x_mm.is_finite()
+            || !y_mm.is_finite()
+            || !z_mm.is_finite()
+            || !z_cap_mm.is_finite()
+            || !clearance_deg.is_finite()
+            || !tip_clearance_mm.is_finite()
+            || clearance_deg <= 0.0
+        {
+            return false;
+        }
+        if self.nx == 0 || self.ny == 0 || z_cap_mm <= z_mm + EPS {
+            return true;
+        }
+
+        let clamped_deg = clearance_deg.clamp(0.5, 89.5);
+        let tip_clear = tip_clearance_mm.max(0.0);
+        let tan_tip = clamped_deg.to_radians().tan();
+        let tan_shroud = (clamped_deg * 0.5).clamp(0.5, 89.5).to_radians().tan();
+        let max_dz = (z_cap_mm - z_mm).max(0.0);
+        let max_r =
+            cone_radius_at_dz(max_dz, tip_clear, tan_tip, tan_shroud) + 0.5 * self.cell_size;
+
+        let (gx0, gx1, gy0, gy1) = cell_range(
+            x_mm - max_r,
+            x_mm + max_r,
+            y_mm - max_r,
+            y_mm + max_r,
+            self.min_x,
+            self.min_y,
+            self.cell_size,
+            self.nx,
+            self.ny,
+        );
+
+        let half_cell = 0.5 * self.cell_size;
+        let cell_margin = (0.07 * self.cell_size).clamp(0.02, 0.06);
+        for gy in gy0..=gy1 {
+            let cy = self.min_y + ((gy as f64) + 0.5) * self.cell_size;
+            let dy_center = (y_mm - cy).abs();
+            for gx in gx0..=gx1 {
+                let Some(Some((raw_z, cell_slope))) = self.cells.get(gy * self.nx + gx).copied()
+                else {
+                    continue;
+                };
+                let is_non_conformal =
+                    raw_z > z_cap_mm || cell_slope > max_slope_deg || raw_z < min_band_z_mm;
+                let obs_z = if raw_z > z_cap_mm {
+                    z_cap_mm
+                } else if is_non_conformal {
+                    raw_z
+                } else {
+                    raw_z + z_offset_eff_mm
+                };
+                let dz = obs_z - z_mm;
+                if dz <= EPS {
+                    continue;
+                }
+                let cx = self.min_x + ((gx as f64) + 0.5) * self.cell_size;
+                let dx_center = (x_mm - cx).abs();
+                let d_xy = if is_non_conformal {
+                    (dx_center - half_cell)
+                        .max(0.0)
+                        .hypot((dy_center - half_cell).max(0.0))
+                } else {
+                    dx_center.hypot(dy_center)
+                };
+                let r_cone = cone_radius_at_dz(dz, tip_clear, tan_tip, tan_shroud);
+                if d_xy < r_cone + cell_margin {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct UpwardTri {
     a: Point3,

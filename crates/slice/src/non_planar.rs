@@ -8,7 +8,7 @@ use layercraft_clip::{
 };
 use layercraft_config::{NonPlanarMode, PrintConfig};
 use layercraft_geom::{ExPolygon, Point2, Polygon, TriangleMesh, mm_to_nm};
-use layercraft_mesh::{MeshTopSurfaceSampler, TopSurfaceSample};
+use layercraft_mesh::{TopSurfaceHeightfield, TopSurfaceSample};
 
 use crate::{
     ExtrusionPath, ExtrusionRole, SliceError, SlicedLayer, apply_flow_and_cooling,
@@ -38,13 +38,14 @@ struct AnalyzedBand {
 }
 
 struct ConformalAnalysis {
-    sampler: MeshTopSurfaceSampler,
+    sampler: TopSurfaceHeightfield,
     min_x: f64,
     min_y: f64,
     step: f64,
     nx: usize,
     ny: usize,
     cell_z: Vec<Option<f64>>,
+    has_surface_mask: Vec<bool>,
     cell_in_region: Vec<bool>,
     all_regions: Vec<ExPolygon>,
     min_region_z: f64,
@@ -221,7 +222,7 @@ fn analyze_conformal_regions(
     config: &PrintConfig,
     z_shift_mm: f64,
 ) -> Result<Option<ConformalAnalysis>, SliceError> {
-    let sampler = MeshTopSurfaceSampler::new(mesh);
+    let sampler = TopSurfaceHeightfield::rasterize(mesh);
     let Some(aabb) = sampler.aabb() else {
         return Ok(None);
     };
@@ -642,6 +643,7 @@ fn analyze_conformal_regions(
         nx,
         ny,
         cell_z,
+        has_surface_mask,
         cell_in_region: global_cell_in_region,
         all_regions,
         min_region_z: global_min_region_z,
@@ -1027,12 +1029,44 @@ fn trim_planar_layers_for_conformal(
         (config.non_planar.conformal_layers as f64) * config.process.layer_height_mm;
     let z_cutoff_min = analysis.min_region_z - shell_thickness + 0.02;
 
+    let total_cells = analysis.nx.saturating_mul(analysis.ny);
+    let mut non_conformal_mask = vec![false; total_cells];
+    let mut any_non_conformal = false;
+    for idx in 0..total_cells {
+        if analysis.has_surface_mask.get(idx).copied().unwrap_or(false)
+            && !analysis.cell_in_region.get(idx).copied().unwrap_or(false)
+        {
+            if let Some(slot) = non_conformal_mask.get_mut(idx) {
+                *slot = true;
+            }
+            any_non_conformal = true;
+        }
+    }
+    let non_conformal_polys = if any_non_conformal {
+        grid_mask_to_expolygons(
+            &non_conformal_mask,
+            analysis.nx,
+            analysis.ny,
+            analysis.min_x,
+            analysis.min_y,
+            analysis.step,
+        )?
+    } else {
+        Vec::new()
+    };
+
+    // Expand outer flush mesh rims by +0.05 mm so edge perimeters trim cleanly without
+    // encroaching into adjacent non-conformal steep-cliff walls or skins.
     let region_expanded = offset(&analysis.all_regions, mm_to_nm(0.05)?, JoinType::Square)?;
-    if region_expanded.is_empty() {
+    let region_clip = if non_conformal_polys.is_empty() {
+        region_expanded
+    } else {
+        difference(&region_expanded, &non_conformal_polys)?
+    };
+    if region_clip.is_empty() {
         return Ok(());
     }
     let trim_expand_nm = mm_to_nm(0.5 * analysis.step)?;
-    let total_cells = analysis.nx.saturating_mul(analysis.ny);
     let mut emptied_by_trim = vec![false; planar_layers.len()];
 
     let mut prev_trim_bits: Vec<bool> = Vec::new();
@@ -1045,7 +1079,9 @@ fn trim_planar_layers_for_conformal(
         }
 
         let mut trim_bits = vec![false; total_cells];
+        let mut untrimmed_conf_bits = vec![false; total_cells];
         let mut any_trim = false;
+        let mut any_untrimmed_conf = false;
         for idx in 0..total_cells {
             if !analysis.cell_in_region.get(idx).copied().unwrap_or(false) {
                 continue;
@@ -1053,11 +1089,14 @@ fn trim_planar_layers_for_conformal(
             let Some(z_top) = analysis.cell_z.get(idx).copied().flatten() else {
                 continue;
             };
-            if z_eff > z_top - shell_thickness + 0.02
-                && let Some(slot) = trim_bits.get_mut(idx)
-            {
+            if z_eff > z_top - shell_thickness + 0.02 {
+                if let Some(slot) = trim_bits.get_mut(idx) {
+                    *slot = true;
+                    any_trim = true;
+                }
+            } else if let Some(slot) = untrimmed_conf_bits.get_mut(idx) {
                 *slot = true;
-                any_trim = true;
+                any_untrimmed_conf = true;
             }
         }
         if !any_trim {
@@ -1079,7 +1118,21 @@ fn trim_planar_layers_for_conformal(
                 continue;
             }
             let trim_expanded = offset(&trim_union, trim_expand_nm, JoinType::Square)?;
-            prev_trim_mask = intersection(&trim_expanded, &region_expanded)?;
+            let mut mask = intersection(&trim_expanded, &region_clip)?;
+            if any_untrimmed_conf && !mask.is_empty() {
+                let untrimmed_polys = grid_mask_to_expolygons(
+                    &untrimmed_conf_bits,
+                    analysis.nx,
+                    analysis.ny,
+                    analysis.min_x,
+                    analysis.min_y,
+                    analysis.step,
+                )?;
+                if !untrimmed_polys.is_empty() {
+                    mask = difference(&mask, &untrimmed_polys)?;
+                }
+            }
+            prev_trim_mask = mask;
             prev_trim_bits = trim_bits;
         }
 
@@ -1426,7 +1479,7 @@ fn collect_planar_obstructions(
 }
 
 fn generate_conformal_layers_for_band(
-    sampler: &MeshTopSurfaceSampler,
+    sampler: &TopSurfaceHeightfield,
     band: &AnalyzedBand,
     planar_obstructions: &PlanarObstructionGrid,
     config: &PrintConfig,
@@ -1444,7 +1497,8 @@ fn generate_conformal_layers_for_band(
     let mut out = Vec::with_capacity(n_conf);
     for k in 0..n_conf {
         let rev_k = n_conf - 1 - k;
-        let z_offset = -((rev_k as f64) * h_nom) + z_shift_mm;
+        let z_offset_eff = -((rev_k as f64) * h_nom);
+        let z_offset = z_offset_eff + z_shift_mm;
         let hatch_angle = if rev_k.is_multiple_of(2) {
             FRAC_PI_4
         } else {
@@ -1476,6 +1530,9 @@ fn generate_conformal_layers_for_band(
                     true,
                     chord_mm,
                     z_offset,
+                    z_offset_eff,
+                    z_shift_mm,
+                    band.min_region_z,
                     band.z_band_hi_eff,
                     h_nom,
                     solid_w,
@@ -1491,6 +1548,9 @@ fn generate_conformal_layers_for_band(
                         true,
                         chord_mm,
                         z_offset,
+                        z_offset_eff,
+                        z_shift_mm,
+                        band.min_region_z,
                         band.z_band_hi_eff,
                         h_nom,
                         solid_w,
@@ -1534,6 +1594,9 @@ fn generate_conformal_layers_for_band(
                     false,
                     chord_mm,
                     z_offset,
+                    z_offset_eff,
+                    z_shift_mm,
+                    band.min_region_z,
                     band.z_band_hi_eff,
                     h_nom,
                     solid_w,
@@ -1566,13 +1629,16 @@ fn generate_conformal_layers_for_band(
 
 #[allow(clippy::too_many_arguments)]
 fn build_non_planar_paths(
-    sampler: &MeshTopSurfaceSampler,
+    sampler: &TopSurfaceHeightfield,
     planar_obstructions: &PlanarObstructionGrid,
     config: &PrintConfig,
     points: &[Point2],
     closed: bool,
     chord_mm: f64,
     z_offset_mm: f64,
+    z_offset_eff_mm: f64,
+    z_shift_mm: f64,
+    min_band_z_mm: f64,
     z_cap_eff_mm: f64,
     nominal_height_mm: f64,
     width_mm: f64,
@@ -1587,6 +1653,13 @@ fn build_non_planar_paths(
     if sub_pts.len() < 2 || (closed && sub_pts.len() < 3) {
         return Ok(Vec::new());
     }
+
+    let safe_max_slope_deg = config
+        .non_planar
+        .max_slope_deg
+        .min((config.non_planar.nozzle_clearance_deg - 0.25).max(0.5))
+        .clamp(0.5, 89.5);
+    let max_tan_slope = safe_max_slope_deg.to_radians().tan();
 
     let mut valid_verts: Vec<Option<(Point2, f64, f64)>> = Vec::with_capacity(sub_pts.len());
     let mut all_clear = true;
@@ -1604,10 +1677,21 @@ fn build_non_planar_paths(
         }
         let eff_z = sample.z_mm.min(z_cap_eff_mm);
         let vz = eff_z + z_offset_mm;
+        let vz_eff = vz - z_shift_mm;
         if !planar_obstructions.is_clear(
             xmm,
             ymm,
             vz,
+            config.non_planar.nozzle_clearance_deg,
+            config.non_planar.nozzle_tip_clearance_mm,
+        ) || !sampler.is_cone_clear_in_band(
+            xmm,
+            ymm,
+            vz_eff,
+            z_cap_eff_mm,
+            z_offset_eff_mm,
+            config.non_planar.max_slope_deg,
+            min_band_z_mm,
             config.non_planar.nozzle_clearance_deg,
             config.non_planar.nozzle_tip_clearance_mm,
         ) {
@@ -1624,6 +1708,9 @@ fn build_non_planar_paths(
         let (ax, ay) = a.0.to_mm();
         let (bx, by) = b.0.to_mm();
         let len_xy = (bx - ax).hypot(by - ay);
+        if len_xy > 1e-6 && (b.1 - a.1).abs() / len_xy > max_tan_slope {
+            return false;
+        }
         let steps = ((len_xy / 0.25).ceil() as usize).clamp(1, 32);
         for s in 1..steps {
             let t = (s as f64) / (steps as f64);
@@ -1634,6 +1721,16 @@ fn build_non_planar_paths(
                 mx,
                 my,
                 mz,
+                config.non_planar.nozzle_clearance_deg,
+                config.non_planar.nozzle_tip_clearance_mm,
+            ) || !sampler.is_cone_clear_in_band(
+                mx,
+                my,
+                mz - z_shift_mm,
+                z_cap_eff_mm,
+                z_offset_eff_mm,
+                config.non_planar.max_slope_deg,
+                min_band_z_mm,
                 config.non_planar.nozzle_clearance_deg,
                 config.non_planar.nozzle_tip_clearance_mm,
             ) {
@@ -1795,7 +1892,7 @@ fn subdivide_polyline(
 }
 
 fn sample_surface_with_fallback(
-    sampler: &MeshTopSurfaceSampler,
+    sampler: &TopSurfaceHeightfield,
     x_mm: f64,
     y_mm: f64,
 ) -> Option<TopSurfaceSample> {

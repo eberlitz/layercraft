@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use repair::{MeshRepairConfig, MeshRepairReport, RepairedMesh, repair_mesh};
-pub use sampler::{MeshTopSurfaceSampler, TopSurfaceSample};
+pub use sampler::{MeshTopSurfaceSampler, TopSurfaceHeightfield, TopSurfaceSample};
 
 /// Errors produced during mesh preparation or slicing.
 #[derive(Debug, Clone, PartialEq, Error)]
@@ -810,7 +810,17 @@ pub fn slice_mesh_with_schedule(
 }
 
 const CONTOUR_SIMPLIFY_EPS_NM: i64 = 5_000;
+const HIGH_POLY_CONTOUR_SIMPLIFY_EPS_NM: i64 = 18_000;
+const HIGH_POLY_SIMPLIFY_THRESHOLD_TRIS: usize = 100_000;
 const CONTOUR_SIMPLIFY_MIN_VERTICES: usize = 64;
+
+fn contour_simplify_eps_nm(mesh: &TriangleMesh) -> i64 {
+    if mesh.triangles.len() >= HIGH_POLY_SIMPLIFY_THRESHOLD_TRIS {
+        HIGH_POLY_CONTOUR_SIMPLIFY_EPS_NM
+    } else {
+        CONTOUR_SIMPLIFY_EPS_NM
+    }
+}
 
 fn simplify_ring(poly: Polygon, eps_nm: i64) -> Polygon {
     if poly.points.len() <= CONTOUR_SIMPLIFY_MIN_VERTICES {
@@ -914,6 +924,7 @@ pub fn slice_mesh_at_z_planes(
         return Ok(Vec::new());
     }
 
+    let simplify_eps_nm = contour_simplify_eps_nm(mesh);
     let is_monotonic = z_planes_mm.iter().all(|z| z.is_finite())
         && z_planes_mm
             .windows(2)
@@ -948,7 +959,7 @@ pub fn slice_mesh_at_z_planes(
             }
             let loops = stitch_segments_into_loops(&segments);
             let regions = union_polygons(&loops)?;
-            Ok(simplify_regions(regions, CONTOUR_SIMPLIFY_EPS_NM))
+            Ok(simplify_regions(regions, simplify_eps_nm))
         });
     }
 
@@ -981,7 +992,7 @@ pub fn slice_mesh_at_z_planes(
         }
         let loops = stitch_segments_into_loops(&segments);
         let regions = union_polygons(&loops)?;
-        Ok(simplify_regions(regions, CONTOUR_SIMPLIFY_EPS_NM))
+        Ok(simplify_regions(regions, simplify_eps_nm))
     })
 }
 
@@ -2103,5 +2114,128 @@ mod tests {
         assert!(!sampler.is_cone_clear(f64::NAN, 0.0, 0.0, 20.0, 2.5));
         assert!(!sampler.is_cone_clear(0.0, 0.0, 0.0, -5.0, 2.5));
         assert!(sampler.sample_at(f64::INFINITY, 0.0).is_none());
+    }
+
+    #[test]
+    fn top_surface_heightfield_matches_wave_crest_tile_and_handles_huge_and_empty_meshes() {
+        let tile = build_sample_mesh(SampleShape::WaveCrestTile).unwrap();
+        let ref_sampler = MeshTopSurfaceSampler::new(&tile);
+        let hf = TopSurfaceHeightfield::rasterize(&tile);
+
+        assert_eq!(hf.aabb(), ref_sampler.aabb());
+        let (nx, ny) = hf.grid_dims();
+        assert!(nx <= 256 && ny <= 256 && nx >= 64 && ny >= 64);
+
+        let center = hf.sample_at(0.0, 0.0).unwrap();
+        assert!((center.z_mm - 8.4).abs() < 5e-3, "center z={}", center.z_mm);
+        assert!(center.slope_deg < 3.0, "center slope={}", center.slope_deg);
+
+        let rim = hf.sample_at(29.5, 0.0).unwrap();
+        assert!((rim.z_mm - 6.0).abs() < 0.05, "rim z={}", rim.z_mm);
+        assert!(rim.slope_deg < 3.0, "rim slope={}", rim.slope_deg);
+        assert!(hf.sample_at(40.0, 0.0).is_none());
+
+        // Compare bilinear heightfield accuracy against exact barycentric sampler across interior grid.
+        for ix in -27..=27 {
+            for iy in -17..=17 {
+                let x = ix as f64;
+                let y = iy as f64;
+                let exact = ref_sampler.sample_at(x, y).unwrap();
+                let fast = hf.sample_at(x, y).unwrap();
+                assert!(
+                    (fast.z_mm - exact.z_mm).abs() < 0.025,
+                    "z mismatch at ({x}, {y}): fast={} vs exact={}",
+                    fast.z_mm,
+                    exact.z_mm
+                );
+                assert!(
+                    (fast.slope_deg - exact.slope_deg).abs() < 2.0,
+                    "slope mismatch at ({x}, {y}): fast={} vs exact={}",
+                    fast.slope_deg,
+                    exact.slope_deg
+                );
+                assert!(hf.is_cone_clear_in_band(x, y, fast.z_mm, 8.4, 0.0, 15.0, 6.0, 20.0, 2.5));
+            }
+        }
+
+        // Sub-cell micro-triangle peak must not be dropped when falling between cell centers.
+        let micro_peak_tris = vec![
+            // Base 20x20 quad at Z=1.0
+            Triangle::new(
+                Point3::new(0.0, 0.0, 1.0),
+                Point3::new(20.0, 0.0, 1.0),
+                Point3::new(20.0, 20.0, 1.0),
+            ),
+            Triangle::new(
+                Point3::new(0.0, 0.0, 1.0),
+                Point3::new(20.0, 20.0, 1.0),
+                Point3::new(0.0, 20.0, 1.0),
+            ),
+            // Tiny 0.02mm peak at (10.05, 10.05, 5.0) smaller than cell_size (~0.1mm)
+            Triangle::new(
+                Point3::new(10.04, 10.04, 5.0),
+                Point3::new(10.06, 10.04, 5.0),
+                Point3::new(10.05, 10.06, 5.0),
+            ),
+        ];
+        let micro_mesh = TriangleMesh::new(micro_peak_tris).unwrap();
+        let micro_hf = TopSurfaceHeightfield::rasterize(&micro_mesh);
+        let peak_sample = micro_hf.sample_at(10.05, 10.05).unwrap();
+        assert!(
+            peak_sample.z_mm > 3.0,
+            "expected micro-peak retained, got {}",
+            peak_sample.z_mm
+        );
+
+        // Huge mesh (>100k triangles) rasterizes cleanly into <= 256x256 grid and triggers 18um simplify.
+        let mut huge_tris = Vec::with_capacity(115_200);
+        let gx = 240usize;
+        let gy = 240usize;
+        for iy in 0..gy {
+            for ix in 0..gx {
+                let x0 = (ix as f64) * 0.5;
+                let x1 = ((ix + 1) as f64) * 0.5;
+                let y0 = (iy as f64) * 0.5;
+                let y1 = ((iy + 1) as f64) * 0.5;
+                let z00 = 5.0 + (x0 * 0.05).sin() * (y0 * 0.05).cos();
+                let z10 = 5.0 + (x1 * 0.05).sin() * (y0 * 0.05).cos();
+                let z11 = 5.0 + (x1 * 0.05).sin() * (y1 * 0.05).cos();
+                let z01 = 5.0 + (x0 * 0.05).sin() * (y1 * 0.05).cos();
+                huge_tris.push(Triangle::new(
+                    Point3::new(x0, y0, z00),
+                    Point3::new(x1, y0, z10),
+                    Point3::new(x1, y1, z11),
+                ));
+                huge_tris.push(Triangle::new(
+                    Point3::new(x0, y0, z00),
+                    Point3::new(x1, y1, z11),
+                    Point3::new(x0, y1, z01),
+                ));
+            }
+        }
+        let huge_mesh = TriangleMesh::new(huge_tris).unwrap();
+        assert_eq!(huge_mesh.triangles.len(), 115_200);
+        assert_eq!(
+            contour_simplify_eps_nm(&huge_mesh),
+            HIGH_POLY_CONTOUR_SIMPLIFY_EPS_NM
+        );
+        assert_eq!(contour_simplify_eps_nm(&tile), CONTOUR_SIMPLIFY_EPS_NM);
+        let huge_hf = TopSurfaceHeightfield::rasterize(&huge_mesh);
+        let (hnx, hny) = huge_hf.grid_dims();
+        assert!(hnx <= 256 && hny <= 256);
+        let hs = huge_hf.sample_at(60.0, 60.0).unwrap();
+        let expected_z = 5.0 + (60.0_f64 * 0.05).sin() * (60.0_f64 * 0.05).cos();
+        assert!((hs.z_mm - expected_z).abs() < 0.05);
+
+        // Empty and hostile inputs never panic.
+        let empty = TriangleMesh::default();
+        let empty_hf = TopSurfaceHeightfield::rasterize(&empty);
+        assert!(empty_hf.aabb().is_none());
+        assert_eq!(empty_hf.grid_dims(), (0, 0));
+        assert!(empty_hf.sample_at(0.0, 0.0).is_none());
+        assert!(empty_hf.is_cone_clear_in_band(0.0, 0.0, 0.0, 10.0, 0.0, 20.0, 0.0, 20.0, 2.5));
+        assert!(hf.sample_at(f64::NAN, 0.0).is_none());
+        assert!(hf.sample_at(0.0, f64::INFINITY).is_none());
+        assert!(!hf.is_cone_clear_in_band(f64::NAN, 0.0, 0.0, 10.0, 0.0, 20.0, 0.0, 20.0, 2.5));
     }
 }
