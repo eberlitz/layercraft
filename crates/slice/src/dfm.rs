@@ -1,15 +1,24 @@
 //! Printability and Design-for-Manufacturing (DFM) analysis for meshes and sliced plates.
 
 use std::collections::{BTreeMap, HashMap};
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
-use layercraft_clip::intersection;
+use layercraft_clip::{difference, intersection};
 use layercraft_config::{BrimType, PrintConfig, WallGenerator};
-use layercraft_geom::{ExPolygon, NM_PER_MM, Point3, TriangleMesh};
+use layercraft_geom::{ExPolygon, NM_PER_MM, Point2, Point3, Polygon, TriangleMesh};
 use layercraft_mesh::inspect_mesh;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::spatial::MaskClipIndex;
 use crate::{ExtrusionPath, ExtrusionRole, SlicedLayer, SlicedPlate, bead_area_mm2};
+
+const CHAMFER_ANGLE_TOLERANCE_DEG: f64 = 2.5;
+const SHORT_BRIDGE_MAX_SPAN_MM: f64 = 20.0;
+const SMALL_BORE_MAX_GAP_MM: f64 = 6.0;
+const SMALL_BORE_MAX_STRIP_MM: f64 = 1.5;
+const COUNTERBORE_MAX_LEDGE_MM: f64 = 2.5;
+const SIGNIFICANT_OVERHANG_AREA_MM2: f64 = 10.0;
 
 /// Overall printability risk level summarized across detected issues.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -253,6 +262,388 @@ fn regions_aabb_min_span_mm(regions: &[ExPolygon]) -> Option<f64> {
     Some(dx.min(dy))
 }
 
+#[derive(Debug, Clone, Copy)]
+struct OverhangCandidate {
+    centroid_xy: [f64; 2],
+    centroid_z: f64,
+    area_mm2: f64,
+    angle_deg: f64,
+}
+
+fn point_to_segment_dist_mm(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let dx = bx - ax;
+    let dy = by - ay;
+    let len_sq = dx * dx + dy * dy;
+    let t = if len_sq > 1e-18 {
+        (((px - ax) * dx + (py - ay) * dy) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let cx = ax + t * dx;
+    let cy = ay + t * dy;
+    (px - cx).hypot(py - cy)
+}
+
+fn point_to_polygon_distance_mm(pt: Point2, poly: &Polygon) -> f64 {
+    let n = poly.points.len();
+    if n == 0 {
+        return f64::INFINITY;
+    }
+    let (px, py) = pt.to_mm();
+    let mut best = f64::INFINITY;
+    for i in 0..n {
+        if let (Some(&pa), Some(&pb)) = (poly.points.get(i), poly.points.get((i + 1) % n)) {
+            let (ax, ay) = pa.to_mm();
+            let (bx, by) = pb.to_mm();
+            best = best.min(point_to_segment_dist_mm(px, py, ax, ay, bx, by));
+        }
+    }
+    best
+}
+
+fn point_near_expolygon_mm(pt: Point2, poly: &ExPolygon, tol_mm: f64) -> bool {
+    let Some(aabb) = poly.outer.aabb() else {
+        return false;
+    };
+    let tol_nm = (tol_mm * (NM_PER_MM as f64)).round() as i64;
+    if pt.x < aabb.min.x - tol_nm
+        || pt.x > aabb.max.x + tol_nm
+        || pt.y < aabb.min.y - tol_nm
+        || pt.y > aabb.max.y + tol_nm
+    {
+        return false;
+    }
+    if poly.contains_point(pt) {
+        return true;
+    }
+    point_to_polygon_distance_mm(pt, &poly.outer) <= tol_mm
+}
+
+fn is_enclosed_counterbore_ceiling(poly: &ExPolygon, prev_mask: &MaskClipIndex) -> bool {
+    let Some(aabb) = poly.outer.aabb() else {
+        return false;
+    };
+    let dx = ((aabb.max.x - aabb.min.x) as f64) / (NM_PER_MM as f64);
+    let dy = ((aabb.max.y - aabb.min.y) as f64) / (NM_PER_MM as f64);
+    if dx.max(dy) > SHORT_BRIDGE_MAX_SPAN_MM {
+        return false;
+    }
+    let n = poly.outer.points.len();
+    if n < 3 {
+        return false;
+    }
+    let ccw_sign = if poly.outer.signed_area_mm2() >= 0.0 {
+        1.0
+    } else {
+        -1.0
+    };
+    let mut total_perim_len = 0.0_f64;
+    let mut anchored_len = 0.0_f64;
+    for i in 0..n {
+        let (Some(&pa), Some(&pb)) = (poly.outer.points.get(i), poly.outer.points.get((i + 1) % n))
+        else {
+            continue;
+        };
+        let (ax, ay) = pa.to_mm();
+        let (bx, by) = pb.to_mm();
+        let ex = bx - ax;
+        let ey = by - ay;
+        let seg_len = ex.hypot(ey);
+        if seg_len <= 1e-6 {
+            continue;
+        }
+        total_perim_len += seg_len;
+        let nx = ccw_sign * (ey / seg_len);
+        let ny = ccw_sign * (-ex / seg_len);
+        let mx = 0.5 * (ax + bx) + 0.35 * nx;
+        let my = 0.5 * (ay + by) + 0.35 * ny;
+        if let Ok(probe) = Point2::from_mm(mx, my)
+            && prev_mask.contains_point(probe)
+        {
+            anchored_len += seg_len;
+        }
+    }
+    if total_perim_len <= 1e-6 || anchored_len < 0.85 * total_perim_len {
+        return false;
+    }
+    for hole in &poly.holes {
+        for &pt in &hole.points {
+            if point_to_polygon_distance_mm(pt, &poly.outer) > COUNTERBORE_MAX_LEDGE_MM {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn probe_anchored(x: f64, y: f64, dx: f64, dy: f64, prev_mask: &MaskClipIndex) -> bool {
+    [0.12, 0.45].into_iter().any(|dist| {
+        Point2::from_mm(x + dist * dx, y + dist * dy).is_ok_and(|pt| prev_mask.contains_point(pt))
+    })
+}
+
+fn mask_hits_opposing_wall(ray_a: Point2, ray_b: Point2, mask: &MaskClipIndex) -> bool {
+    for (p0, p1, inside) in mask.split_segment(ray_a, ray_b) {
+        if inside && p0.distance_mm(p1) > 0.05 && ray_a.distance_mm(p0) > 0.02 {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_opposing_wall_within_gap(
+    end_mm: (f64, f64),
+    dir_mm: (f64, f64),
+    prev_mask: &MaskClipIndex,
+    layer_mask: &MaskClipIndex,
+) -> bool {
+    let Ok(ray_a) = Point2::from_mm(end_mm.0 + 0.10 * dir_mm.0, end_mm.1 + 0.10 * dir_mm.1) else {
+        return false;
+    };
+    let Ok(ray_b) = Point2::from_mm(
+        end_mm.0 + SMALL_BORE_MAX_GAP_MM * dir_mm.0,
+        end_mm.1 + SMALL_BORE_MAX_GAP_MM * dir_mm.1,
+    ) else {
+        return false;
+    };
+    mask_hits_opposing_wall(ray_a, ray_b, prev_mask)
+        || mask_hits_opposing_wall(ray_a, ray_b, layer_mask)
+}
+
+fn is_segment_supported_at_dir(
+    sa_pt: Point2,
+    sb_pt: Point2,
+    ca: f64,
+    sa: f64,
+    prev_mask: &MaskClipIndex,
+    layer_mask: &MaskClipIndex,
+) -> bool {
+    let span_len = sa_pt.distance_mm(sb_pt);
+    if span_len < 0.05 || span_len > SHORT_BRIDGE_MAX_SPAN_MM {
+        return false;
+    }
+    let (sx0, sy0) = sa_pt.to_mm();
+    let (sx1, sy1) = sb_pt.to_mm();
+    let start_ok = probe_anchored(sx0, sy0, -ca, -sa, prev_mask);
+    let end_ok = probe_anchored(sx1, sy1, ca, sa, prev_mask);
+    if start_ok && end_ok {
+        return true;
+    }
+    if span_len <= SMALL_BORE_MAX_STRIP_MM && (start_ok ^ end_ok) {
+        if !start_ok {
+            return has_opposing_wall_within_gap((sx0, sy0), (-ca, -sa), prev_mask, layer_mask);
+        }
+        return has_opposing_wall_within_gap((sx1, sy1), (ca, sa), prev_mask, layer_mask);
+    }
+    false
+}
+
+fn is_anchored_short_bridge_or_small_bore(
+    poly: &ExPolygon,
+    poly_mask: &MaskClipIndex,
+    prev_mask: &MaskClipIndex,
+    layer_mask: &MaskClipIndex,
+) -> bool {
+    let mut candidates: Vec<f64> = Vec::with_capacity(24);
+    let push_angle = |list: &mut Vec<f64>, raw: f64| {
+        if !raw.is_finite() {
+            return;
+        }
+        let a = raw.rem_euclid(PI);
+        if !list
+            .iter()
+            .any(|&x| (x - a).abs() < 0.02 || (PI - (x - a).abs()) < 0.02)
+        {
+            list.push(a);
+        }
+    };
+    for step in 0..12 {
+        push_angle(&mut candidates, (step as f64) * (PI / 12.0));
+    }
+    let outer_n = poly.outer.points.len();
+    for i in 0..outer_n {
+        if let (Some(&p0), Some(&p1)) = (
+            poly.outer.points.get(i),
+            poly.outer.points.get((i + 1) % outer_n),
+        ) {
+            let (x0, y0) = p0.to_mm();
+            let (x1, y1) = p1.to_mm();
+            let dx = x1 - x0;
+            let dy = y1 - y0;
+            if dx.hypot(dy) > 0.25 {
+                push_angle(&mut candidates, dy.atan2(dx));
+            }
+        }
+    }
+
+    for angle in candidates {
+        let ca = angle.cos();
+        let sa = angle.sin();
+        let nx = -sa;
+        let ny = ca;
+        let mut u_min = f64::INFINITY;
+        let mut u_max = f64::NEG_INFINITY;
+        let mut v_min = f64::INFINITY;
+        let mut v_max = f64::NEG_INFINITY;
+        for pt in &poly.outer.points {
+            let (px, py) = pt.to_mm();
+            let u = px * ca + py * sa;
+            let v = px * nx + py * ny;
+            u_min = u_min.min(u);
+            u_max = u_max.max(u);
+            v_min = v_min.min(v);
+            v_max = v_max.max(v);
+        }
+        let v_span = v_max - v_min;
+        if v_span <= 1e-4 {
+            continue;
+        }
+
+        let mut segment_count = 0usize;
+        let mut supported_segments = 0usize;
+        let mut max_span = 0.0_f64;
+        for s in 1..=7 {
+            let frac = (s as f64) / 8.0;
+            let v = v_min + frac * v_span;
+            let ax = (u_min - 1.0) * ca + v * nx;
+            let ay = (u_min - 1.0) * sa + v * ny;
+            let bx = (u_max + 1.0) * ca + v * nx;
+            let by = (u_max + 1.0) * sa + v * ny;
+            let (Ok(pa), Ok(pb)) = (Point2::from_mm(ax, ay), Point2::from_mm(bx, by)) else {
+                continue;
+            };
+            for (sa_pt, sb_pt, inside) in poly_mask.split_segment(pa, pb) {
+                if !inside {
+                    continue;
+                }
+                let span_len = sa_pt.distance_mm(sb_pt);
+                if span_len < 0.05 {
+                    continue;
+                }
+                segment_count += 1;
+                max_span = max_span.max(span_len);
+                if is_segment_supported_at_dir(sa_pt, sb_pt, ca, sa, prev_mask, layer_mask) {
+                    supported_segments += 1;
+                }
+            }
+        }
+        if segment_count > 0
+            && max_span <= SHORT_BRIDGE_MAX_SPAN_MM
+            && supported_segments * 4 >= segment_count * 3
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_point_locally_supported_on_patch(
+    pt: Point2,
+    poly: &ExPolygon,
+    poly_mask: &MaskClipIndex,
+    prev_mask: &MaskClipIndex,
+    layer_mask: &MaskClipIndex,
+) -> bool {
+    if !point_near_expolygon_mm(pt, poly, 0.25) {
+        return false;
+    }
+    let (px, py) = pt.to_mm();
+    let half_ray = SHORT_BRIDGE_MAX_SPAN_MM + 2.0;
+    for angle in [0.0, FRAC_PI_4, FRAC_PI_2, 3.0 * FRAC_PI_4] {
+        let ca = angle.cos();
+        let sa = angle.sin();
+        let (Ok(ra), Ok(rb)) = (
+            Point2::from_mm(px - half_ray * ca, py - half_ray * sa),
+            Point2::from_mm(px + half_ray * ca, py + half_ray * sa),
+        ) else {
+            continue;
+        };
+        for (sa_pt, sb_pt, inside) in poly_mask.split_segment(ra, rb) {
+            if !inside {
+                continue;
+            }
+            let (sx0, sy0) = sa_pt.to_mm();
+            let (sx1, sy1) = sb_pt.to_mm();
+            if point_to_segment_dist_mm(px, py, sx0, sy0, sx1, sy1) <= 0.35
+                && is_segment_supported_at_dir(sa_pt, sb_pt, ca, sa, prev_mask, layer_mask)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+struct LayerSelfSupportCacheEntry {
+    accepted: Vec<(ExPolygon, bool)>,
+    rejected: Vec<(ExPolygon, MaskClipIndex)>,
+    prev_mask: MaskClipIndex,
+    layer_mask: MaskClipIndex,
+}
+
+fn self_supporting_entry_for_layer<'a>(
+    plate: &SlicedPlate,
+    layer_idx: usize,
+    cache: &'a mut HashMap<usize, LayerSelfSupportCacheEntry>,
+) -> &'a LayerSelfSupportCacheEntry {
+    cache.entry(layer_idx).or_insert_with(|| {
+        if layer_idx == 0 {
+            return LayerSelfSupportCacheEntry {
+                accepted: Vec::new(),
+                rejected: Vec::new(),
+                prev_mask: MaskClipIndex::default(),
+                layer_mask: MaskClipIndex::default(),
+            };
+        }
+        let (Some(layer), Some(prev)) =
+            (plate.layers.get(layer_idx), plate.layers.get(layer_idx - 1))
+        else {
+            return LayerSelfSupportCacheEntry {
+                accepted: Vec::new(),
+                rejected: Vec::new(),
+                prev_mask: MaskClipIndex::default(),
+                layer_mask: MaskClipIndex::default(),
+            };
+        };
+        let Ok(unsupported_2d) = difference(&layer.slice_regions, &prev.slice_regions) else {
+            return LayerSelfSupportCacheEntry {
+                accepted: Vec::new(),
+                rejected: Vec::new(),
+                prev_mask: MaskClipIndex::default(),
+                layer_mask: MaskClipIndex::default(),
+            };
+        };
+        if unsupported_2d.is_empty() {
+            return LayerSelfSupportCacheEntry {
+                accepted: Vec::new(),
+                rejected: Vec::new(),
+                prev_mask: MaskClipIndex::default(),
+                layer_mask: MaskClipIndex::default(),
+            };
+        }
+        let prev_mask = MaskClipIndex::from_regions(&prev.slice_regions);
+        let layer_mask = MaskClipIndex::from_regions(&layer.slice_regions);
+        let mut accepted = Vec::new();
+        let mut rejected = Vec::new();
+        for poly in unsupported_2d {
+            let poly_mask = MaskClipIndex::from_regions(std::slice::from_ref(&poly));
+            if is_anchored_short_bridge_or_small_bore(&poly, &poly_mask, &prev_mask, &layer_mask) {
+                accepted.push((poly, false));
+            } else if is_enclosed_counterbore_ceiling(&poly, &prev_mask) {
+                accepted.push((poly, true));
+            } else {
+                rejected.push((poly, poly_mask));
+            }
+        }
+        LayerSelfSupportCacheEntry {
+            accepted,
+            rejected,
+            prev_mask,
+            layer_mask,
+        }
+    })
+}
+
 /// Analyze a prepared plate mesh and optional sliced layers for DFM risks and resource usage.
 pub fn analyze_printability(
     mesh: &TriangleMesh,
@@ -285,6 +676,8 @@ pub fn analyze_printability(
     let mut overhang_triangle_area_mm2 = 0.0_f64;
     let mut max_overhang_angle_deg = 0.0_f64;
     let threshold_deg = config.process.overhang_threshold_deg;
+    let effective_threshold_deg = threshold_deg + CHAMFER_ANGLE_TOLERANCE_DEG;
+    let mut overhang_candidates: Vec<OverhangCandidate> = Vec::new();
 
     for tri in &mesh.triangles {
         let dv = tri.double_area_vec();
@@ -299,12 +692,70 @@ pub fn analyze_printability(
             mesh_bed_contact_area_mm2 += area;
         } else if n.z < -1e-6 && max_tri_z > 0.05 {
             let angle_deg = (-n.z).clamp(0.0, 1.0).asin().to_degrees();
-            if angle_deg > max_overhang_angle_deg {
-                max_overhang_angle_deg = angle_deg;
+            if angle_deg > effective_threshold_deg {
+                overhang_candidates.push(OverhangCandidate {
+                    centroid_xy: [
+                        (tri.a.x + tri.b.x + tri.c.x) / 3.0,
+                        (tri.a.y + tri.b.y + tri.c.y) / 3.0,
+                    ],
+                    centroid_z: (tri.a.z + tri.b.z + tri.c.z) / 3.0,
+                    area_mm2: area,
+                    angle_deg,
+                });
             }
-            if angle_deg > threshold_deg {
-                overhang_triangle_area_mm2 += area;
+        }
+    }
+
+    if let Some(plate) = sliced {
+        let mut self_support_cache: HashMap<usize, LayerSelfSupportCacheEntry> = HashMap::new();
+        for cand in overhang_candidates {
+            let base_idx = plate
+                .layers
+                .partition_point(|l| l.z_top_mm <= cand.centroid_z + 1e-4);
+            if base_idx == 0 {
+                continue;
             }
+            let Ok(pt) = Point2::from_mm(cand.centroid_xy[0], cand.centroid_xy[1]) else {
+                overhang_triangle_area_mm2 += cand.area_mm2;
+                max_overhang_angle_deg = max_overhang_angle_deg.max(cand.angle_deg);
+                continue;
+            };
+            let mut covered = false;
+            for offset_idx in [0usize, 1usize] {
+                let layer_idx = base_idx + offset_idx;
+                if layer_idx >= plate.layers.len() {
+                    break;
+                }
+                let entry =
+                    self_supporting_entry_for_layer(plate, layer_idx, &mut self_support_cache);
+                let matched_accepted = entry.accepted.iter().any(|(patch, horizontal_only)| {
+                    (!*horizontal_only || cand.angle_deg >= 80.0)
+                        && point_near_expolygon_mm(pt, patch, 0.25)
+                });
+                let matched_local = !matched_accepted
+                    && entry.rejected.iter().any(|(poly, poly_mask)| {
+                        is_point_locally_supported_on_patch(
+                            pt,
+                            poly,
+                            poly_mask,
+                            &entry.prev_mask,
+                            &entry.layer_mask,
+                        )
+                    });
+                if matched_accepted || matched_local {
+                    covered = true;
+                    break;
+                }
+            }
+            if !covered {
+                overhang_triangle_area_mm2 += cand.area_mm2;
+                max_overhang_angle_deg = max_overhang_angle_deg.max(cand.angle_deg);
+            }
+        }
+    } else {
+        for cand in overhang_candidates {
+            overhang_triangle_area_mm2 += cand.area_mm2;
+            max_overhang_angle_deg = max_overhang_angle_deg.max(cand.angle_deg);
         }
     }
 
@@ -534,7 +985,8 @@ pub fn analyze_printability(
         });
     }
 
-    if overhang_triangle_area_mm2 > 4.0 && !config.process.support.enabled {
+    if overhang_triangle_area_mm2 > SIGNIFICANT_OVERHANG_AREA_MM2 && !config.process.support.enabled
+    {
         issues.push(PrintabilityIssue {
             severity: IssueSeverity::Warning,
             category: IssueCategory::Overhang,
@@ -838,6 +1290,470 @@ mod tests {
             !rep.issues
                 .iter()
                 .any(|w| w.category == IssueCategory::Manifold)
+        );
+    }
+
+    fn extrude_xz_ccw(tris: &mut Vec<Triangle>, pts_xz: &[(f64, f64)], y0: f64, y1: f64) {
+        let n = pts_xz.len();
+        // Front face (y = y0, normal -Y): for CCW XZ loop (dx, dz), outward normal is -Y -> reverse winding
+        // Fan triangulation assumes convex or star-shaped from v0; callers pass simple convex/monotone fans or we split into quads/tris.
+        for i in 1..(n - 1) {
+            let (x0, z0) = pts_xz[0];
+            let (x1, z1) = pts_xz[i];
+            let (x2, z2) = pts_xz[i + 1];
+            tris.push(Triangle::new(
+                Point3::new(x0, y0, z0),
+                Point3::new(x1, y0, z1),
+                Point3::new(x2, y0, z2),
+            ));
+            tris.push(Triangle::new(
+                Point3::new(x0, y1, z0),
+                Point3::new(x2, y1, z2),
+                Point3::new(x1, y1, z1),
+            ));
+        }
+        for i in 0..n {
+            let (ax, az) = pts_xz[i];
+            let (bx, bz) = pts_xz[(i + 1) % n];
+            let a0 = Point3::new(ax, y0, az);
+            let b0 = Point3::new(bx, y0, bz);
+            let a1 = Point3::new(ax, y1, az);
+            let b1 = Point3::new(bx, y1, bz);
+            tris.push(Triangle::new(a0, a1, b1));
+            tris.push(Triangle::new(a0, b1, b0));
+        }
+    }
+
+    fn add_bridge_arch_mesh(
+        span_mm: f64,
+        pillar_w: f64,
+        y_len: f64,
+        h_gap: f64,
+        h_beam: f64,
+    ) -> Vec<Triangle> {
+        let mut tris = Vec::new();
+        let total_x = 2.0 * pillar_w + span_mm;
+        let top_z = h_gap + h_beam;
+        // Split cleanly into convex sub-regions? Just build outer shell directly via quads & y-cap rects!
+        let mut add_quad = |a: Point3, b: Point3, c: Point3, d: Point3| {
+            tris.push(Triangle::new(a, b, c));
+            tris.push(Triangle::new(a, c, d));
+        };
+        let p = |x: f64, y: f64, z: f64| Point3::new(x, y, z);
+        // Bottoms of pillars (normal -Z)
+        add_quad(
+            p(0.0, 0.0, 0.0),
+            p(0.0, y_len, 0.0),
+            p(pillar_w, y_len, 0.0),
+            p(pillar_w, 0.0, 0.0),
+        );
+        add_quad(
+            p(pillar_w + span_mm, 0.0, 0.0),
+            p(pillar_w + span_mm, y_len, 0.0),
+            p(total_x, y_len, 0.0),
+            p(total_x, 0.0, 0.0),
+        );
+        // Top of beam (normal +Z)
+        add_quad(
+            p(0.0, 0.0, top_z),
+            p(total_x, 0.0, top_z),
+            p(total_x, y_len, top_z),
+            p(0.0, y_len, top_z),
+        );
+        // Bridge ceiling at Z = h_gap (normal -Z)
+        add_quad(
+            p(pillar_w, 0.0, h_gap),
+            p(pillar_w, y_len, h_gap),
+            p(pillar_w + span_mm, y_len, h_gap),
+            p(pillar_w + span_mm, 0.0, h_gap),
+        );
+        // Outer -X, +X
+        add_quad(
+            p(0.0, 0.0, 0.0),
+            p(0.0, 0.0, top_z),
+            p(0.0, y_len, top_z),
+            p(0.0, y_len, 0.0),
+        );
+        add_quad(
+            p(total_x, 0.0, 0.0),
+            p(total_x, y_len, 0.0),
+            p(total_x, y_len, top_z),
+            p(total_x, 0.0, top_z),
+        );
+        // Inner arch walls (+X on left pillar, -X on right pillar)
+        add_quad(
+            p(pillar_w, 0.0, 0.0),
+            p(pillar_w, y_len, 0.0),
+            p(pillar_w, y_len, h_gap),
+            p(pillar_w, 0.0, h_gap),
+        );
+        add_quad(
+            p(pillar_w + span_mm, 0.0, 0.0),
+            p(pillar_w + span_mm, 0.0, h_gap),
+            p(pillar_w + span_mm, y_len, h_gap),
+            p(pillar_w + span_mm, y_len, 0.0),
+        );
+        // -Y and +Y faces decomposed into 3 rectangles (left pillar, beam center, right pillar)
+        for &(x0, x1, z0, z1) in &[
+            (0.0, pillar_w, 0.0, top_z),
+            (pillar_w, pillar_w + span_mm, h_gap, top_z),
+            (pillar_w + span_mm, total_x, 0.0, top_z),
+        ] {
+            add_quad(
+                p(x0, 0.0, z0),
+                p(x1, 0.0, z0),
+                p(x1, 0.0, z1),
+                p(x0, 0.0, z1),
+            );
+            add_quad(
+                p(x0, y_len, z0),
+                p(x0, y_len, z1),
+                p(x1, y_len, z1),
+                p(x1, y_len, z0),
+            );
+        }
+        tris
+    }
+
+    #[test]
+    fn dfm_ignores_chamfers_short_bridges_and_counterbores() {
+        let mut cfg = PrintConfig::default();
+        cfg.process.layer_height_mm = 0.2;
+        cfg.process.first_layer_height_mm = 0.2;
+
+        // 1) Closed 46.5 deg bottom chamfer frustum + upper block (simulating 45 deg CAD chamfer faceting).
+        let flare = (46.5_f64).to_radians().tan() * 1.0;
+        let b0 = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(20.0, 0.0, 0.0),
+            Point3::new(20.0, 20.0, 0.0),
+            Point3::new(0.0, 20.0, 0.0),
+        ];
+        let b1 = [
+            Point3::new(-flare, -flare, 1.0),
+            Point3::new(20.0 + flare, -flare, 1.0),
+            Point3::new(20.0 + flare, 20.0 + flare, 1.0),
+            Point3::new(-flare, 20.0 + flare, 1.0),
+        ];
+        let b2 = [
+            Point3::new(-flare, -flare, 6.0),
+            Point3::new(20.0 + flare, -flare, 6.0),
+            Point3::new(20.0 + flare, 20.0 + flare, 6.0),
+            Point3::new(-flare, 20.0 + flare, 6.0),
+        ];
+        let mut chamfer_tris = vec![
+            // Bottom (-Z)
+            Triangle::new(b0[0], b0[2], b0[1]),
+            Triangle::new(b0[0], b0[3], b0[2]),
+            // Top (+Z)
+            Triangle::new(b2[0], b2[1], b2[2]),
+            Triangle::new(b2[0], b2[2], b2[3]),
+        ];
+        for i in 0..4 {
+            let j = (i + 1) % 4;
+            chamfer_tris.push(Triangle::new(b0[i], b0[j], b1[j]));
+            chamfer_tris.push(Triangle::new(b0[i], b1[j], b1[i]));
+            chamfer_tris.push(Triangle::new(b1[i], b1[j], b2[j]));
+            chamfer_tris.push(Triangle::new(b1[i], b2[j], b2[i]));
+        }
+        let chamfer_mesh = prepare_for_plate(
+            &TriangleMesh::new(chamfer_tris).unwrap(),
+            cfg.machine.bed_width_mm,
+            cfg.machine.bed_depth_mm,
+        )
+        .unwrap();
+        let chamfer_sliced = crate::slice_single_mesh(&chamfer_mesh, &cfg).unwrap();
+        let chamfer_rep = analyze_printability(&chamfer_mesh, Some(&chamfer_sliced), &cfg);
+        assert_eq!(chamfer_rep.overhang_triangle_area_mm2, 0.0);
+        assert!(
+            !chamfer_rep
+                .issues
+                .iter()
+                .any(|w| w.category == IssueCategory::Overhang)
+        );
+        assert_eq!(chamfer_rep.overall_risk, PrintabilityRisk::Low);
+
+        // 2) Anchored 10 mm bridge arch (well under 20 mm bridge limit).
+        let bridge_mesh = prepare_for_plate(
+            &TriangleMesh::new(add_bridge_arch_mesh(10.0, 5.0, 10.0, 4.0, 2.0)).unwrap(),
+            cfg.machine.bed_width_mm,
+            cfg.machine.bed_depth_mm,
+        )
+        .unwrap();
+        let bridge_sliced = crate::slice_single_mesh(&bridge_mesh, &cfg).unwrap();
+        let bridge_rep = analyze_printability(&bridge_mesh, Some(&bridge_sliced), &cfg);
+        assert!(bridge_rep.bridge_count > 0);
+        assert_eq!(bridge_rep.overhang_triangle_area_mm2, 0.0);
+        assert!(
+            !bridge_rep
+                .issues
+                .iter()
+                .any(|w| w.category == IssueCategory::Overhang)
+        );
+
+        // 3) Enclosed stepped square counterbore: outer [0..20]^2, lower hole [5..15]^2 (Z=0..4) stepping to [7..13]^2 (Z=4..8).
+        let mut cb_tris = Vec::new();
+        let mut add_quad = |a: Point3, b: Point3, c: Point3, d: Point3| {
+            cb_tris.push(Triangle::new(a, b, c));
+            cb_tris.push(Triangle::new(a, c, d));
+        };
+        let p = |x: f64, y: f64, z: f64| Point3::new(x, y, z);
+        // Outer walls [0..20]^2, Z=0..8
+        add_quad(
+            p(0.0, 0.0, 0.0),
+            p(20.0, 0.0, 0.0),
+            p(20.0, 0.0, 8.0),
+            p(0.0, 0.0, 8.0),
+        );
+        add_quad(
+            p(20.0, 20.0, 0.0),
+            p(0.0, 20.0, 0.0),
+            p(0.0, 20.0, 8.0),
+            p(20.0, 20.0, 8.0),
+        );
+        add_quad(
+            p(0.0, 20.0, 0.0),
+            p(0.0, 0.0, 0.0),
+            p(0.0, 0.0, 8.0),
+            p(0.0, 20.0, 8.0),
+        );
+        add_quad(
+            p(20.0, 0.0, 0.0),
+            p(20.0, 20.0, 0.0),
+            p(20.0, 20.0, 8.0),
+            p(20.0, 0.0, 8.0),
+        );
+        // Bottom Z=0 annulus [0..20]^2 \ [5..15]^2 (4 strips, normal -Z)
+        for &(x0, x1, y0, y1) in &[
+            (0.0, 20.0, 0.0, 5.0),
+            (0.0, 20.0, 15.0, 20.0),
+            (0.0, 5.0, 5.0, 15.0),
+            (15.0, 20.0, 5.0, 15.0),
+        ] {
+            add_quad(
+                p(x0, y0, 0.0),
+                p(x0, y1, 0.0),
+                p(x1, y1, 0.0),
+                p(x1, y0, 0.0),
+            );
+        }
+        // Top Z=8 annulus [0..20]^2 \ [7..13]^2 (4 strips, normal +Z)
+        for &(x0, x1, y0, y1) in &[
+            (0.0, 20.0, 0.0, 7.0),
+            (0.0, 20.0, 13.0, 20.0),
+            (0.0, 7.0, 7.0, 13.0),
+            (13.0, 20.0, 7.0, 13.0),
+        ] {
+            add_quad(
+                p(x0, y0, 8.0),
+                p(x1, y0, 8.0),
+                p(x1, y1, 8.0),
+                p(x0, y1, 8.0),
+            );
+        }
+        // Counterbore step ceiling Z=4 annulus [5..15]^2 \ [7..13]^2 (normal -Z)
+        for &(x0, x1, y0, y1) in &[
+            (5.0, 15.0, 5.0, 7.0),
+            (5.0, 15.0, 13.0, 15.0),
+            (5.0, 7.0, 7.0, 13.0),
+            (13.0, 15.0, 7.0, 13.0),
+        ] {
+            add_quad(
+                p(x0, y0, 4.0),
+                p(x0, y1, 4.0),
+                p(x1, y1, 4.0),
+                p(x1, y0, 4.0),
+            );
+        }
+        // Lower bore inner walls [5..15]^2, Z=0..4 (normals inward)
+        add_quad(
+            p(5.0, 5.0, 0.0),
+            p(5.0, 5.0, 4.0),
+            p(15.0, 5.0, 4.0),
+            p(15.0, 5.0, 0.0),
+        );
+        add_quad(
+            p(15.0, 15.0, 0.0),
+            p(15.0, 15.0, 4.0),
+            p(5.0, 15.0, 4.0),
+            p(5.0, 15.0, 0.0),
+        );
+        add_quad(
+            p(5.0, 15.0, 0.0),
+            p(5.0, 15.0, 4.0),
+            p(5.0, 5.0, 4.0),
+            p(5.0, 5.0, 0.0),
+        );
+        add_quad(
+            p(15.0, 5.0, 0.0),
+            p(15.0, 5.0, 4.0),
+            p(15.0, 15.0, 4.0),
+            p(15.0, 15.0, 0.0),
+        );
+        // Upper bore inner walls [7..13]^2, Z=4..8 (normals inward)
+        add_quad(
+            p(7.0, 7.0, 4.0),
+            p(7.0, 7.0, 8.0),
+            p(13.0, 7.0, 8.0),
+            p(13.0, 7.0, 4.0),
+        );
+        add_quad(
+            p(13.0, 13.0, 4.0),
+            p(13.0, 13.0, 8.0),
+            p(7.0, 13.0, 8.0),
+            p(7.0, 13.0, 4.0),
+        );
+        add_quad(
+            p(7.0, 13.0, 4.0),
+            p(7.0, 13.0, 8.0),
+            p(7.0, 7.0, 8.0),
+            p(7.0, 7.0, 4.0),
+        );
+        add_quad(
+            p(13.0, 7.0, 4.0),
+            p(13.0, 7.0, 8.0),
+            p(13.0, 13.0, 8.0),
+            p(13.0, 13.0, 4.0),
+        );
+
+        let cb_mesh = prepare_for_plate(
+            &TriangleMesh::new(cb_tris).unwrap(),
+            cfg.machine.bed_width_mm,
+            cfg.machine.bed_depth_mm,
+        )
+        .unwrap();
+        let cb_sliced = crate::slice_single_mesh(&cb_mesh, &cfg).unwrap();
+        let cb_rep = analyze_printability(&cb_mesh, Some(&cb_sliced), &cfg);
+        assert_eq!(cb_rep.overhang_triangle_area_mm2, 0.0);
+        assert!(
+            !cb_rep
+                .issues
+                .iter()
+                .any(|w| w.category == IssueCategory::Overhang)
+        );
+    }
+
+    #[test]
+    fn dfm_flags_steep_ramps_cantilevers_and_long_bridges() {
+        let mut cfg = PrintConfig::default();
+        cfg.process.layer_height_mm = 0.2;
+        cfg.process.first_layer_height_mm = 0.2;
+
+        // 1) 60 deg steep overhang ramp (Z = 0..6, overhang slope dx = 6 * tan(60 deg)).
+        let dx = 6.0 * (60.0_f64).to_radians().tan();
+        let mut ramp_tris = Vec::new();
+        extrude_xz_ccw(
+            &mut ramp_tris,
+            &[(0.0, 0.0), (8.0, 0.0), (8.0 + dx, 6.0), (0.0, 6.0)],
+            0.0,
+            10.0,
+        );
+        let ramp_mesh = prepare_for_plate(
+            &TriangleMesh::new(ramp_tris).unwrap(),
+            cfg.machine.bed_width_mm,
+            cfg.machine.bed_depth_mm,
+        )
+        .unwrap();
+        let ramp_sliced = crate::slice_single_mesh(&ramp_mesh, &cfg).unwrap();
+        let ramp_rep = analyze_printability(&ramp_mesh, Some(&ramp_sliced), &cfg);
+        assert!(ramp_rep.overhang_triangle_area_mm2 > 20.0);
+        assert!(
+            ramp_rep
+                .issues
+                .iter()
+                .any(|w| w.category == IssueCategory::Overhang)
+        );
+
+        // 2) Unanchored 12 mm cantilever L-bracket (single connected solid per layer, no floating island).
+        let mut cant_tris = Vec::new();
+        let mut add_quad = |a: Point3, b: Point3, c: Point3, d: Point3| {
+            cant_tris.push(Triangle::new(a, b, c));
+            cant_tris.push(Triangle::new(a, c, d));
+        };
+        let p = |x: f64, y: f64, z: f64| Point3::new(x, y, z);
+        let y_len = 10.0;
+        add_quad(
+            p(0.0, 0.0, 0.0),
+            p(0.0, y_len, 0.0),
+            p(6.0, y_len, 0.0),
+            p(6.0, 0.0, 0.0),
+        );
+        add_quad(
+            p(0.0, 0.0, 6.0),
+            p(18.0, 0.0, 6.0),
+            p(18.0, y_len, 6.0),
+            p(0.0, y_len, 6.0),
+        );
+        add_quad(
+            p(6.0, 0.0, 4.0),
+            p(6.0, y_len, 4.0),
+            p(18.0, y_len, 4.0),
+            p(18.0, 0.0, 4.0),
+        );
+        add_quad(
+            p(0.0, 0.0, 0.0),
+            p(0.0, 0.0, 6.0),
+            p(0.0, y_len, 6.0),
+            p(0.0, y_len, 0.0),
+        );
+        add_quad(
+            p(6.0, 0.0, 0.0),
+            p(6.0, y_len, 0.0),
+            p(6.0, y_len, 4.0),
+            p(6.0, 0.0, 4.0),
+        );
+        add_quad(
+            p(18.0, 0.0, 4.0),
+            p(18.0, y_len, 4.0),
+            p(18.0, y_len, 6.0),
+            p(18.0, 0.0, 6.0),
+        );
+        for &(x0, x1, z0, z1) in &[(0.0, 6.0, 0.0, 6.0), (6.0, 18.0, 4.0, 6.0)] {
+            add_quad(
+                p(x0, 0.0, z0),
+                p(x1, 0.0, z0),
+                p(x1, 0.0, z1),
+                p(x0, 0.0, z1),
+            );
+            add_quad(
+                p(x0, y_len, z0),
+                p(x0, y_len, z1),
+                p(x1, y_len, z1),
+                p(x1, y_len, z0),
+            );
+        }
+        let cant_mesh = prepare_for_plate(
+            &TriangleMesh::new(cant_tris).unwrap(),
+            cfg.machine.bed_width_mm,
+            cfg.machine.bed_depth_mm,
+        )
+        .unwrap();
+        let cant_sliced = crate::slice_single_mesh(&cant_mesh, &cfg).unwrap();
+        let cant_rep = analyze_printability(&cant_mesh, Some(&cant_sliced), &cfg);
+        assert!(cant_rep.overhang_triangle_area_mm2 > 50.0);
+        assert!(
+            cant_rep
+                .issues
+                .iter()
+                .any(|w| w.category == IssueCategory::Overhang)
+        );
+
+        // 3) Long 26 mm wide bridge (> 20 mm limit) must still trigger Overhang.
+        let long_bridge_mesh = prepare_for_plate(
+            &TriangleMesh::new(add_bridge_arch_mesh(26.0, 5.0, 10.0, 4.0, 2.0)).unwrap(),
+            cfg.machine.bed_width_mm,
+            cfg.machine.bed_depth_mm,
+        )
+        .unwrap();
+        let long_bridge_sliced = crate::slice_single_mesh(&long_bridge_mesh, &cfg).unwrap();
+        let long_bridge_rep =
+            analyze_printability(&long_bridge_mesh, Some(&long_bridge_sliced), &cfg);
+        assert!(long_bridge_rep.overhang_triangle_area_mm2 > 200.0);
+        assert!(
+            long_bridge_rep
+                .issues
+                .iter()
+                .any(|w| w.category == IssueCategory::Overhang)
         );
     }
 }
