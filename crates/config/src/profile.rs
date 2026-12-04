@@ -4297,6 +4297,13 @@ pub fn load_user_profiles_from_dir(
     Ok(docs)
 }
 
+fn merge_json(mut base: Value, extra: Value) -> Value {
+    if let (Value::Object(dst), Value::Object(src)) = (&mut base, extra) {
+        dst.extend(src);
+    }
+    base
+}
+
 fn doc_from_parts(
     name: &str,
     kind: ProfileKind,
@@ -4378,13 +4385,16 @@ fn builtin_preset_documents() -> Vec<ProfileDocument> {
                 "printable_height": "270",
                 "use_relative_e_distances": "1",
                 "binary_gcode": "1",
-                "retraction_length": ["0.7"],
+                "retraction_length": ["0.6"],
                 "retraction_speed": ["35"],
                 "z_hop": ["0.2"],
+                "z_hop_types": ["Slope Lift"],
+                "z_hop_speed": ["12"],
                 "wipe": ["1"],
-                "wipe_distance": ["1.5"],
+                "wipe_distance": ["1.2"],
                 "travel_speed": "250",
                 "remaining_times": "1",
+                "label_objects": "1",
                 "thumbnails": ["16x16/QOI", "313x173/QOI", "480x240/QOI", "380x285/PNG"],
                 "machine_start_gcode": concat!(
                     "M17\n",
@@ -4471,10 +4481,13 @@ fn builtin_preset_documents() -> Vec<ProfileDocument> {
                 "retraction_length": ["0.7"],
                 "retraction_speed": ["35"],
                 "z_hop": ["0.2"],
+                "z_hop_types": ["Slope Lift"],
+                "z_hop_speed": ["12"],
                 "wipe": ["1"],
                 "wipe_distance": ["1.5"],
                 "travel_speed": "300",
                 "remaining_times": "1",
+                "label_objects": "1",
                 "thumbnails": ["16x16/QOI", "313x173/QOI", "480x240/QOI", "380x285/PNG"],
                 "machine_start_gcode": concat!(
                     "M17\n",
@@ -4588,7 +4601,10 @@ fn builtin_preset_documents() -> Vec<ProfileDocument> {
                 "nozzle_temperature": ["215"],
                 "nozzle_temperature_initial_layer": ["220"],
                 "filament_max_volumetric_speed": ["4.5"],
-                "pressure_advance": ["0.05"]
+                "enable_pressure_advance": "1",
+                "pressure_advance": ["0.05"],
+                "fan_min_speed": ["50"],
+                "slow_down_layer_time": ["6"]
             }),
         ),
         doc_from_parts(
@@ -4600,7 +4616,11 @@ fn builtin_preset_documents() -> Vec<ProfileDocument> {
                 "nozzle_temperature": ["220"],
                 "nozzle_temperature_initial_layer": ["225"],
                 "filament_max_volumetric_speed": ["24"],
-                "pressure_advance": ["0.03"]
+                "enable_pressure_advance": "1",
+                "pressure_advance": ["0.03"],
+                "fan_min_speed": ["50"],
+                "slow_down_layer_time": ["6"],
+                "slow_down_min_speed": ["20"]
             }),
         ),
         doc_from_parts(
@@ -4627,6 +4647,25 @@ fn builtin_preset_documents() -> Vec<ProfileDocument> {
             }),
         ),
         doc_from_parts(
+            "LayerCraft PETG (0.2mm HF Nozzle)",
+            ProfileKind::Filament,
+            true,
+            vec!["LayerCraft Generic PETG".to_owned()],
+            json!({
+                "nozzle_temperature": ["235"],
+                "nozzle_temperature_initial_layer": ["240"],
+                "hot_plate_temp": ["85"],
+                "hot_plate_temp_initial_layer": ["85"],
+                "chamber_temperature": ["35"],
+                "filament_max_volumetric_speed": ["3.5"],
+                "enable_pressure_advance": "1",
+                "pressure_advance": ["0.07"],
+                "filament_retraction_length": ["0.6"],
+                "filament_wipe_distance": ["1.5"],
+                "filament_z_hop": ["0.2"]
+            }),
+        ),
+        doc_from_parts(
             "LayerCraft PETG (0.4mm HF Nozzle)",
             ProfileKind::Filament,
             true,
@@ -4638,6 +4677,7 @@ fn builtin_preset_documents() -> Vec<ProfileDocument> {
                 "hot_plate_temp_initial_layer": ["85"],
                 "chamber_temperature": ["35"],
                 "filament_max_volumetric_speed": ["18"],
+                "enable_pressure_advance": "1",
                 "pressure_advance": ["0.047"],
                 "filament_retraction_length": ["0.8"],
                 "filament_wipe_distance": ["2.0"]
@@ -4671,6 +4711,7 @@ fn builtin_preset_documents() -> Vec<ProfileDocument> {
                 "hot_plate_temp": ["100"],
                 "hot_plate_temp_initial_layer": ["100"],
                 "chamber_temperature": ["50"],
+                "enable_pressure_advance": "1",
                 "pressure_advance": ["0.03"],
                 "filament_max_volumetric_speed": ["16"],
                 "fan_min_speed": ["0"],
@@ -4748,7 +4789,10 @@ fn builtin_preset_documents() -> Vec<ProfileDocument> {
             vec!["LayerCraft Generic TPU 95A".to_owned()],
             json!({
                 "filament_max_volumetric_speed": ["5"],
-                "pressure_advance": ["0.075"]
+                "pressure_advance": ["0.075"],
+                "filament_retraction_length": ["0.5"],
+                "filament_wipe_distance": ["1.0"],
+                "filament_z_hop": ["0.0"]
             }),
         ),
         // Abstract Process Base -> Standard 0.20, Quality 0.16, Draft 0.28, plus 0.2mm Nozzle Fine / Ultra-Fine
@@ -4829,119 +4873,180 @@ fn builtin_preset_documents() -> Vec<ProfileDocument> {
             ProfileKind::Process,
             true,
             vec!["lc_process_base".to_owned()],
-            json!({
-                "layer_height": "0.20",
-                "initial_layer_print_height": "0.20",
-                "wall_loops": "2",
-                "top_shell_layers": "4",
-                "bottom_shell_layers": "3",
-                "top_shell_thickness": "0.8",
-                "bottom_shell_thickness": "0.6",
-                "sparse_infill_density": "15%",
-                "sparse_infill_pattern": "gyroid",
-                "outer_wall_line_width": "0.45",
-                "inner_wall_line_width": "0.45",
-                "internal_solid_infill_line_width": "0.45",
-                "sparse_infill_line_width": "0.45",
-                "support_line_width": "0.42",
-                "outer_wall_speed": "120",
-                "inner_wall_speed": "180",
-                "sparse_infill_speed": "200",
-                "top_surface_speed": "100",
-                "internal_solid_infill_speed": "180",
-                "initial_layer_speed": "40",
-                "bridge_speed": "35",
-                "overhang_1_4_speed": "60",
-                "overhang_2_4_speed": "40",
-                "overhang_3_4_speed": "30",
-                "overhang_4_4_speed": "18",
-                "small_perimeter_threshold": "6.5",
-                "small_perimeter_speed": "40",
-                "only_one_wall_top": "1",
-                "outer_wall_speed_smoothing": "1",
-                "outer_wall_max_speed_step": "15",
-                "gap_fill_enabled": "1",
-                "default_acceleration": "4000",
-                "outer_wall_acceleration": "2500",
-                "inner_wall_acceleration": "3500",
-                "initial_layer_acceleration": "1000",
-                "travel_acceleration": "7000"
-            }),
+            merge_json(
+                json!({
+                    "layer_height": "0.20",
+                    "initial_layer_print_height": "0.20",
+                    "wall_loops": "2",
+                    "wall_generator": "arachne",
+                    "top_shell_layers": "4",
+                    "bottom_shell_layers": "3",
+                    "top_shell_thickness": "0.8",
+                    "bottom_shell_thickness": "0.6",
+                    "elefant_foot_compensation": "0.08",
+                    "avoid_crossing_wall": "1",
+                    "sparse_infill_density": "15%",
+                    "sparse_infill_pattern": "gyroid",
+                    "outer_wall_line_width": "0.45",
+                    "inner_wall_line_width": "0.45",
+                    "internal_solid_infill_line_width": "0.45",
+                    "sparse_infill_line_width": "0.45",
+                    "support_line_width": "0.42",
+                    "outer_wall_speed": "120",
+                    "inner_wall_speed": "180",
+                    "sparse_infill_speed": "200",
+                    "top_surface_speed": "100",
+                    "internal_solid_infill_speed": "180",
+                    "initial_layer_speed": "40",
+                    "bridge_speed": "35",
+                    "overhang_1_4_speed": "60",
+                    "overhang_2_4_speed": "40",
+                    "overhang_3_4_speed": "30",
+                    "overhang_4_4_speed": "18"
+                }),
+                json!({
+                    "small_perimeter_threshold": "6.5",
+                    "small_perimeter_speed": "40",
+                    "only_one_wall_top": "1",
+                    "outer_wall_speed_smoothing": "1",
+                    "outer_wall_max_speed_step": "15",
+                    "gap_fill_enabled": "1",
+                    "enable_support": "0",
+                    "support_style": "tree",
+                    "support_on_build_plate_only": "1",
+                    "seam_slope_type": "none",
+                    "seam_slope_length": "10",
+                    "seam_slope_min_length": "12",
+                    "seam_slope_steps": "10",
+                    "seam_slope_start_height": "5%",
+                    "seam_slope_flow_ratio": "97%",
+                    "ironing_type": "off",
+                    "ironing_flow": "10%",
+                    "ironing_spacing": "0.15",
+                    "ironing_inset": "0.35",
+                    "ironing_speed": "20",
+                    "default_acceleration": "4000",
+                    "outer_wall_acceleration": "2500",
+                    "inner_wall_acceleration": "3500",
+                    "initial_layer_acceleration": "1000",
+                    "travel_acceleration": "7000"
+                }),
+            ),
         ),
         doc_from_parts(
             "LayerCraft 0.15mm Detail (0.4mm HF)",
             ProfileKind::Process,
             true,
             vec!["lc_process_base".to_owned()],
-            json!({
-                "layer_height": "0.15",
-                "initial_layer_print_height": "0.15",
-                "wall_loops": "3",
-                "top_shell_layers": "5",
-                "bottom_shell_layers": "4",
-                "top_shell_thickness": "0.8",
-                "bottom_shell_thickness": "0.6",
-                "sparse_infill_density": "15%",
-                "sparse_infill_pattern": "gyroid",
-                "outer_wall_line_width": "0.42",
-                "inner_wall_line_width": "0.45",
-                "internal_solid_infill_line_width": "0.45",
-                "sparse_infill_line_width": "0.45",
-                "support_line_width": "0.42",
-                "outer_wall_speed": "100",
-                "inner_wall_speed": "150",
-                "sparse_infill_speed": "180",
-                "top_surface_speed": "80",
-                "internal_solid_infill_speed": "150",
-                "initial_layer_speed": "35",
-                "bridge_speed": "30",
-                "overhang_1_4_speed": "60",
-                "overhang_2_4_speed": "40",
-                "overhang_3_4_speed": "30",
-                "overhang_4_4_speed": "18",
-                "small_perimeter_threshold": "6.5",
-                "small_perimeter_speed": "35",
-                "only_one_wall_top": "1",
-                "outer_wall_speed_smoothing": "1",
-                "outer_wall_max_speed_step": "15",
-                "gap_fill_enabled": "1",
-                "default_acceleration": "4000",
-                "outer_wall_acceleration": "2500",
-                "inner_wall_acceleration": "3500",
-                "initial_layer_acceleration": "1000",
-                "travel_acceleration": "7000"
-            }),
+            merge_json(
+                json!({
+                    "layer_height": "0.15",
+                    "initial_layer_print_height": "0.20",
+                    "wall_loops": "3",
+                    "wall_generator": "arachne",
+                    "top_shell_layers": "5",
+                    "bottom_shell_layers": "4",
+                    "top_shell_thickness": "0.8",
+                    "bottom_shell_thickness": "0.6",
+                    "elefant_foot_compensation": "0.08",
+                    "avoid_crossing_wall": "1",
+                    "sparse_infill_density": "15%",
+                    "sparse_infill_pattern": "gyroid",
+                    "outer_wall_line_width": "0.42",
+                    "inner_wall_line_width": "0.45",
+                    "internal_solid_infill_line_width": "0.45",
+                    "sparse_infill_line_width": "0.45",
+                    "support_line_width": "0.42",
+                    "outer_wall_speed": "100",
+                    "inner_wall_speed": "150",
+                    "sparse_infill_speed": "180",
+                    "top_surface_speed": "80",
+                    "internal_solid_infill_speed": "150",
+                    "initial_layer_speed": "35",
+                    "bridge_speed": "30",
+                    "overhang_1_4_speed": "60",
+                    "overhang_2_4_speed": "40",
+                    "overhang_3_4_speed": "30",
+                    "overhang_4_4_speed": "18"
+                }),
+                json!({
+                    "small_perimeter_threshold": "6.5",
+                    "small_perimeter_speed": "35",
+                    "only_one_wall_top": "1",
+                    "outer_wall_speed_smoothing": "1",
+                    "outer_wall_max_speed_step": "15",
+                    "gap_fill_enabled": "1",
+                    "enable_support": "0",
+                    "support_style": "tree",
+                    "support_on_build_plate_only": "1",
+                    "seam_slope_type": "contour",
+                    "seam_slope_min_length": "12",
+                    "seam_slope_length": "10",
+                    "seam_slope_steps": "10",
+                    "seam_slope_start_height": "5%",
+                    "seam_slope_flow_ratio": "97%",
+                    "ironing_type": "off",
+                    "ironing_flow": "10%",
+                    "ironing_spacing": "0.15",
+                    "ironing_inset": "0.35",
+                    "ironing_speed": "20",
+                    "default_acceleration": "4000",
+                    "outer_wall_acceleration": "2500",
+                    "inner_wall_acceleration": "3500",
+                    "initial_layer_acceleration": "1000",
+                    "travel_acceleration": "7000"
+                }),
+            ),
         ),
         doc_from_parts(
             "lc_process_020_base",
             ProfileKind::Process,
             false,
             vec!["lc_process_base".to_owned()],
-            json!({
-                "outer_wall_line_width": "0.22",
-                "inner_wall_line_width": "0.24",
-                "internal_solid_infill_line_width": "0.22",
-                "sparse_infill_line_width": "0.24",
-                "support_line_width": "0.22",
-                "wall_loops": "3",
-                "top_shell_layers": "6",
-                "bottom_shell_layers": "5",
-                "sparse_infill_density": "15%",
-                "initial_layer_speed": "25",
-                "bridge_speed": "25",
-                "overhang_3_4_speed": "20",
-                "default_acceleration": "4000",
-                "outer_wall_acceleration": "2000",
-                "inner_wall_acceleration": "3000",
-                "initial_layer_acceleration": "800",
-                "travel_acceleration": "6000",
-                "support_top_z_distance": "0.10",
-                "support_bottom_z_distance": "0.10",
-                "support_object_xy_distance": "0.25",
-                "support_base_pattern_spacing": "1.5",
-                "support_interface_top_layers": "3",
-                "support_interface_spacing": "0.15"
-            }),
+            merge_json(
+                json!({
+                    "wall_generator": "arachne",
+                    "outer_wall_line_width": "0.22",
+                    "inner_wall_line_width": "0.24",
+                    "internal_solid_infill_line_width": "0.22",
+                    "sparse_infill_line_width": "0.24",
+                    "support_line_width": "0.22",
+                    "wall_loops": "3",
+                    "top_shell_layers": "6",
+                    "bottom_shell_layers": "5",
+                    "elefant_foot_compensation": "0.05",
+                    "avoid_crossing_wall": "1",
+                    "sparse_infill_density": "15%",
+                    "initial_layer_speed": "25",
+                    "bridge_speed": "25",
+                    "overhang_1_4_speed": "40",
+                    "overhang_2_4_speed": "30",
+                    "overhang_3_4_speed": "20",
+                    "overhang_4_4_speed": "12"
+                }),
+                json!({
+                    "small_perimeter_threshold": "4.0",
+                    "small_perimeter_speed": "25",
+                    "only_one_wall_top": "1",
+                    "outer_wall_speed_smoothing": "1",
+                    "outer_wall_max_speed_step": "15",
+                    "gap_fill_enabled": "1",
+                    "gap_fill_min_width": "0.08",
+                    "default_acceleration": "4000",
+                    "outer_wall_acceleration": "2000",
+                    "inner_wall_acceleration": "3000",
+                    "initial_layer_acceleration": "800",
+                    "travel_acceleration": "6000",
+                    "support_style": "tree",
+                    "support_on_build_plate_only": "1",
+                    "support_top_z_distance": "0.10",
+                    "support_bottom_z_distance": "0.10",
+                    "support_object_xy_distance": "0.25",
+                    "support_base_pattern_spacing": "1.5",
+                    "support_interface_top_layers": "3",
+                    "support_interface_spacing": "0.15"
+                }),
+            ),
         ),
         doc_from_parts(
             "LayerCraft 0.10mm Fine (0.2mm Nozzle)",
@@ -4951,9 +5056,13 @@ fn builtin_preset_documents() -> Vec<ProfileDocument> {
             json!({
                 "layer_height": "0.10",
                 "initial_layer_print_height": "0.12",
+                "top_shell_thickness": "0.6",
+                "bottom_shell_thickness": "0.5",
                 "outer_wall_speed": "60",
                 "inner_wall_speed": "90",
-                "sparse_infill_speed": "120"
+                "sparse_infill_speed": "120",
+                "top_surface_speed": "50",
+                "internal_solid_infill_speed": "90"
             }),
         ),
         doc_from_parts(
@@ -4966,9 +5075,19 @@ fn builtin_preset_documents() -> Vec<ProfileDocument> {
                 "initial_layer_print_height": "0.10",
                 "top_shell_layers": "8",
                 "bottom_shell_layers": "6",
+                "top_shell_thickness": "0.64",
+                "bottom_shell_thickness": "0.48",
                 "outer_wall_speed": "45",
                 "inner_wall_speed": "75",
-                "sparse_infill_speed": "100"
+                "sparse_infill_speed": "100",
+                "top_surface_speed": "40",
+                "internal_solid_infill_speed": "75",
+                "seam_slope_type": "contour",
+                "seam_slope_min_length": "8",
+                "seam_slope_length": "6",
+                "seam_slope_steps": "10",
+                "seam_slope_start_height": "5%",
+                "seam_slope_flow_ratio": "97%"
             }),
         ),
     ]
@@ -4986,7 +5105,7 @@ mod tests {
         let processes = lib.list(Some(ProfileKind::Process), false);
 
         assert_eq!(machines.len(), 4);
-        assert_eq!(filaments.len(), 11);
+        assert_eq!(filaments.len(), 12);
         assert_eq!(processes.len(), 7);
 
         // Abstract bases excluded when include_abstract=false, included when true.
@@ -5525,9 +5644,59 @@ mod tests {
         assert!((pla.config.machine.bed_height_mm - 270.0).abs() < 1e-9);
         assert!((pla.config.process.layer_height_mm - 0.20).abs() < 1e-9);
         assert!((pla.config.machine.retraction_length_mm - 0.7).abs() < 1e-9);
+        assert_eq!(pla.config.machine.z_hop_type, ZHopType::Slope);
+        assert!((pla.config.machine.z_hop_speed_mm_s - 12.0).abs() < 1e-9);
+        assert!(pla.config.machine.label_objects);
+        assert_eq!(pla.config.filament.fan_min_percent, 50);
+        assert!((pla.config.filament.slow_down_layer_time_s - 6.0).abs() < 1e-9);
+        assert!((pla.config.filament.slow_down_min_speed_mm_s - 20.0).abs() < 1e-9);
+        assert_eq!(pla.config.filament.pressure_advance, Some(0.03));
         assert!((pla.config.filament.max_volumetric_speed_mm3_s - 24.0).abs() < 1e-9);
         assert_eq!(pla.config.process.top_shell_thickness_mm, Some(0.8));
         assert_eq!(pla.config.process.bottom_shell_thickness_mm, Some(0.6));
+        assert_eq!(pla.config.process.wall_generator, WallGenerator::Arachne);
+        assert!((pla.config.process.elephant_foot_compensation_mm - 0.08).abs() < 1e-9);
+        assert!(pla.config.process.avoid_crossing_perimeters);
+        assert!(!pla.config.process.support.enabled);
+        assert_eq!(pla.config.process.support.style, SupportStyle::Tree);
+        assert!(pla.config.process.support.on_build_plate_only);
+        assert!(!pla.config.process.scarf_seam.enabled);
+        assert!((pla.config.process.scarf_seam.length_mm - 10.0).abs() < 1e-9);
+        assert!((pla.config.process.scarf_seam.min_length_mm - 12.0).abs() < 1e-9);
+        assert_eq!(pla.config.process.scarf_seam.steps, 10);
+        assert!((pla.config.process.scarf_seam.start_height_ratio - 0.05).abs() < 1e-9);
+        assert!((pla.config.process.scarf_seam.flow_ratio - 0.97).abs() < 1e-9);
+        assert_eq!(pla.config.process.ironing.mode, IroningType::Off);
+        assert!((pla.config.process.ironing.flow_ratio - 0.10).abs() < 1e-9);
+        assert!((pla.config.process.ironing.line_spacing_mm - 0.15).abs() < 1e-9);
+        assert!((pla.config.process.ironing.inset_mm - 0.35).abs() < 1e-9);
+        assert!((pla.config.process.ironing.speed_mm_s - 20.0).abs() < 1e-9);
+
+        let detail = lib
+            .build_print_config(
+                &PrintConfig::default(),
+                Some("LayerCraft CORE One+ HF 0.4mm"),
+                Some("LayerCraft PLA (0.4mm HF Nozzle)"),
+                Some("LayerCraft 0.15mm Detail (0.4mm HF)"),
+            )
+            .unwrap();
+        assert!(detail.config.validate().is_ok());
+        assert!(detail.warnings.is_empty(), "{:?}", detail.warnings);
+        assert!(
+            detail.unmapped_keys.is_empty(),
+            "{:?}",
+            detail.unmapped_keys
+        );
+        assert!((detail.config.process.first_layer_height_mm - 0.20).abs() < 1e-9);
+        assert_eq!(detail.config.process.wall_generator, WallGenerator::Arachne);
+        assert!((detail.config.process.elephant_foot_compensation_mm - 0.08).abs() < 1e-9);
+        assert!(detail.config.process.avoid_crossing_perimeters);
+        assert_eq!(detail.config.process.support.style, SupportStyle::Tree);
+        assert!(detail.config.process.support.on_build_plate_only);
+        assert!(detail.config.process.scarf_seam.enabled);
+        assert!((detail.config.process.scarf_seam.min_length_mm - 12.0).abs() < 1e-9);
+        assert!((detail.config.process.scarf_seam.length_mm - 10.0).abs() < 1e-9);
+        assert_eq!(detail.config.process.ironing.mode, IroningType::Off);
 
         let petg = lib
             .build_print_config(
@@ -5756,6 +5925,81 @@ mod tests {
         assert_eq!(tpu.config.filament.filament_type.as_deref(), Some("TPU"));
         assert_eq!(tpu.config.filament.nozzle_temp_c, 230);
         assert!((tpu.config.filament.max_volumetric_speed_mm3_s - 5.0).abs() < 1e-9);
+        assert_eq!(tpu.config.filament.retraction_length_mm, Some(0.5));
+        assert_eq!(tpu.config.filament.wipe_distance_mm, Some(1.0));
+        assert_eq!(tpu.config.filament.z_hop_mm, Some(0.0));
+        assert!((tpu.config.machine.retraction_length_mm - 0.5).abs() < 1e-9);
+        assert!((tpu.config.machine.wipe_distance_mm - 1.0).abs() < 1e-9);
+        assert!((tpu.config.machine.z_hop_mm - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn core_one_hf_02mm_presets_and_petg_02mm_resolve_with_expected_values() {
+        let lib = ProfileLibrary::with_builtin_presets();
+
+        let pla = lib
+            .build_print_config(
+                &PrintConfig::default(),
+                Some("LayerCraft CORE One+ HF 0.2mm"),
+                Some("LayerCraft PLA (0.2mm HF Nozzle)"),
+                Some("LayerCraft 0.10mm Fine (0.2mm Nozzle)"),
+            )
+            .unwrap();
+        assert!(pla.config.validate().is_ok());
+        assert!(pla.warnings.is_empty(), "{:?}", pla.warnings);
+        assert!(pla.unmapped_keys.is_empty(), "{:?}", pla.unmapped_keys);
+        assert!((pla.config.machine.retraction_length_mm - 0.6).abs() < 1e-9);
+        assert!((pla.config.machine.wipe_distance_mm - 1.2).abs() < 1e-9);
+        assert_eq!(pla.config.machine.z_hop_type, ZHopType::Slope);
+        assert!((pla.config.machine.z_hop_speed_mm_s - 12.0).abs() < 1e-9);
+        assert!(pla.config.machine.label_objects);
+        assert_eq!(pla.config.filament.fan_min_percent, 50);
+        assert!((pla.config.filament.slow_down_layer_time_s - 6.0).abs() < 1e-9);
+        assert_eq!(pla.config.filament.pressure_advance, Some(0.05));
+        assert!((pla.config.filament.max_volumetric_speed_mm3_s - 4.5).abs() < 1e-9);
+        assert_eq!(pla.config.process.wall_generator, WallGenerator::Arachne);
+        assert!((pla.config.process.elephant_foot_compensation_mm - 0.05).abs() < 1e-9);
+        assert!(pla.config.process.avoid_crossing_perimeters);
+        assert!(pla.config.process.only_one_wall_top);
+        assert!(pla.config.process.outer_wall_speed_smoothing);
+        assert!(pla.config.process.gap_fill_enabled);
+        assert!((pla.config.process.gap_fill_min_width_mm - 0.08).abs() < 1e-9);
+        assert_eq!(pla.config.process.small_perimeter_speed_mm_s, Some(25.0));
+        assert_eq!(pla.config.process.top_shell_thickness_mm, Some(0.6));
+        assert_eq!(pla.config.process.bottom_shell_thickness_mm, Some(0.5));
+        assert_eq!(pla.config.process.top_surface_speed_mm_s, Some(50.0));
+        assert_eq!(pla.config.process.solid_infill_speed_mm_s, Some(90.0));
+        assert_eq!(pla.config.process.support.style, SupportStyle::Tree);
+        assert!(pla.config.process.support.on_build_plate_only);
+
+        let petg = lib
+            .build_print_config(
+                &PrintConfig::default(),
+                Some("LayerCraft CORE One+ HF 0.2mm"),
+                Some("LayerCraft PETG (0.2mm HF Nozzle)"),
+                Some("LayerCraft 0.08mm Ultra-Fine (0.2mm Nozzle)"),
+            )
+            .unwrap();
+        assert!(petg.config.validate().is_ok());
+        assert!(petg.warnings.is_empty(), "{:?}", petg.warnings);
+        assert!(petg.unmapped_keys.is_empty(), "{:?}", petg.unmapped_keys);
+        assert_eq!(petg.config.filament.nozzle_temp_c, 235);
+        assert_eq!(petg.config.filament.first_layer_nozzle_temp_c, Some(240));
+        assert_eq!(petg.config.filament.bed_temp_c, 85);
+        assert_eq!(petg.config.filament.chamber_temp_c, Some(35));
+        assert_eq!(petg.config.filament.pressure_advance, Some(0.07));
+        assert!((petg.config.filament.max_volumetric_speed_mm3_s - 3.5).abs() < 1e-9);
+        assert!((petg.config.machine.retraction_length_mm - 0.6).abs() < 1e-9);
+        assert!((petg.config.machine.wipe_distance_mm - 1.5).abs() < 1e-9);
+        assert!((petg.config.machine.z_hop_mm - 0.2).abs() < 1e-9);
+        assert_eq!(petg.config.machine.z_hop_type, ZHopType::Slope);
+        assert_eq!(petg.config.process.top_shell_thickness_mm, Some(0.64));
+        assert_eq!(petg.config.process.bottom_shell_thickness_mm, Some(0.48));
+        assert_eq!(petg.config.process.top_surface_speed_mm_s, Some(40.0));
+        assert_eq!(petg.config.process.solid_infill_speed_mm_s, Some(75.0));
+        assert!(petg.config.process.scarf_seam.enabled);
+        assert!((petg.config.process.scarf_seam.min_length_mm - 8.0).abs() < 1e-9);
+        assert!((petg.config.process.scarf_seam.length_mm - 6.0).abs() < 1e-9);
     }
 
     #[test]
