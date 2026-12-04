@@ -8,9 +8,9 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::{
-    BrimType, ConfigError, DraftShieldMode, GcodeFlavor, InfillPattern, IroningType, PrintConfig,
-    SeamPosition, SupportStyle, SurfacePattern, ThumbnailFormat, ThumbnailSize, WallGenerator,
-    WallOrder, ZHopType,
+    BrimType, ConfigError, DraftShieldMode, GcodeFlavor, InfillPattern, IroningType, NonPlanarConfig,
+    NonPlanarMode, PrintConfig, SeamPosition, SupportStyle, SurfacePattern, ThumbnailFormat,
+    ThumbnailSize, WallGenerator, WallOrder, ZHopType,
 };
 
 /// Maximum inheritance chain length allowed when resolving profiles.
@@ -3058,6 +3058,68 @@ fn apply_process_settings_pass1(
         ctx.mark_applied(k);
     }
 
+    if let Some((k, v)) = ctx.get_primary(s, &["non_planar_enabled"])
+        && !is_nil_value(v)
+    {
+        cfg.non_planar.enabled = parse_bool_val(k, v)?;
+        ctx.mark_applied(k);
+    }
+    if let Some((k, v)) = ctx.get_primary(s, &["non_planar_mode"])
+        && !is_nil_value(v)
+    {
+        let raw = parse_string_val(k, v)?;
+        let norm = raw.trim().to_ascii_lowercase();
+        cfg.non_planar.mode = match norm.as_str() {
+            "off" | "disabled" => NonPlanarMode::Off,
+            "conformal_top" | "conformal" | "conformal top" => NonPlanarMode::ConformalTop,
+            _ => {
+                ctx.warn(
+                    &process.name,
+                    k,
+                    format!("non_planar_mode `{raw}` approximated using `conformal_top`"),
+                );
+                NonPlanarMode::ConformalTop
+            }
+        };
+        ctx.mark_applied(k);
+    }
+    if let Some((k, v)) = ctx.get_primary(s, &["non_planar_max_slope_deg"])
+        && !is_nil_value(v)
+    {
+        cfg.non_planar.max_slope_deg = parse_f64_val(k, v)?;
+        ctx.mark_applied(k);
+    }
+    if let Some((k, v)) = ctx.get_primary(s, &["non_planar_nozzle_clearance_deg"])
+        && !is_nil_value(v)
+    {
+        cfg.non_planar.nozzle_clearance_deg = parse_f64_val(k, v)?;
+        ctx.mark_applied(k);
+    }
+    if let Some((k, v)) = ctx.get_primary(s, &["non_planar_nozzle_tip_clearance_mm"])
+        && !is_nil_value(v)
+    {
+        cfg.non_planar.nozzle_tip_clearance_mm = parse_f64_val(k, v)?;
+        ctx.mark_applied(k);
+    }
+    if let Some((k, v)) = ctx.get_primary(s, &["non_planar_conformal_layers"])
+        && !is_nil_value(v)
+    {
+        cfg.non_planar.conformal_layers = u32::from(parse_u16_val(k, v)?);
+        ctx.mark_applied(k);
+    }
+    if let Some((k, v)) = ctx.get_primary(s, &["non_planar_chord_length_mm"])
+        && !is_nil_value(v)
+    {
+        cfg.non_planar.chord_length_mm = parse_f64_val(k, v)?;
+        ctx.mark_applied(k);
+    }
+    if let Some((k, v)) = ctx.get_primary(s, &["non_planar_min_region_area_mm2"])
+        && !is_nil_value(v)
+    {
+        cfg.non_planar.min_region_area_mm2 = parse_f64_val(k, v)?;
+        ctx.mark_applied(k);
+    }
+
     Ok(())
 }
 
@@ -3454,6 +3516,7 @@ fn surface_pattern_str(pat: SurfacePattern) -> &'static str {
 
 fn populate_process_profile_settings(
     p: &crate::ProcessConfig,
+    np: &NonPlanarConfig,
     settings: &mut BTreeMap<String, Value>,
 ) {
     insert_str(settings, "layer_height", fmt_profile_f64(p.layer_height_mm));
@@ -4044,6 +4107,45 @@ fn populate_process_profile_settings(
         "extruder_clearance_height",
         fmt_profile_f64(p.extruder_clearance_height_mm),
     );
+    insert_bool_flag(settings, "non_planar_enabled", np.enabled);
+    insert_str(
+        settings,
+        "non_planar_mode",
+        match np.mode {
+            NonPlanarMode::Off => "off",
+            NonPlanarMode::ConformalTop => "conformal_top",
+        },
+    );
+    insert_str(
+        settings,
+        "non_planar_max_slope_deg",
+        fmt_profile_f64(np.max_slope_deg),
+    );
+    insert_str(
+        settings,
+        "non_planar_nozzle_clearance_deg",
+        fmt_profile_f64(np.nozzle_clearance_deg),
+    );
+    insert_str(
+        settings,
+        "non_planar_nozzle_tip_clearance_mm",
+        fmt_profile_f64(np.nozzle_tip_clearance_mm),
+    );
+    insert_str(
+        settings,
+        "non_planar_conformal_layers",
+        np.conformal_layers.to_string(),
+    );
+    insert_str(
+        settings,
+        "non_planar_chord_length_mm",
+        fmt_profile_f64(np.chord_length_mm),
+    );
+    insert_str(
+        settings,
+        "non_planar_min_region_area_mm2",
+        fmt_profile_f64(np.min_region_area_mm2),
+    );
 }
 
 /// Snapshot the relevant subset of `config` into a portable user [`ProfileDocument`].
@@ -4077,7 +4179,9 @@ pub fn profile_document_from_config(
         ProfileKind::Filament => {
             populate_filament_profile_settings(&config.filament, &mut settings);
         }
-        ProfileKind::Process => populate_process_profile_settings(&config.process, &mut settings),
+        ProfileKind::Process => {
+            populate_process_profile_settings(&config.process, &config.non_planar, &mut settings);
+        }
         ProfileKind::MachineModel => {}
     }
 
@@ -6539,5 +6643,51 @@ mod tests {
         assert!(rt.config.process.only_one_wall_top);
         assert!(rt.config.process.outer_wall_speed_smoothing);
         assert!((rt.config.process.outer_wall_max_speed_step_mm_s - 15.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn non_planar_profile_keys_map_and_roundtrip_without_warnings() {
+        let mut lib = ProfileLibrary::new();
+        lib.load_json_str(
+            r#"[
+              {
+                "type": "process",
+                "name": "NonPlanarWave",
+                "non_planar_enabled": "1",
+                "non_planar_mode": "conformal_top",
+                "non_planar_max_slope_deg": "14.5",
+                "non_planar_nozzle_clearance_deg": "22.0",
+                "non_planar_nozzle_tip_clearance_mm": "3.0",
+                "non_planar_conformal_layers": "3",
+                "non_planar_chord_length_mm": "0.5",
+                "non_planar_min_region_area_mm2": "10.0"
+              }
+            ]"#,
+        )
+        .unwrap();
+
+        let res = lib
+            .build_print_config(&PrintConfig::default(), None, None, Some("NonPlanarWave"))
+            .unwrap();
+        assert!(res.warnings.is_empty(), "{:?}", res.warnings);
+        assert!(res.unmapped_keys.is_empty(), "{:?}", res.unmapped_keys);
+        assert!(res.config.non_planar.enabled);
+        assert_eq!(res.config.non_planar.mode, NonPlanarMode::ConformalTop);
+        assert!((res.config.non_planar.max_slope_deg - 14.5).abs() < 1e-6);
+        assert!((res.config.non_planar.nozzle_clearance_deg - 22.0).abs() < 1e-6);
+        assert!((res.config.non_planar.nozzle_tip_clearance_mm - 3.0).abs() < 1e-6);
+        assert_eq!(res.config.non_planar.conformal_layers, 3);
+        assert!((res.config.non_planar.chord_length_mm - 0.5).abs() < 1e-6);
+        assert!((res.config.non_planar.min_region_area_mm2 - 10.0).abs() < 1e-6);
+
+        let doc =
+            profile_document_from_config(ProfileKind::Process, "NonPlanarRT", &res.config).unwrap();
+        lib.upsert_user_profile(doc).unwrap();
+        let rt = lib
+            .build_print_config(&PrintConfig::default(), None, None, Some("NonPlanarRT"))
+            .unwrap();
+        assert!(rt.warnings.is_empty(), "{:?}", rt.warnings);
+        assert!(rt.unmapped_keys.is_empty(), "{:?}", rt.unmapped_keys);
+        assert_eq!(rt.config.non_planar, res.config.non_planar);
     }
 }

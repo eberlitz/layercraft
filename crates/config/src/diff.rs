@@ -234,6 +234,14 @@ fn human_label_for_path(path: &str) -> String {
         "process.only_one_wall_top" => return "One wall on top".to_owned(),
         "process.outer_wall_speed_smoothing" => return "Smooth wall transitions".to_owned(),
         "process.outer_wall_max_speed_step_mm_s" => return "Max wall speed step".to_owned(),
+        "non_planar.enabled" => return "Non-planar conformal top".to_owned(),
+        "non_planar.mode" => return "Non-planar mode".to_owned(),
+        "non_planar.max_slope_deg" => return "Max non-planar slope".to_owned(),
+        "non_planar.nozzle_clearance_deg" => return "Nozzle clearance angle".to_owned(),
+        "non_planar.nozzle_tip_clearance_mm" => return "Nozzle tip clearance".to_owned(),
+        "non_planar.conformal_layers" => return "Conformal top layers".to_owned(),
+        "non_planar.chord_length_mm" => return "Non-planar chord length".to_owned(),
+        "non_planar.min_region_area_mm2" => return "Min non-planar area".to_owned(),
         _ => {}
     }
 
@@ -342,6 +350,17 @@ pub fn diff_print_configs(baseline: &PrintConfig, current: &PrintConfig) -> Conf
             ConfigSection::Process => report.process_changed = added,
         }
     }
+    if let (Some(base_np), Some(cur_np)) = (base_val.get("non_planar"), cur_val.get("non_planar")) {
+        let before = report.entries.len();
+        collect_object_diffs(
+            ConfigSection::Process,
+            "non_planar",
+            base_np,
+            cur_np,
+            &mut report.entries,
+        );
+        report.process_changed += report.entries.len().saturating_sub(before);
+    }
     report
 }
 
@@ -427,7 +446,10 @@ pub fn revert_config_section(
     match section {
         ConfigSection::Machine => current.machine = baseline.machine.clone(),
         ConfigSection::Filament => current.filament = baseline.filament.clone(),
-        ConfigSection::Process => current.process = baseline.process.clone(),
+        ConfigSection::Process => {
+            current.process = baseline.process.clone();
+            current.non_planar = baseline.non_planar.clone();
+        }
     }
 }
 
@@ -478,5 +500,31 @@ mod tests {
         // Revert entire Machine section.
         revert_config_section(&mut cur, &base, ConfigSection::Machine);
         assert_eq!(diff_print_configs(&base, &cur).machine_changed, 0);
+    }
+
+    #[test]
+    fn diff_and_revert_non_planar_config_cleanly() {
+        let base = PrintConfig::default();
+        let mut cur = base.clone();
+        cur.non_planar.enabled = true;
+        cur.non_planar.max_slope_deg = 12.5;
+        cur.non_planar.conformal_layers = 3;
+
+        let rep = diff_print_configs(&base, &cur);
+        assert_eq!(rep.process_changed, 3);
+        assert!(rep.entries.iter().any(|e| {
+            e.section == ConfigSection::Process
+                && e.path == "non_planar.enabled"
+                && e.preset_value == "Off"
+                && e.current_value == "On"
+        }));
+
+        assert!(revert_config_field(&mut cur, &base, "non_planar.max_slope_deg").unwrap());
+        assert!((cur.non_planar.max_slope_deg - base.non_planar.max_slope_deg).abs() < 1e-9);
+        assert_eq!(diff_print_configs(&base, &cur).process_changed, 2);
+
+        revert_config_section(&mut cur, &base, ConfigSection::Process);
+        assert!(diff_print_configs(&base, &cur).is_empty());
+        assert_eq!(cur.non_planar, base.non_planar);
     }
 }

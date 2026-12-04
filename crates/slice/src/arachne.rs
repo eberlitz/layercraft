@@ -891,6 +891,8 @@ fn emit_polyline_with_widths(
         closed,
         object_id: None,
         fan_percent: None,
+        point_z_mm: Vec::new(),
+        point_heights_mm: Vec::new(),
     });
 }
 

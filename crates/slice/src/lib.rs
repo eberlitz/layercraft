@@ -3,6 +3,7 @@
 mod arachne;
 pub mod dfm;
 mod modifiers;
+mod non_planar;
 mod spatial;
 mod tree_support;
 
@@ -239,6 +240,10 @@ pub struct ExtrusionPath {
     pub object_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fan_percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub point_z_mm: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub point_heights_mm: Vec<f64>,
 }
 
 impl ExtrusionPath {
@@ -296,6 +301,45 @@ impl ExtrusionPath {
             self.point_widths_mm.iter().copied().fold(0.0, f64::max)
         } else {
             self.width_mm
+        }
+    }
+
+    /// True if per-vertex non-planar Z coordinates are populated and aligned with [`Self::points`].
+    #[inline]
+    pub fn has_non_planar_z(&self) -> bool {
+        !self.point_z_mm.is_empty() && self.point_z_mm.len() == self.points.len()
+    }
+
+    /// Z coordinate (mm) at vertex `idx`, falling back to `layer_z_mm` for planar paths.
+    #[inline]
+    pub fn vertex_z_mm(&self, idx: usize, layer_z_mm: f64) -> f64 {
+        if self.has_non_planar_z() {
+            self.point_z_mm.get(idx).copied().unwrap_or(layer_z_mm)
+        } else {
+            layer_z_mm
+        }
+    }
+
+    /// Local layer height (mm) at vertex `idx`, falling back to nominal [`Self::height_mm`].
+    #[inline]
+    pub fn vertex_height_mm(&self, idx: usize) -> f64 {
+        if !self.point_heights_mm.is_empty() && self.point_heights_mm.len() == self.points.len() {
+            self.point_heights_mm
+                .get(idx)
+                .copied()
+                .unwrap_or(self.height_mm)
+        } else {
+            self.height_mm
+        }
+    }
+
+    /// Mean extrusion layer height (mm) across segment `(i, j)`.
+    #[inline]
+    pub fn segment_height_mm(&self, i: usize, j: usize) -> f64 {
+        if !self.point_heights_mm.is_empty() && self.point_heights_mm.len() == self.points.len() {
+            0.5 * (self.vertex_height_mm(i) + self.vertex_height_mm(j))
+        } else {
+            self.height_mm
         }
     }
 }
@@ -426,7 +470,21 @@ pub fn slice_prepared_mesh_with_progress(
     if let Some(p) = progress {
         p.set_total_layers(raw_layers.len());
     }
-    let layers = slice_raw_layers_internal(&raw_layers, config, modifiers, true, None, progress)?;
+    let mut layers =
+        slice_raw_layers_internal(&raw_layers, config, modifiers, true, None, progress)?;
+    let conformal = non_planar::apply_conformal_top_to_object_layers(
+        prepared,
+        &mut layers,
+        config,
+        None,
+        config.process.raft_total_z_shift_mm(),
+    )?;
+    if !conformal.is_empty() {
+        layers.extend(conformal);
+        for (i, l) in layers.iter_mut().enumerate() {
+            l.index = i;
+        }
+    }
     Ok(SlicedPlate {
         layers,
         objects: Vec::new(),
@@ -677,7 +735,24 @@ pub fn slice_plate_objects_with_progress(
                         path.object_id = Some(obj.id);
                     }
                 }
+                let mut conformal = non_planar::apply_conformal_top_to_object_layers(
+                    obj.prepared_mesh,
+                    &mut layers,
+                    &obj_cfg,
+                    Some(obj.id),
+                    obj_cfg.process.raft_total_z_shift_mm(),
+                )?;
+                for layer in &mut conformal {
+                    layer.object_id = Some(obj.id);
+                    for path in &mut layer.paths {
+                        path.object_id = Some(obj.id);
+                    }
+                }
+                layers.extend(conformal);
                 all_layers.extend(layers);
+            }
+            for (i, l) in all_layers.iter_mut().enumerate() {
+                l.index = i;
             }
             Ok(SlicedPlate {
                 layers: all_layers,
@@ -778,11 +853,12 @@ pub fn slice_plate_objects_with_progress(
 
             let mut per_obj_layers: Vec<(u64, Vec<SlicedLayer>)> =
                 Vec::with_capacity(raw_per_obj.len());
+            let mut conformal_per_obj: Vec<Vec<SlicedLayer>> = Vec::new();
             for (obj_id, obj_cfg, raw) in raw_per_obj {
                 if progress.is_some_and(SliceProgress::is_cancelled) {
                     return Err(SliceError::Cancelled);
                 }
-                let sliced_layers = slice_raw_layers_internal(
+                let mut sliced_layers = slice_raw_layers_internal(
                     &raw,
                     &obj_cfg,
                     modifiers,
@@ -790,6 +866,18 @@ pub fn slice_plate_objects_with_progress(
                     Some(obj_id),
                     progress,
                 )?;
+                if let Some(obj_entry) = objects.iter().find(|o| o.id == obj_id) {
+                    let conf = non_planar::apply_conformal_top_to_object_layers(
+                        obj_entry.prepared_mesh,
+                        &mut sliced_layers,
+                        &obj_cfg,
+                        Some(obj_id),
+                        0.0,
+                    )?;
+                    if !conf.is_empty() {
+                        conformal_per_obj.push(conf);
+                    }
+                }
                 per_obj_layers.push((obj_id, sliced_layers));
             }
 
@@ -829,6 +917,47 @@ pub fn slice_plate_objects_with_progress(
                 combined_layers.pop();
             }
             apply_plate_adhesion(&mut combined_layers, config)?;
+
+            if !conformal_per_obj.is_empty() {
+                let raft_z = config.process.raft_total_z_shift_mm();
+                for obj_conf in &mut conformal_per_obj {
+                    non_planar::shift_conformal_layers_z(obj_conf, raft_z);
+                }
+                let max_conf = conformal_per_obj.iter().map(Vec::len).max().unwrap_or(0);
+                for k in 0..max_conf {
+                    let mut slice_regions = Vec::new();
+                    let mut layer_paths = Vec::new();
+                    let mut z_top_mm = 0.0_f64;
+                    let mut height_mm = config.process.layer_height_mm;
+                    for obj_conf in &conformal_per_obj {
+                        if let Some(cl) = obj_conf.get(k) {
+                            z_top_mm = z_top_mm.max(cl.z_top_mm);
+                            height_mm = cl.height_mm;
+                            slice_regions.extend(cl.slice_regions.iter().cloned());
+                            layer_paths.extend(cl.paths.iter().cloned());
+                        }
+                    }
+                    if layer_paths.is_empty() {
+                        continue;
+                    }
+                    let idx = combined_layers.len();
+                    let (fan_percent, estimated_time_s) =
+                        apply_flow_and_cooling(idx, &mut layer_paths, config);
+                    combined_layers.push(SlicedLayer {
+                        index: idx,
+                        z_top_mm,
+                        height_mm,
+                        slice_regions,
+                        paths: layer_paths,
+                        fan_percent,
+                        estimated_time_s,
+                        object_id: None,
+                    });
+                }
+                for (i, l) in combined_layers.iter_mut().enumerate() {
+                    l.index = i;
+                }
+            }
 
             Ok(SlicedPlate {
                 layers: combined_layers,
@@ -2564,6 +2693,8 @@ fn flush_split_wall_segment(
             closed: false,
             object_id: None,
             fan_percent: None,
+            point_z_mm: Vec::new(),
+            point_heights_mm: Vec::new(),
         });
     } else {
         active_pts.clear();
@@ -3149,6 +3280,8 @@ fn split_open_path_at_dist(
                     closed: false,
                     object_id: path.object_id,
                     fan_percent: path.fan_percent,
+                    point_z_mm: Vec::new(),
+                    point_heights_mm: Vec::new(),
                 }
             };
             let left = make_sub(left_pts, left_ws);
@@ -4149,6 +4282,8 @@ fn generate_gyroid_infill(
                 closed: false,
                 object_id: None,
                 fan_percent: None,
+                point_z_mm: Vec::new(),
+                point_heights_mm: Vec::new(),
             });
             if let Some((idx, rev, _)) = best_jump {
                 let mut chosen = waves.remove(idx);
@@ -4173,6 +4308,8 @@ fn generate_gyroid_infill(
             closed: false,
             object_id: None,
             fan_percent: None,
+            point_z_mm: Vec::new(),
+            point_heights_mm: Vec::new(),
         });
     }
     Ok(paths)
@@ -4905,6 +5042,8 @@ fn clip_path_to_support_impl(
             closed: false,
             object_id: path.object_id,
             fan_percent: path.fan_percent,
+            point_z_mm: Vec::new(),
+            point_heights_mm: Vec::new(),
         });
     }
     out
@@ -5421,6 +5560,8 @@ fn generate_concentric_fill(
                     closed: true,
                     object_id: None,
                     fan_percent: None,
+                    point_z_mm: Vec::new(),
+                    point_heights_mm: Vec::new(),
                 });
             }
             for hole in ex.holes {
@@ -5436,6 +5577,8 @@ fn generate_concentric_fill(
                         closed: true,
                         object_id: None,
                         fan_percent: None,
+                        point_z_mm: Vec::new(),
+                        point_heights_mm: Vec::new(),
                     });
                 }
             }
@@ -5770,6 +5913,8 @@ pub(crate) fn push_closed_poly(
             closed: true,
             object_id: None,
             fan_percent: None,
+            point_z_mm: Vec::new(),
+            point_heights_mm: Vec::new(),
         });
     }
 }
@@ -6366,6 +6511,8 @@ fn flush_hatch_pts(
             closed: false,
             object_id: None,
             fan_percent: None,
+            point_z_mm: Vec::new(),
+            point_heights_mm: Vec::new(),
         });
     } else {
         pts.clear();
@@ -9774,6 +9921,8 @@ mod tests {
             closed: true,
             object_id: None,
             fan_percent: None,
+            point_z_mm: Vec::new(),
+            point_heights_mm: Vec::new(),
         }];
 
         let split = split_overhang_wall_paths(&walls, &below, 0.20, &cfg).unwrap();

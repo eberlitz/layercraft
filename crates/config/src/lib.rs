@@ -1233,6 +1233,57 @@ impl ProcessConfig {
     }
 }
 
+/// Non-planar printing strategy mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NonPlanarMode {
+    Off,
+    #[default]
+    ConformalTop,
+}
+
+impl NonPlanarMode {
+    /// All supported non-planar modes.
+    pub const ALL: [Self; 2] = [Self::Off, Self::ConformalTop];
+
+    /// Human-readable display label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::ConformalTop => "Conformal top",
+        }
+    }
+}
+
+/// Non-planar conformal top surface parameters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct NonPlanarConfig {
+    pub enabled: bool,
+    pub mode: NonPlanarMode,
+    pub max_slope_deg: f64,
+    pub nozzle_clearance_deg: f64,
+    pub nozzle_tip_clearance_mm: f64,
+    pub conformal_layers: u32,
+    pub chord_length_mm: f64,
+    pub min_region_area_mm2: f64,
+}
+
+impl Default for NonPlanarConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: NonPlanarMode::ConformalTop,
+            max_slope_deg: 15.0,
+            nozzle_clearance_deg: 20.0,
+            nozzle_tip_clearance_mm: 2.5,
+            conformal_layers: 2,
+            chord_length_mm: 0.6,
+            min_region_area_mm2: 8.0,
+        }
+    }
+}
+
 /// Complete print configuration combining machine, filament, and process settings.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -1240,6 +1291,8 @@ pub struct PrintConfig {
     pub machine: MachineConfig,
     pub filament: FilamentConfig,
     pub process: ProcessConfig,
+    #[serde(default)]
+    pub non_planar: NonPlanarConfig,
 }
 
 fn check_pos(field: &'static str, v: f64) -> Result<(), ConfigError> {
@@ -2071,6 +2124,43 @@ impl PrintConfig {
             }
         }
 
+        let np = &self.non_planar;
+        for (field, val, min, max) in [
+            ("non_planar.max_slope_deg", np.max_slope_deg, 1.0, 60.0),
+            (
+                "non_planar.nozzle_clearance_deg",
+                np.nozzle_clearance_deg,
+                1.0,
+                85.0,
+            ),
+            (
+                "non_planar.nozzle_tip_clearance_mm",
+                np.nozzle_tip_clearance_mm,
+                0.1,
+                50.0,
+            ),
+            ("non_planar.chord_length_mm", np.chord_length_mm, 0.05, 10.0),
+            (
+                "non_planar.min_region_area_mm2",
+                np.min_region_area_mm2,
+                0.1,
+                10_000.0,
+            ),
+        ] {
+            if !val.is_finite() || !(min..=max).contains(&val) {
+                return Err(ConfigError::Invalid {
+                    field,
+                    reason: "out of valid range",
+                });
+            }
+        }
+        if !(1..=20).contains(&np.conformal_layers) {
+            return Err(ConfigError::Invalid {
+                field: "non_planar.conformal_layers",
+                reason: "must be within 1..=20",
+            });
+        }
+
         Ok(())
     }
 }
@@ -2518,6 +2608,37 @@ mod tests {
         ] {
             let mut bad = PrintConfig::default();
             mutate(&mut bad.process);
+            assert!(bad.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn non_planar_config_defaults_and_validation() {
+        let def = PrintConfig::default();
+        assert!(!def.non_planar.enabled);
+        assert_eq!(def.non_planar.mode, NonPlanarMode::ConformalTop);
+        assert!((def.non_planar.max_slope_deg - 15.0).abs() < 1e-9);
+        assert!((def.non_planar.nozzle_clearance_deg - 20.0).abs() < 1e-9);
+        assert!((def.non_planar.nozzle_tip_clearance_mm - 2.5).abs() < 1e-9);
+        assert_eq!(def.non_planar.conformal_layers, 2);
+        assert!((def.non_planar.chord_length_mm - 0.6).abs() < 1e-9);
+        assert!((def.non_planar.min_region_area_mm2 - 8.0).abs() < 1e-9);
+        assert!(def.validate().is_ok());
+
+        for mutate in [
+            |np: &mut NonPlanarConfig| np.max_slope_deg = 0.0,
+            |np: &mut NonPlanarConfig| np.max_slope_deg = 70.0,
+            |np: &mut NonPlanarConfig| np.max_slope_deg = f64::NAN,
+            |np: &mut NonPlanarConfig| np.nozzle_clearance_deg = 0.5,
+            |np: &mut NonPlanarConfig| np.nozzle_clearance_deg = 89.0,
+            |np: &mut NonPlanarConfig| np.nozzle_tip_clearance_mm = 0.0,
+            |np: &mut NonPlanarConfig| np.conformal_layers = 0,
+            |np: &mut NonPlanarConfig| np.conformal_layers = 21,
+            |np: &mut NonPlanarConfig| np.chord_length_mm = 0.01,
+            |np: &mut NonPlanarConfig| np.min_region_area_mm2 = 0.0,
+        ] {
+            let mut bad = PrintConfig::default();
+            mutate(&mut bad.non_planar);
             assert!(bad.validate().is_err());
         }
     }

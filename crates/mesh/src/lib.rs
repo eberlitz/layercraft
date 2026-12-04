@@ -1,9 +1,11 @@
 //! Triangle mesh inspection, bed placement, and exact Z-plane slicing.
 
 mod repair;
+mod sampler;
 
 use std::collections::HashMap;
-use std::f64::consts::{FRAC_PI_2, TAU};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::str::FromStr;
 
 use layercraft_clip::{ClipError, simplify, union_polygons};
 use layercraft_geom::{
@@ -14,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use repair::{MeshRepairConfig, MeshRepairReport, RepairedMesh, repair_mesh};
+pub use sampler::{MeshTopSurfaceSampler, TopSurfaceSample};
 
 /// Errors produced during mesh preparation or slicing.
 #[derive(Debug, Clone, PartialEq, Error)]
@@ -1214,6 +1217,7 @@ pub enum SampleShape {
     BridgeArch,
     Dome,
     TaperedWedge,
+    WaveCrestTile,
 }
 
 impl SampleShape {
@@ -1228,11 +1232,27 @@ impl SampleShape {
             Self::BridgeArch => "Bridge Arch",
             Self::Dome => "Dome R10 H18",
             Self::TaperedWedge => "Tapered Wedge",
+            Self::WaveCrestTile => "Wave Crest Tile 60x40",
+        }
+    }
+
+    /// Stable CLI/preset slug for this sample shape.
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Cube20 => "cube20",
+            Self::Cylinder => "cylinder",
+            Self::HollowTube => "hollow_tube",
+            Self::SteppedBlock => "stepped_block",
+            Self::ThinRib => "thin_rib",
+            Self::BridgeArch => "bridge_arch",
+            Self::Dome => "dome",
+            Self::TaperedWedge => "tapered_wedge",
+            Self::WaveCrestTile => "wave_crest_tile",
         }
     }
 
     /// All built-in sample variants.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Cube20,
         Self::Cylinder,
         Self::HollowTube,
@@ -1241,7 +1261,27 @@ impl SampleShape {
         Self::BridgeArch,
         Self::Dome,
         Self::TaperedWedge,
+        Self::WaveCrestTile,
     ];
+}
+
+impl FromStr for SampleShape {
+    type Err = MeshError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "cube20" | "cube" => Ok(Self::Cube20),
+            "cylinder" => Ok(Self::Cylinder),
+            "hollow_tube" | "tube" => Ok(Self::HollowTube),
+            "stepped_block" | "stepped" => Ok(Self::SteppedBlock),
+            "thin_rib" | "rib" => Ok(Self::ThinRib),
+            "bridge_arch" | "bridge" => Ok(Self::BridgeArch),
+            "dome" | "hemisphere" => Ok(Self::Dome),
+            "tapered_wedge" | "wedge" => Ok(Self::TaperedWedge),
+            "wave_crest_tile" | "wave_tile" | "wave" => Ok(Self::WaveCrestTile),
+            _ => Err(MeshError::InvalidSchedule("unknown sample shape slug")),
+        }
+    }
 }
 
 fn push_sample_quad(tris: &mut Vec<Triangle>, a: Point3, b: Point3, c: Point3, d: Point3) {
@@ -1493,8 +1533,140 @@ pub fn build_sample_shape(shape: SampleShape) -> Result<TriangleMesh, MeshError>
             push_sample_quad(&mut t, p100, p110, p111, p101);
             t
         }
+        SampleShape::WaveCrestTile => build_wave_crest_tile(),
     };
     Ok(TriangleMesh::new(tris)?)
+}
+
+/// Alias for [`build_sample_shape`].
+pub fn build_sample_mesh(shape: SampleShape) -> Result<TriangleMesh, MeshError> {
+    build_sample_shape(shape)
+}
+
+fn build_wave_crest_tile() -> Vec<Triangle> {
+    let hx = 30.0_f64;
+    let hy = 20.0_f64;
+    let corner_r = 5.0_f64;
+    let cx = hx - corner_r;
+    let cy = hy - corner_r;
+    let bulk_z = 6.0_f64;
+    let wave_amp = 2.4_f64;
+
+    let nx_edge = 20usize;
+    let ny_edge = 12usize;
+    let n_arc = 8usize;
+
+    let mut perim: Vec<(f64, f64)> = Vec::with_capacity(2 * (nx_edge + ny_edge) + 4 * n_arc);
+    // Bottom straight: (-cx, -hy) -> (+cx, -hy)
+    for i in 0..nx_edge {
+        let u = (i as f64) / (nx_edge as f64);
+        perim.push((-cx + u * (2.0 * cx), -hy));
+    }
+    // Bottom-right arc: center (cx, -cy), angle -pi/2 -> 0
+    for i in 0..n_arc {
+        let a = -FRAC_PI_2 + FRAC_PI_2 * (i as f64) / (n_arc as f64);
+        perim.push((cx + corner_r * a.cos(), -cy + corner_r * a.sin()));
+    }
+    // Right straight: (+hx, -cy) -> (+hx, +cy)
+    for i in 0..ny_edge {
+        let u = (i as f64) / (ny_edge as f64);
+        perim.push((hx, -cy + u * (2.0 * cy)));
+    }
+    // Top-right arc: center (cx, cy), angle 0 -> pi/2
+    for i in 0..n_arc {
+        let a = FRAC_PI_2 * (i as f64) / (n_arc as f64);
+        perim.push((cx + corner_r * a.cos(), cy + corner_r * a.sin()));
+    }
+    // Top straight: (+cx, +hy) -> (-cx, +hy)
+    for i in 0..nx_edge {
+        let u = (i as f64) / (nx_edge as f64);
+        perim.push((cx - u * (2.0 * cx), hy));
+    }
+    // Top-left arc: center (-cx, cy), angle pi/2 -> pi
+    for i in 0..n_arc {
+        let a = FRAC_PI_2 + FRAC_PI_2 * (i as f64) / (n_arc as f64);
+        perim.push((-cx + corner_r * a.cos(), cy + corner_r * a.sin()));
+    }
+    // Left straight: (-hx, +cy) -> (-hx, -cy)
+    for i in 0..ny_edge {
+        let u = (i as f64) / (ny_edge as f64);
+        perim.push((-hx, cy - u * (2.0 * cy)));
+    }
+    // Bottom-left arc: center (-cx, -cy), angle pi -> 3*pi/2
+    for i in 0..n_arc {
+        let a = PI + FRAC_PI_2 * (i as f64) / (n_arc as f64);
+        perim.push((-cx + corner_r * a.cos(), -cy + corner_r * a.sin()));
+    }
+
+    let n = perim.len();
+    let rings = 32usize;
+
+    let top_z_at = |t: f64, x: f64, y: f64| -> f64 {
+        let c = (FRAC_PI_2 * t).cos();
+        let env = c * c;
+        let wave = 0.65 + 0.35 * (PI * x / 12.0).cos() * (PI * y / 22.0).cos();
+        bulk_z + wave_amp * env * wave
+    };
+
+    let mut tris = Vec::with_capacity(n * (rings * 2 + 2));
+
+    // Concentric rings from k = 1..=rings
+    let mut ring_pts: Vec<Vec<Point3>> = Vec::with_capacity(rings);
+    for k in 1..=rings {
+        let t = (k as f64) / (rings as f64);
+        let mut pts = Vec::with_capacity(n);
+        for &(bx, by) in &perim {
+            let x = t * bx;
+            let y = t * by;
+            let z = if k == rings { bulk_z } else { top_z_at(t, x, y) };
+            pts.push(Point3::new(x, y, z));
+        }
+        ring_pts.push(pts);
+    }
+
+    let top_center = Point3::new(0.0, 0.0, top_z_at(0.0, 0.0, 0.0));
+    let bot_center = Point3::new(0.0, 0.0, 0.0);
+
+    // Top inner fan (outward +Z)
+    if let Some(first_ring) = ring_pts.first() {
+        for i in 0..n {
+            let i1 = (i + 1) % n;
+            if let (Some(&p0), Some(&p1)) = (first_ring.get(i), first_ring.get(i1)) {
+                tris.push(Triangle::new(top_center, p0, p1));
+            }
+        }
+    }
+
+    // Top concentric quad rings
+    for k in 0..rings.saturating_sub(1) {
+        let (Some(cur), Some(nxt)) = (ring_pts.get(k), ring_pts.get(k + 1)) else {
+            continue;
+        };
+        for i in 0..n {
+            let i1 = (i + 1) % n;
+            if let (Some(&p00), Some(&p10), Some(&p11), Some(&p01)) =
+                (cur.get(i), cur.get(i1), nxt.get(i1), nxt.get(i))
+            {
+                push_sample_quad(&mut tris, p00, p01, p11, p10);
+            }
+        }
+    }
+
+    // Side walls and bottom cap sharing exact outer perimeter vertices
+    if let Some(outer_top) = ring_pts.last() {
+        for i in 0..n {
+            let i1 = (i + 1) % n;
+            let (Some(&t0), Some(&t1)) = (outer_top.get(i), outer_top.get(i1)) else {
+                continue;
+            };
+            let b0 = Point3::new(t0.x, t0.y, 0.0);
+            let b1 = Point3::new(t1.x, t1.y, 0.0);
+            push_sample_quad(&mut tris, b0, b1, t1, t0);
+            tris.push(Triangle::new(bot_center, b1, b0));
+        }
+    }
+
+    tris
 }
 
 #[cfg(test)]
@@ -1834,5 +2006,98 @@ mod tests {
         assert_eq!(insp.boundary_edges, 0);
         assert_eq!(insp.non_manifold_edges, 0);
         assert!(!insp.needs_repair);
+    }
+
+    #[test]
+    fn wave_crest_tile_matches_spec_and_sampler_checks_clearance() {
+        assert_eq!(
+            "wave_crest_tile".parse::<SampleShape>().unwrap(),
+            SampleShape::WaveCrestTile
+        );
+        assert_eq!(
+            "wave_tile".parse::<SampleShape>().unwrap(),
+            SampleShape::WaveCrestTile
+        );
+        assert_eq!(
+            "wave".parse::<SampleShape>().unwrap(),
+            SampleShape::WaveCrestTile
+        );
+        assert_eq!(SampleShape::WaveCrestTile.slug(), "wave_crest_tile");
+
+        let tile = build_sample_mesh(SampleShape::WaveCrestTile).unwrap();
+        let insp = inspect_mesh(&tile);
+        assert_eq!(insp.boundary_edges, 0);
+        assert_eq!(insp.non_manifold_edges, 0);
+        assert_eq!(insp.duplicate_triangles, 0);
+        assert_eq!(insp.inconsistent_winding_edges, 0);
+        assert_eq!(insp.inverted_shells, 0);
+        assert!(!insp.needs_repair);
+        assert!(insp.volume_mm3 > 0.0);
+
+        let aabb = tile.aabb().unwrap();
+        let size = aabb.size();
+        assert!((size.x - 60.0).abs() < 1e-6);
+        assert!((size.y - 40.0).abs() < 1e-6);
+        assert!((aabb.min.z - 0.0).abs() < 1e-6);
+        assert!((aabb.max.z - 8.4).abs() < 1e-6);
+
+        let mut max_slope_deg = 0.0_f64;
+        for tri in &tile.triangles {
+            let n = tri.double_area_vec().normalize();
+            if n.z > 0.1 {
+                let slope = n.z.clamp(-1.0, 1.0).acos().to_degrees();
+                max_slope_deg = max_slope_deg.max(slope);
+            }
+        }
+        assert!(
+            (10.5..=14.5).contains(&max_slope_deg),
+            "unexpected WaveCrestTile max slope: {max_slope_deg:.2} deg"
+        );
+
+        let sampler = MeshTopSurfaceSampler::new(&tile);
+        let center = sampler.sample_at(0.0, 0.0).unwrap();
+        assert!((center.z_mm - 8.4).abs() < 1e-3);
+        assert!(
+            center.slope_deg < 3.0,
+            "unexpected center slope: {} deg",
+            center.slope_deg
+        );
+        let rim = sampler.sample_at(29.5, 0.0).unwrap();
+        assert!((rim.z_mm - 6.0).abs() < 0.05);
+        assert!(
+            rim.slope_deg < 3.0,
+            "unexpected rim slope: {} deg",
+            rim.slope_deg
+        );
+        assert!(sampler.sample_at(40.0, 0.0).is_none());
+
+        for ix in -28..=28 {
+            for iy in -18..=18 {
+                let x = ix as f64;
+                let y = iy as f64;
+                if let Some(s) = sampler.sample_at(x, y) {
+                    assert!(
+                        sampler.is_cone_clear(x, y, s.z_mm, 20.0, 2.5),
+                        "false collision on WaveCrestTile at ({x}, {y}, {})",
+                        s.z_mm
+                    );
+                }
+            }
+        }
+
+        // SteppedBlock: lower terrace at Z=10 is shadowed by the Z=20 central tower.
+        let stepped = build_sample_shape(SampleShape::SteppedBlock).unwrap();
+        let stepped_sampler = MeshTopSurfaceSampler::new(&stepped);
+        assert!(!stepped_sampler.is_cone_clear(3.0, 10.0, 10.0, 20.0, 2.5));
+        assert!(stepped_sampler.is_cone_clear(10.0, 10.0, 20.0, 20.0, 2.5));
+
+        // Hostile inputs never panic.
+        let empty = TriangleMesh::default();
+        let empty_sampler = MeshTopSurfaceSampler::new(&empty);
+        assert!(empty_sampler.sample_at(0.0, 0.0).is_none());
+        assert!(empty_sampler.is_cone_clear(0.0, 0.0, 0.0, 20.0, 2.5));
+        assert!(!sampler.is_cone_clear(f64::NAN, 0.0, 0.0, 20.0, 2.5));
+        assert!(!sampler.is_cone_clear(0.0, 0.0, 0.0, -5.0, 2.5));
+        assert!(sampler.sample_at(f64::INFINITY, 0.0).is_none());
     }
 }
