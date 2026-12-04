@@ -1,4 +1,4 @@
-//! Clean-room organic branching (tree) support generator.
+//! Pure-Rust organic branching (tree) support generator.
 
 use std::f64::consts::TAU;
 

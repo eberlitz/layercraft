@@ -1,4 +1,4 @@
-//! Clean-room OrcaSlicer / Bambu JSON profile inheritance loader and [`PrintConfig`] mapper.
+//! Independent OrcaSlicer / Bambu JSON profile inheritance loader and [`PrintConfig`] mapper.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -304,7 +304,7 @@ impl ProfileLibrary {
         Self::default()
     }
 
-    /// Construct a library pre-populated with clean-room built-in LayerCraft starter presets.
+    /// Construct a library pre-populated with built-in LayerCraft starter presets.
     pub fn with_builtin_presets() -> Self {
         let mut lib = Self::new();
         for doc in builtin_preset_documents() {

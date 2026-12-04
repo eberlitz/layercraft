@@ -1,4 +1,4 @@
-//! Safe clean-room G-code macro template evaluator supporting `[placeholder]`
+//! Safe pure-Rust G-code macro template evaluator supporting `[placeholder]`
 //! substitutions, indexed vectors, arithmetic/logical `{expr}` evaluation, and
 //! `{if ...} ... {elsif ...} ... {else} ... {endif}` conditionals.
 

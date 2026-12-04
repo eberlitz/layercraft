@@ -1,4 +1,4 @@
-//! Clean-room Prusa Binary G-code (`.bgcode` v1) encoder and decoder.
+//! Pure-Rust Prusa Binary G-code (`.bgcode` v1) encoder and decoder.
 //!
 //! Format layout (little-endian throughout):
 //! - 10-byte file header: magic `b"GCDE"`, `version: u32 = 1`, `checksum_type: u16` (`0` None, `1` CRC32).
@@ -1089,7 +1089,7 @@ fn insert_hash_pos(
     }
 }
 
-/// Clean-room MSB-first Heatshrink LZSS encoder (`window_bits` = 11|12, `lookahead_bits` = 4).
+/// Pure-Rust MSB-first Heatshrink LZSS encoder (`window_bits` = 11|12, `lookahead_bits` = 4).
 pub(crate) fn heatshrink_encode(input: &[u8], window_bits: u8, lookahead_bits: u8) -> Vec<u8> {
     const HASH_BUCKETS: usize = 4096;
     const MAX_CHAIN: usize = 64;
@@ -1164,7 +1164,7 @@ pub(crate) fn heatshrink_encode(input: &[u8], window_bits: u8, lookahead_bits: u
     writer.finish()
 }
 
-/// Clean-room MSB-first Heatshrink LZSS decoder (`window_bits` = 11|12, `lookahead_bits` = 4).
+/// Pure-Rust MSB-first Heatshrink LZSS decoder (`window_bits` = 11|12, `lookahead_bits` = 4).
 pub(crate) fn heatshrink_decode(
     input: &[u8],
     expected_len: usize,

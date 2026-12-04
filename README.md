@@ -2,7 +2,7 @@
 
 An independent, pure-Rust experimental 3D slicing workbench (`AGPL-3.0-or-later`).
 
-Built to cheaply prototype, verify, and physically print new slicing techniques—without fighting a 500k-LOC C++/AGPL monolith or rebuilding `.3mf` I/O, mesh repair, toolpath previewing, and printer uploads in throwaway scripts.
+Built to cheaply prototype, verify, and physically print new slicing techniques—without fighting a 500k-LOC C++ monolith or rebuilding `.3mf` I/O, mesh repair, toolpath previewing, and printer uploads in throwaway scripts.
 
 ![LayerCraft Studio slicing a multi-part electronics enclosure](docs/screenshots/preview-dark.png)
 
@@ -50,7 +50,7 @@ cargo run --release -p layercraft-cli -- printer upload part.3mf --printer mypri
 ```sh
 # Desktop Studio (native eframe + wgpu)
 cargo run --release -p layercraft
-cargo run --release -p layercraft -- --sample dome --preview
+cargo run --release -p layercraft -- --sample bridge_arch --preview
 
 # Headless CLI (slice, repair, render, evaluate, A/B compare, script, MCP)
 cargo run --release -p layercraft-cli -- slice part.stl -o part.bgcode --binary --repair
@@ -59,10 +59,11 @@ cargo run --release -p layercraft-cli -- render part.stl -o preview.png --mode p
 cargo run --release -p layercraft-cli -- run script.json
 cargo run --release -p layercraft-cli -- commands
 
-# Browser WASM + Web Workers
+# Browser WASM + Web Workers (requires `trunk`; `wasm32-unknown-unknown` is in rust-toolchain.toml)
 cd apps/layercraft-web && trunk serve
 
-# Full verification (fast + analytic/OrcaSlicer oracle + 11-tier ladder)
+# Verification gates (`fast` runs standalone; `ci` also runs the optional OrcaSlicer oracle + ladder)
+cargo xtask fast
 cargo xtask ci
 ```
 
@@ -70,7 +71,7 @@ To attach an MCP client (`Claude Code`, `Cursor`, `Claude Desktop`, `Antigravity
 
 ```sh
 cargo build --release -p layercraft -p layercraft-cli
-claude mcp add layercraft -- /absolute/path/to/slicer/target/release/layercraft-cli mcp
+claude mcp add layercraft -- /path/to/layercraft/target/release/layercraft-cli mcp
 ```
 
 See [docs/mcp.md](docs/mcp.md) for `--connect` / `--standalone` flags and tool schemas.

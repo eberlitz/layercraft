@@ -1,4 +1,4 @@
-//! Clean-room deterministic triangle mesh repair.
+//! Deterministic pure-Rust triangle mesh repair.
 //!
 //! Pipeline (all steps deterministic: hash maps are only used for lookups, never iterated
 //! to make ordering decisions):

@@ -2,7 +2,7 @@
 """
 Black-box OrcaSlicer CLI oracle runner for LayerCraft.
 
-CLEAN-ROOM BOUNDARY:
+BLACK-BOX ORACLE BOUNDARY:
   This script invokes an externally installed OrcaSlicer binary out-of-process
   solely as a black-box behavioral oracle to measure physical print statistics,
   bounding boxes, and evaluated G-code metrics on synthetic test meshes.

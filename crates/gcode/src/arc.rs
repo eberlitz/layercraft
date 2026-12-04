@@ -1,4 +1,4 @@
-//! Clean-room greedy circumcircle arc fitter for 2D XY toolpaths (`G2`/`G3`).
+//! Pure-Rust greedy circumcircle arc fitter for 2D XY toolpaths (`G2`/`G3`).
 
 use std::f64::consts::TAU;
 

@@ -2,7 +2,7 @@
 """
 Side-by-side black-box OrcaSlicer vs LayerCraft model comparison tool.
 
-CLEAN-ROOM BOUNDARY:
+BLACK-BOX ORACLE BOUNDARY:
   This script invokes an externally installed OrcaSlicer binary out-of-process
   solely as a black-box CLI oracle using synthetic settings JSON derived from
   LayerCraft's own resolved PrintConfig. No OrcaSlicer source code or vendor
