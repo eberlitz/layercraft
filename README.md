@@ -4,6 +4,8 @@ A clean-room, pure-Rust experimental 3D slicing workbench (`MIT OR Apache-2.0`).
 
 Built to cheaply prototype, verify, and physically print new slicing techniques—without fighting a 500k-LOC C++/AGPL monolith or rebuilding `.3mf` I/O, mesh repair, toolpath previewing, and printer uploads in throwaway scripts.
 
+![LayerCraft Studio slicing a multi-part electronics enclosure](docs/screenshots/preview-dark.png)
+
 ## Why This Exists
 
 - **Isolated Rust crate seams:** Edit mesh repair, 2D offsetting, infill, tree supports, seam ramping, or G-code emission inside a single `L0`–`L5` layered crate without monolithic C++ rebuilds.
