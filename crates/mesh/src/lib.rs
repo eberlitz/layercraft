@@ -95,11 +95,12 @@ pub fn inspect_mesh(mesh: &TriangleMesh) -> MeshInspection {
             quantize_pt3(tri.b),
             quantize_pt3(tri.c),
         ) {
+            if qa == qb || qb == qc || qc == qa {
+                continue;
+            }
             for (u, v) in [(qa, qb), (qb, qc), (qc, qa)] {
-                if u != v {
-                    let count = edge_counts.entry(edge_key(u, v)).or_insert(0);
-                    *count += 1;
-                }
+                let count = edge_counts.entry(edge_key(u, v)).or_insert(0);
+                *count += 1;
             }
             let mut intern = |q: QuantPt3, p: Point3| -> usize {
                 if let Some(&idx) = vert_map.get(&q) {
@@ -1712,5 +1713,42 @@ mod tests {
         let diff_015 = build_layer_schedule(1.5, 0.15, 0.15).unwrap();
         assert_eq!(diff_015.len(), 10);
         assert!((diff_015.last().unwrap().z_top_mm - 1.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn inspect_mesh_ignores_watertight_sub_100nm_sliver_edges() {
+        let p000 = Point3::new(0.0, 0.0, 0.0);
+        let p100 = Point3::new(10.0, 0.0, 0.0);
+        let p110 = Point3::new(10.0, 10.0, 0.0);
+        let p010 = Point3::new(0.0, 10.0, 0.0);
+        let p001 = Point3::new(0.0, 0.0, 10.0);
+        let p101 = Point3::new(10.0, 0.0, 10.0);
+        let p111 = Point3::new(10.0, 10.0, 10.0);
+        let p011 = Point3::new(0.0, 10.0, 10.0);
+        // 40 nm away from p000: collapses into p000's 100 nm bucket while remaining watertight.
+        let p_mid = Point3::new(4e-5, 0.0, 0.0);
+
+        let tris = vec![
+            Triangle::new(p000, p110, p_mid),
+            Triangle::new(p_mid, p110, p100),
+            Triangle::new(p000, p010, p110),
+            Triangle::new(p001, p101, p111),
+            Triangle::new(p001, p111, p011),
+            Triangle::new(p000, p_mid, p101),
+            Triangle::new(p_mid, p100, p101),
+            Triangle::new(p000, p101, p001),
+            Triangle::new(p010, p111, p110),
+            Triangle::new(p010, p011, p111),
+            Triangle::new(p000, p001, p011),
+            Triangle::new(p000, p011, p010),
+            Triangle::new(p100, p110, p111),
+            Triangle::new(p100, p111, p101),
+        ];
+
+        let mesh = TriangleMesh::new(tris).unwrap();
+        let insp = inspect_mesh(&mesh);
+        assert_eq!(insp.boundary_edges, 0);
+        assert_eq!(insp.non_manifold_edges, 0);
+        assert!(!insp.needs_repair);
     }
 }

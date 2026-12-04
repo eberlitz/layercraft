@@ -128,10 +128,11 @@ fn count_edge_defects(mesh: &TriangleMesh) -> (usize, usize) {
         let qa = quantize_pt3_micron(tri.a);
         let qb = quantize_pt3_micron(tri.b);
         let qc = quantize_pt3_micron(tri.c);
+        if qa == qb || qb == qc || qc == qa {
+            continue;
+        }
         for (u, v) in [(qa, qb), (qb, qc), (qc, qa)] {
-            if u != v {
-                *edge_counts.entry(edge_key(u, v)).or_insert(0) += 1;
-            }
+            *edge_counts.entry(edge_key(u, v)).or_insert(0) += 1;
         }
     }
     let mut boundary_edges = 0usize;
@@ -783,6 +784,60 @@ mod tests {
             !rep.issues
                 .iter()
                 .any(|w| w.category == IssueCategory::Bridge)
+        );
+    }
+
+    #[test]
+    fn dfm_ignores_watertight_sub_micron_slivers_under_quantization() {
+        // Closed 10x10x10 box with edge (p000, p100) subdivided by a vertex 0.3 um away from p000.
+        // The mesh is strictly watertight (every edge has multiplicity 2), and the two sliver
+        // triangles have area >> 1e-12 mm2 while collapsing to segments at 1 um quantization.
+        let p000 = Point3::new(0.0, 0.0, 0.0);
+        let p100 = Point3::new(10.0, 0.0, 0.0);
+        let p110 = Point3::new(10.0, 10.0, 0.0);
+        let p010 = Point3::new(0.0, 10.0, 0.0);
+        let p001 = Point3::new(0.0, 0.0, 10.0);
+        let p101 = Point3::new(10.0, 0.0, 10.0);
+        let p111 = Point3::new(10.0, 10.0, 10.0);
+        let p011 = Point3::new(0.0, 10.0, 10.0);
+        let p_mid = Point3::new(3e-4, 0.0, 0.0);
+
+        let tris = vec![
+            // Bottom (-Z), splitting (p000, p110, p100) at p_mid
+            Triangle::new(p000, p110, p_mid),
+            Triangle::new(p_mid, p110, p100),
+            Triangle::new(p000, p010, p110),
+            // Top (+Z)
+            Triangle::new(p001, p101, p111),
+            Triangle::new(p001, p111, p011),
+            // Front (-Y), splitting (p000, p100, p101) at p_mid
+            Triangle::new(p000, p_mid, p101),
+            Triangle::new(p_mid, p100, p101),
+            Triangle::new(p000, p101, p001),
+            // Back (+Y)
+            Triangle::new(p010, p111, p110),
+            Triangle::new(p010, p011, p111),
+            // Left (-X)
+            Triangle::new(p000, p001, p011),
+            Triangle::new(p000, p011, p010),
+            // Right (+X)
+            Triangle::new(p100, p110, p111),
+            Triangle::new(p100, p111, p101),
+        ];
+
+        let raw = TriangleMesh::new(tris).unwrap();
+        let cfg = PrintConfig::default();
+        let mesh =
+            prepare_for_plate(&raw, cfg.machine.bed_width_mm, cfg.machine.bed_depth_mm).unwrap();
+        let rep = analyze_printability(&mesh, None, &cfg);
+
+        assert_eq!(rep.boundary_edges, 0);
+        assert_eq!(rep.non_manifold_edges, 0);
+        assert!(rep.is_manifold);
+        assert!(
+            !rep.issues
+                .iter()
+                .any(|w| w.category == IssueCategory::Manifold)
         );
     }
 }
