@@ -1801,6 +1801,7 @@ dependencies = [
  "layercraft-clip",
  "layercraft-config",
  "layercraft-geom",
+ "layercraft-mesh",
  "layercraft-slice",
  "layercraft-testkit",
  "png",
