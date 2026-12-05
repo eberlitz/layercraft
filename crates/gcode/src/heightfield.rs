@@ -245,7 +245,11 @@ impl PrintedHeightfield {
             0.5
         };
         let steps = ((len_xy / step_mm).max(len_z / 0.5).ceil() as usize).clamp(1, 2048);
-        let local_skip_r = (0.5 * env.tip_radius_mm()).max(0.35);
+        let local_skip_r = if !is_travel && env.tip_radius_mm() > 0.0 {
+            (env.tip_radius_mm() + 0.5 * self.cell_size).max(0.45)
+        } else {
+            (0.5 * env.tip_radius_mm()).max(0.35)
+        };
 
         for i in 0..=steps {
             let t = (i as f64) / (steps as f64);
@@ -286,7 +290,7 @@ impl PrintedHeightfield {
                         let dx = cell.x - nx;
                         let dy = cell.y - ny;
                         let d_xy = dx.hypot(dy);
-                        if d_xy <= local_skip_r && cell.max_z <= nz + 0.05 {
+                        if d_xy <= local_skip_r && cell.max_z <= nz + 0.22 {
                             continue;
                         }
                         let clearance_dz = env.min_dz_at(dx, dy);
@@ -321,5 +325,38 @@ impl PrintedHeightfield {
     ) -> bool {
         let env = ToolheadEnvelope::from_cone(clearance_deg, tip_clearance_mm);
         self.segment_hits_envelope((x0, y0, z0), (x1, y1, z1), &env, 0.025, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nextruder_tip_radius_allows_adjacent_sloped_beads_while_catching_fan_horn_wall() {
+        let mut hf = PrintedHeightfield::new(250.0, 220.0, 0.5);
+        let env = ToolheadEnvelope::prusa_core_one_nextruder();
+
+        // Adjacent uphill bead at d_xy = 0.5 mm, dz = +0.14 mm must not self-collide.
+        hf.deposit_segment(50.0, 50.5, 2.14, 60.0, 50.5, 2.14);
+        assert!(
+            !hf.segment_hits_envelope((50.0, 50.0, 2.0), (60.0, 50.0, 2.0), &env, 0.025, false),
+            "adjacent sloped bead within tip clearance should not self-collide"
+        );
+
+        // A steep vertical step > 0.22 mm right beside the nozzle still hits.
+        hf.deposit_segment(50.0, 51.0, 2.30, 60.0, 51.0, 2.30);
+        assert!(
+            hf.segment_hits_envelope((50.0, 50.5, 2.0), (60.0, 50.5, 2.0), &env, 0.025, false),
+            "vertical step > 0.22 mm beside nozzle should still trigger collision"
+        );
+
+        // A 2.2 mm tall wall under the cooling fan horn (dx = 15.0 mm, dz = 2.0 mm > 1.5 mm) hits.
+        let mut hf_horn = PrintedHeightfield::new(250.0, 220.0, 0.5);
+        hf_horn.deposit_segment(65.0, 48.0, 2.2, 65.0, 52.0, 2.2);
+        assert!(
+            hf_horn.segment_hits_envelope((50.0, 50.0, 0.2), (50.0, 51.0, 0.2), &env, 0.025, false),
+            "wall exceeding fan horn overhang clearance at dx=15 mm should trigger collision"
+        );
     }
 }

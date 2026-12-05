@@ -3,8 +3,7 @@
 use std::f64::consts::{FRAC_PI_4, SQRT_2};
 
 use layercraft_clip::{
-    JoinType, clip_polylines_difference, difference, intersection, offset, simplify, union,
-    union_polygons,
+    JoinType, clip_polylines_difference, intersection, offset, simplify, union, union_polygons,
 };
 use layercraft_config::{NonPlanarMode, PrintConfig};
 use layercraft_geom::{ExPolygon, Point2, Polygon, ToolheadEnvelope, TriangleMesh, mm_to_nm};
@@ -1199,7 +1198,7 @@ fn partition_z_bands(
     }
     let base_band_h = (tip_clearance_mm - shell_thickness_mm).clamp(0.8, 2.0);
     let (max_band_h, single_band_limit) = if let Some(min_oh) = min_overhang_z_mm {
-        let capped = base_band_h.min((min_oh - shell_thickness_mm - 0.10).clamp(0.55, 2.0));
+        let capped = base_band_h.min((min_oh - 0.10).clamp(0.65, 2.0));
         (capped, capped)
     } else {
         (base_band_h, tip_clearance_mm)
@@ -1691,14 +1690,13 @@ fn trim_planar_layers_for_conformal(
     }
 
     let total_cells = analysis.vx_n.saturating_mul(analysis.vy_n);
-    let cell_origin_x = analysis.origin_x - 0.5 * analysis.step;
-    let cell_origin_y = analysis.origin_y - 0.5 * analysis.step;
-    let trim_expand_nm = mm_to_nm(0.5 * analysis.step)?;
+    let simp_nm = mm_to_nm(0.03)?;
     let mut emptied_by_trim = vec![false; planar_layers.len()];
 
-    let mut prev_trim_bits: Vec<bool> = Vec::new();
-    let mut prev_untrimmed_bits: Vec<bool> = Vec::new();
+    let mut prev_z_key: Option<i64> = None;
     let mut prev_trim_mask: Vec<ExPolygon> = Vec::new();
+    let mut trim_field = vec![-1.0_f64; total_cells];
+    let mut has_active_cell = vec![false; total_cells];
 
     for (layer_idx, layer) in planar_layers.iter_mut().enumerate() {
         let z_eff = layer.z_top_mm - z_shift_mm;
@@ -1706,67 +1704,116 @@ fn trim_planar_layers_for_conformal(
             continue;
         }
 
-        let mut trim_bits = vec![false; total_cells];
-        let mut untrimmed_conf_bits = vec![false; total_cells];
-        let mut any_trim = false;
-        let mut any_untrimmed_conf = false;
+        let z_key = (z_eff * 1000.0).round() as i64;
+        if prev_z_key != Some(z_key) {
+            trim_field.fill(-1.0);
+            has_active_cell.fill(false);
+            let mut any_positive = false;
 
-        for band in &analysis.bands {
-            if z_eff > band.z_band_hi_eff + 0.05 {
-                continue;
-            }
-            for (idx, &bot_opt) in band.trim_shell_bottom.iter().enumerate() {
-                let Some(z_shell_bot) = bot_opt else {
+            for band in &analysis.bands {
+                if z_eff > band.z_band_hi_eff + 0.05 {
                     continue;
-                };
-                if z_eff > z_shell_bot + 0.02 {
-                    if let Some(slot) = trim_bits.get_mut(idx) {
-                        *slot = true;
-                        any_trim = true;
+                }
+                for (idx, &bot_opt) in band.trim_shell_bottom.iter().enumerate() {
+                    let Some(z_shell_bot) = bot_opt else {
+                        continue;
+                    };
+                    if let Some(flag) = has_active_cell.get_mut(idx) {
+                        *flag = true;
                     }
-                } else if let Some(slot) = untrimmed_conf_bits.get_mut(idx) {
-                    *slot = true;
-                    any_untrimmed_conf = true;
+                    let val = z_eff - (z_shell_bot + 0.02);
+                    if let Some(slot) = trim_field.get_mut(idx) {
+                        *slot = slot.max(val);
+                    }
+                    if val >= 0.0 {
+                        any_positive = true;
+                    }
                 }
             }
-        }
-        if !any_trim {
-            continue;
-        }
 
-        if trim_bits != prev_trim_bits || untrimmed_conf_bits != prev_untrimmed_bits {
-            let trim_union = grid_mask_to_expolygons(
-                &trim_bits,
-                analysis.vx_n,
-                analysis.vy_n,
-                cell_origin_x,
-                cell_origin_y,
-                analysis.step,
-            )?;
-            if trim_union.is_empty() {
-                prev_trim_bits = trim_bits;
-                prev_untrimmed_bits = untrimmed_conf_bits;
+            if !any_positive {
+                prev_z_key = Some(z_key);
                 prev_trim_mask.clear();
                 continue;
             }
-            let trim_expanded = offset(&trim_union, trim_expand_nm, JoinType::Square)?;
-            let mut mask = intersection(&trim_expanded, &region_clip)?;
-            if any_untrimmed_conf && !mask.is_empty() {
-                let untrimmed_polys = grid_mask_to_expolygons(
-                    &untrimmed_conf_bits,
-                    analysis.vx_n,
-                    analysis.vy_n,
-                    cell_origin_x,
-                    cell_origin_y,
-                    analysis.step,
-                )?;
-                if !untrimmed_polys.is_empty() {
-                    mask = difference(&mask, &untrimmed_polys)?;
+
+            // Soften negative sentinel next to positive trim cells so Marching Squares
+            // transitions across steep/blocked or rim boundaries stay well-conditioned.
+            for vy in 0..analysis.vy_n {
+                for vx in 0..analysis.vx_n {
+                    let idx = vy * analysis.vx_n + vx;
+                    if has_active_cell.get(idx).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    let mut adj_pos = false;
+                    for dy in -1_isize..=1 {
+                        let ny = vy as isize + dy;
+                        if ny < 0 || ny >= analysis.vy_n as isize {
+                            continue;
+                        }
+                        for dx in -1_isize..=1 {
+                            if dx == 0 && dy == 0 {
+                                continue;
+                            }
+                            let nx = vx as isize + dx;
+                            if nx < 0 || nx >= analysis.vx_n as isize {
+                                continue;
+                            }
+                            let n_idx = (ny as usize) * analysis.vx_n + (nx as usize);
+                            if has_active_cell.get(n_idx).copied().unwrap_or(false)
+                                && trim_field.get(n_idx).copied().unwrap_or(-1.0) >= 0.0
+                            {
+                                adj_pos = true;
+                                break;
+                            }
+                        }
+                        if adj_pos {
+                            break;
+                        }
+                    }
+                    if adj_pos && let Some(slot) = trim_field.get_mut(idx) {
+                        *slot = -0.25;
+                    }
                 }
             }
+
+            let loops = marching_squares_loops(
+                &trim_field,
+                analysis.vx_n,
+                analysis.vy_n,
+                analysis.origin_x,
+                analysis.origin_y,
+                analysis.step,
+            )?;
+            let mask = if loops.is_empty() {
+                Vec::new()
+            } else {
+                let raw_polys = union_polygons(&loops)?;
+                let mut cleaned_polys = Vec::with_capacity(raw_polys.len());
+                for ex in raw_polys {
+                    let outer = simplify(&ex.outer, simp_nm);
+                    if outer.points.len() < 3 {
+                        continue;
+                    }
+                    let holes = ex
+                        .holes
+                        .into_iter()
+                        .map(|h| simplify(&h, simp_nm))
+                        .filter(|h| h.points.len() >= 3 && h.area_mm2().abs() >= 1e-3)
+                        .collect();
+                    let cleaned = ExPolygon::new(outer, holes);
+                    if cleaned.area_mm2() >= 1e-4 {
+                        cleaned_polys.push(cleaned);
+                    }
+                }
+                if cleaned_polys.is_empty() {
+                    Vec::new()
+                } else {
+                    intersection(&cleaned_polys, &region_clip)?
+                }
+            };
             prev_trim_mask = mask;
-            prev_trim_bits = trim_bits;
-            prev_untrimmed_bits = untrimmed_conf_bits;
+            prev_z_key = Some(z_key);
         }
 
         if prev_trim_mask.is_empty() {
@@ -2735,6 +2782,7 @@ fn sample_surface_with_fallback(
 mod tests {
     use super::*;
     use crate::{PlateSliceObject, slice_plate_objects, slice_single_mesh};
+    use layercraft_clip::difference;
     use layercraft_config::PrintSequence;
     use layercraft_geom::{Point3, Triangle};
     use layercraft_mesh::{SampleShape, build_sample_shape, prepare_for_plate};
@@ -3507,7 +3555,7 @@ mod tests {
             "+X right fan horn must stay far from 10mm wall: area={area_pos_x:.1}, standoff={min_dist_pos_x:.2}"
         );
 
-        // Band height cap on CORE One+: WaveCrestTile (2.4 mm span) splits into >= 3 bands instead of 1.
+        // Band height cap on CORE One+: WaveCrestTile (2.4 mm span) splits into >= 2 bands instead of 1.
         let wave = build_sample_shape(SampleShape::WaveCrestTile).unwrap();
         let wave_core = slice_single_mesh(&wave, &cfg).unwrap();
         let mut wave_bands = 0usize;
@@ -3522,8 +3570,8 @@ mod tests {
             }
         }
         assert!(
-            wave_bands >= 3,
-            "CORE One+ band cap should interleave WaveCrestTile into >= 3 bands, got {wave_bands}"
+            wave_bands >= 2,
+            "CORE One+ band cap should interleave WaveCrestTile into >= 2 bands, got {wave_bands}"
         );
     }
 
@@ -3579,6 +3627,71 @@ mod tests {
         assert!(
             np_max_x.is_finite() && np_max_x <= 53.5,
             "expected ByLayer sibling wall at x=74 to block CORE One+ +X horn out to ~52 mm, got np_max_x={np_max_x:.2}"
+        );
+    }
+
+    #[test]
+    fn partition_z_bands_keeps_120mm_relief_in_single_band_under_core_one_overhang_cap() {
+        let planar_z_eff: Vec<f64> = (1..=20).map(|i| (i as f64) * 0.2).collect();
+        // 1.20 mm relief under CORE One+ Nextruder (`min_overhang_z_mm = Some(1.4)`):
+        // cap = (1.4 - 0.10).clamp(0.65, 2.0) = 1.30 mm -> single band!
+        let single = partition_z_bands(2.0, 3.2, &planar_z_eff, 2.5, 0.4, Some(1.4));
+        assert_eq!(
+            single.len(),
+            1,
+            "1.20 mm relief should stay in 1 band under CORE One+ cap, got {}",
+            single.len()
+        );
+        assert!(single[0].is_trailing_single);
+
+        // 2.40 mm relief still partitions into 2 bands under the 1.30 mm cap.
+        let multi = partition_z_bands(1.6, 4.0, &planar_z_eff, 2.5, 0.4, Some(1.4));
+        assert_eq!(
+            multi.len(),
+            2,
+            "2.40 mm relief should split into 2 bands under 1.30 mm cap, got {}",
+            multi.len()
+        );
+    }
+
+    #[test]
+    fn smooth_marching_squares_planar_trim_avoids_fragmented_slivers() {
+        let mesh = build_sample_shape(SampleShape::WaveCrestTile).unwrap();
+        let mut cfg = PrintConfig::default();
+        cfg.non_planar.enabled = true;
+        cfg.non_planar.mode = NonPlanarMode::ConformalTop;
+        cfg.non_planar.conformal_layers = 2;
+        cfg.non_planar.chord_length_mm = 0.6;
+
+        let plate = slice_single_mesh(&mesh, &cfg).unwrap();
+        let mut max_upper_trim_paths = 0usize;
+        let mut total_micro_bridge_runs = 0usize;
+        for layer in &plate.layers {
+            if layer.paths.iter().any(|p| p.has_non_planar_z()) {
+                continue;
+            }
+            if layer.z_top_mm >= 5.5 && layer.z_top_mm <= 8.2 {
+                if layer.z_top_mm >= 6.4 {
+                    max_upper_trim_paths = max_upper_trim_paths.max(layer.paths.len());
+                }
+                for path in &layer.paths {
+                    if path.role == ExtrusionRole::InternalBridge && path.points.len() <= 2 {
+                        let len_mm: f64 =
+                            path.points.windows(2).map(|w| w[0].distance_mm(w[1])).sum();
+                        if len_mm < 1.0 {
+                            total_micro_bridge_runs += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            max_upper_trim_paths <= 60,
+            "expected smooth planar trim in upper wave layers without fragmented runs, got max {max_upper_trim_paths} paths"
+        );
+        assert_eq!(
+            total_micro_bridge_runs, 0,
+            "expected zero micro InternalBridge slivers from smooth MS trim, got {total_micro_bridge_runs}"
         );
     }
 }
