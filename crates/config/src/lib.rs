@@ -207,6 +207,113 @@ impl ZHopType {
     }
 }
 
+/// Axis-aligned rectangular toolhead obstruction zone relative to the nozzle tip `(0, 0, 0)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ToolheadZoneConfig {
+    pub min_dx_mm: f64,
+    pub max_dx_mm: f64,
+    pub min_dy_mm: f64,
+    pub max_dy_mm: f64,
+    pub z_min_mm: f64,
+    pub chamfer_mm: f64,
+}
+
+impl Default for ToolheadZoneConfig {
+    fn default() -> Self {
+        Self {
+            min_dx_mm: 0.0,
+            max_dx_mm: 0.0,
+            min_dy_mm: 0.0,
+            max_dy_mm: 0.0,
+            z_min_mm: 0.0,
+            chamfer_mm: 0.0,
+        }
+    }
+}
+
+impl ToolheadZoneConfig {
+    /// Convert into a `layercraft_geom::ToolheadZone`.
+    pub fn to_geom(&self) -> layercraft_geom::ToolheadZone {
+        layercraft_geom::ToolheadZone::new(
+            self.min_dx_mm,
+            self.max_dx_mm,
+            self.min_dy_mm,
+            self.max_dy_mm,
+            self.z_min_mm,
+            self.chamfer_mm,
+        )
+    }
+
+    /// Construct from a `layercraft_geom::ToolheadZone`.
+    pub fn from_geom(zone: &layercraft_geom::ToolheadZone) -> Self {
+        Self {
+            min_dx_mm: zone.min_dx_mm,
+            max_dx_mm: zone.max_dx_mm,
+            min_dy_mm: zone.min_dy_mm,
+            max_dy_mm: zone.max_dy_mm,
+            z_min_mm: zone.z_min_mm,
+            chamfer_mm: zone.chamfer_mm,
+        }
+    }
+}
+
+/// Machine-specific 2.5D toolhead clearance footprint relative to the nozzle tip `(0, 0, 0)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ToolheadClearanceConfig {
+    pub tip_radius_mm: f64,
+    pub cone_deg: f64,
+    pub tip_clearance_mm: f64,
+    pub gantry_z_mm: f64,
+    pub zones: Vec<ToolheadZoneConfig>,
+}
+
+impl Default for ToolheadClearanceConfig {
+    fn default() -> Self {
+        Self {
+            tip_radius_mm: 0.4,
+            cone_deg: 20.0,
+            tip_clearance_mm: 2.5,
+            gantry_z_mm: 25.0,
+            zones: Vec::new(),
+        }
+    }
+}
+
+impl ToolheadClearanceConfig {
+    /// Calibrated Prusa CORE One+ Nextruder clearance profile.
+    pub fn prusa_core_one_nextruder() -> Self {
+        Self::from_envelope(&layercraft_geom::ToolheadEnvelope::prusa_core_one_nextruder())
+    }
+
+    /// Convert into a `layercraft_geom::ToolheadEnvelope`.
+    pub fn to_envelope(&self) -> layercraft_geom::ToolheadEnvelope {
+        layercraft_geom::ToolheadEnvelope::new(
+            self.tip_radius_mm,
+            self.cone_deg,
+            self.tip_clearance_mm,
+            self.gantry_z_mm,
+            self.zones.iter().map(ToolheadZoneConfig::to_geom).collect(),
+        )
+    }
+
+    /// Construct from a `layercraft_geom::ToolheadEnvelope`.
+    pub fn from_envelope(env: &layercraft_geom::ToolheadEnvelope) -> Self {
+        Self {
+            tip_radius_mm: env.tip_radius_mm(),
+            cone_deg: env.cone_deg(),
+            tip_clearance_mm: env.tip_clearance_mm(),
+            gantry_z_mm: env.gantry_z_mm(),
+            zones: env
+                .zones()
+                .iter()
+                .map(ToolheadZoneConfig::from_geom)
+                .collect(),
+        }
+    }
+}
+
 /// Machine hardware parameters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -215,6 +322,8 @@ pub struct MachineConfig {
     pub nozzle_diameter_mm: f64,
     pub nozzle_high_flow: bool,
     pub printer_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toolhead_clearance: Option<ToolheadClearanceConfig>,
     pub bed_width_mm: f64,
     pub bed_depth_mm: f64,
     pub bed_height_mm: f64,
@@ -246,6 +355,7 @@ impl Default for MachineConfig {
             nozzle_diameter_mm: 0.4,
             nozzle_high_flow: false,
             printer_model: None,
+            toolhead_clearance: None,
             bed_width_mm: 250.0,
             bed_depth_mm: 250.0,
             bed_height_mm: 250.0,
@@ -1367,6 +1477,64 @@ impl PrintConfig {
                 });
             }
         }
+        if let Some(tc) = &self.machine.toolhead_clearance {
+            if !tc.tip_radius_mm.is_finite() || !(0.0..=20.0).contains(&tc.tip_radius_mm) {
+                return Err(ConfigError::Invalid {
+                    field: "machine.toolhead_clearance.tip_radius_mm",
+                    reason: "must be finite and within 0.0..=20.0",
+                });
+            }
+            if !tc.cone_deg.is_finite() || !(1.0..=89.5).contains(&tc.cone_deg) {
+                return Err(ConfigError::Invalid {
+                    field: "machine.toolhead_clearance.cone_deg",
+                    reason: "must be finite and within 1.0..=89.5",
+                });
+            }
+            if !tc.tip_clearance_mm.is_finite() || !(0.0..=50.0).contains(&tc.tip_clearance_mm) {
+                return Err(ConfigError::Invalid {
+                    field: "machine.toolhead_clearance.tip_clearance_mm",
+                    reason: "must be finite and within 0.0..=50.0",
+                });
+            }
+            if !tc.gantry_z_mm.is_finite() || !(0.1..=500.0).contains(&tc.gantry_z_mm) {
+                return Err(ConfigError::Invalid {
+                    field: "machine.toolhead_clearance.gantry_z_mm",
+                    reason: "must be finite and within 0.1..=500.0",
+                });
+            }
+            if tc.zones.len() > 64 {
+                return Err(ConfigError::Invalid {
+                    field: "machine.toolhead_clearance.zones",
+                    reason: "at most 64 toolhead clearance zones supported",
+                });
+            }
+            for zone in &tc.zones {
+                if !zone.min_dx_mm.is_finite()
+                    || !zone.max_dx_mm.is_finite()
+                    || !zone.min_dy_mm.is_finite()
+                    || !zone.max_dy_mm.is_finite()
+                    || zone.min_dx_mm > zone.max_dx_mm
+                    || zone.min_dy_mm > zone.max_dy_mm
+                {
+                    return Err(ConfigError::Invalid {
+                        field: "machine.toolhead_clearance.zones",
+                        reason: "zone bounds must be finite with min <= max",
+                    });
+                }
+                if !zone.z_min_mm.is_finite() || !(0.0..=500.0).contains(&zone.z_min_mm) {
+                    return Err(ConfigError::Invalid {
+                        field: "machine.toolhead_clearance.zones.z_min_mm",
+                        reason: "must be finite and within 0.0..=500.0",
+                    });
+                }
+                if !zone.chamfer_mm.is_finite() || !(0.0..=50.0).contains(&zone.chamfer_mm) {
+                    return Err(ConfigError::Invalid {
+                        field: "machine.toolhead_clearance.zones.chamfer_mm",
+                        reason: "must be finite and within 0.0..=50.0",
+                    });
+                }
+            }
+        }
 
         check_pos("filament.diameter_mm", self.filament.diameter_mm)?;
         check_pos("filament.density_g_cm3", self.filament.density_g_cm3)?;
@@ -2163,6 +2331,29 @@ impl PrintConfig {
 
         Ok(())
     }
+
+    /// Resolve the active 2.5D toolhead clearance envelope for this print configuration.
+    ///
+    /// Uses explicit `machine.toolhead_clearance` when present, falls back to the calibrated
+    /// Prusa CORE One+ Nextruder envelope when `machine.printer_model` is `"COREONE"`, and
+    /// otherwise constructs an isotropic two-slope cone from `non_planar` parameters.
+    pub fn effective_toolhead_envelope(&self) -> layercraft_geom::ToolheadEnvelope {
+        if let Some(tc) = &self.machine.toolhead_clearance {
+            tc.to_envelope()
+        } else if self
+            .machine
+            .printer_model
+            .as_deref()
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("COREONE"))
+        {
+            layercraft_geom::ToolheadEnvelope::prusa_core_one_nextruder()
+        } else {
+            layercraft_geom::ToolheadEnvelope::from_cone(
+                self.non_planar.nozzle_clearance_deg,
+                self.non_planar.nozzle_tip_clearance_mm,
+            )
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2639,6 +2830,96 @@ mod tests {
         ] {
             let mut bad = PrintConfig::default();
             mutate(&mut bad.non_planar);
+            assert!(bad.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn toolhead_clearance_config_validation_and_effective_envelope_resolution() {
+        // Default generic config falls back to isotropic two-slope cone.
+        let mut cfg = PrintConfig::default();
+        assert!(cfg.machine.toolhead_clearance.is_none());
+        let cone_env = cfg.effective_toolhead_envelope();
+        assert!(cone_env.is_isotropic_cone());
+        assert_eq!(
+            cone_env,
+            layercraft_geom::ToolheadEnvelope::from_cone(
+                cfg.non_planar.nozzle_clearance_deg,
+                cfg.non_planar.nozzle_tip_clearance_mm
+            )
+        );
+
+        // COREONE printer_model resolves to calibrated Nextruder envelope even without explicit config.
+        cfg.machine.printer_model = Some("COREONE".to_owned());
+        let core_env = cfg.effective_toolhead_envelope();
+        assert!(!core_env.is_isotropic_cone());
+        assert_eq!(
+            core_env,
+            layercraft_geom::ToolheadEnvelope::prusa_core_one_nextruder()
+        );
+
+        // Explicit toolhead_clearance overrides printer_model fallback.
+        let custom = ToolheadClearanceConfig {
+            tip_radius_mm: 0.3,
+            cone_deg: 45.0,
+            tip_clearance_mm: 2.0,
+            gantry_z_mm: 20.0,
+            zones: vec![ToolheadZoneConfig {
+                min_dx_mm: -5.0,
+                max_dx_mm: 5.0,
+                min_dy_mm: -5.0,
+                max_dy_mm: 5.0,
+                z_min_mm: 2.5,
+                chamfer_mm: 0.5,
+            }],
+        };
+        cfg.machine.toolhead_clearance = Some(custom.clone());
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.effective_toolhead_envelope(), custom.to_envelope());
+
+        // Serde round-trip preserves toolhead_clearance.
+        let json = serde_json::to_string(&cfg).unwrap();
+        let rt: PrintConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(rt, cfg);
+
+        // Calibrated CORE One+ config passes validation.
+        let mut core_cfg = PrintConfig::default();
+        core_cfg.machine.toolhead_clearance =
+            Some(ToolheadClearanceConfig::prusa_core_one_nextruder());
+        assert!(core_cfg.validate().is_ok());
+
+        // Hostile / invalid toolhead_clearance values fail cleanly.
+        for mutate in [
+            |tc: &mut ToolheadClearanceConfig| tc.tip_radius_mm = -0.1,
+            |tc: &mut ToolheadClearanceConfig| tc.cone_deg = 0.5,
+            |tc: &mut ToolheadClearanceConfig| tc.cone_deg = f64::NAN,
+            |tc: &mut ToolheadClearanceConfig| tc.tip_clearance_mm = -1.0,
+            |tc: &mut ToolheadClearanceConfig| tc.gantry_z_mm = 0.0,
+            |tc: &mut ToolheadClearanceConfig| tc.gantry_z_mm = f64::INFINITY,
+            |tc: &mut ToolheadClearanceConfig| {
+                tc.zones.push(ToolheadZoneConfig {
+                    min_dx_mm: 5.0,
+                    max_dx_mm: -5.0,
+                    ..ToolheadZoneConfig::default()
+                });
+            },
+            |tc: &mut ToolheadClearanceConfig| {
+                tc.zones.push(ToolheadZoneConfig {
+                    z_min_mm: -0.5,
+                    ..ToolheadZoneConfig::default()
+                });
+            },
+            |tc: &mut ToolheadClearanceConfig| {
+                tc.zones.push(ToolheadZoneConfig {
+                    chamfer_mm: -0.1,
+                    ..ToolheadZoneConfig::default()
+                });
+            },
+        ] {
+            let mut bad = PrintConfig::default();
+            let mut tc = ToolheadClearanceConfig::prusa_core_one_nextruder();
+            mutate(&mut tc);
+            bad.machine.toolhead_clearance = Some(tc);
             assert!(bad.validate().is_err());
         }
     }

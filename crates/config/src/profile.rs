@@ -10,7 +10,7 @@ use thiserror::Error;
 use crate::{
     BrimType, ConfigError, DraftShieldMode, GcodeFlavor, InfillPattern, IroningType,
     NonPlanarConfig, NonPlanarMode, PrintConfig, SeamPosition, SupportStyle, SurfacePattern,
-    ThumbnailFormat, ThumbnailSize, WallGenerator, WallOrder, ZHopType,
+    ThumbnailFormat, ThumbnailSize, ToolheadClearanceConfig, WallGenerator, WallOrder, ZHopType,
 };
 
 /// Maximum inheritance chain length allowed when resolving profiles.
@@ -1609,6 +1609,17 @@ fn apply_machine_settings(
     }
     if let Some((k, v)) = ctx.get_primary(s, &["layer_change_gcode", "before_layer_change_gcode"]) {
         apply_macro_setting(&mut cfg.machine.layer_change_gcode, k, v, ctx)?;
+    }
+    if let Some((k, v)) = ctx.get_primary(s, &["toolhead_clearance"])
+        && !is_nil_value(v)
+    {
+        let tc: ToolheadClearanceConfig =
+            serde_json::from_value(v.clone()).map_err(|e| ProfileError::InvalidValue {
+                key: k.to_owned(),
+                reason: format!("invalid toolhead_clearance: {e}"),
+            })?;
+        cfg.machine.toolhead_clearance = Some(tc);
+        ctx.mark_applied(k);
     }
 
     Ok(())
@@ -3407,6 +3418,11 @@ fn populate_machine_profile_settings(
         "layer_change_gcode",
         m.layer_change_gcode.as_deref().unwrap_or(""),
     );
+    if let Some(tc) = &m.toolhead_clearance
+        && let Ok(val) = serde_json::to_value(tc)
+    {
+        settings.insert("toolhead_clearance".to_owned(), val);
+    }
 }
 
 fn populate_filament_profile_settings(
@@ -4483,6 +4499,7 @@ fn builtin_preset_documents() -> Vec<ProfileDocument> {
             json!({
                 "gcode_flavor": "marlin_buddy",
                 "printer_model": "COREONE",
+                "toolhead_clearance": ToolheadClearanceConfig::prusa_core_one_nextruder(),
                 "nozzle_diameter": ["0.2"],
                 "nozzle_high_flow": "1",
                 "printable_area": ["0x0", "250x0", "250x220", "0x220"],
@@ -4576,6 +4593,7 @@ fn builtin_preset_documents() -> Vec<ProfileDocument> {
             json!({
                 "gcode_flavor": "marlin_buddy",
                 "printer_model": "COREONE",
+                "toolhead_clearance": ToolheadClearanceConfig::prusa_core_one_nextruder(),
                 "nozzle_diameter": ["0.4"],
                 "nozzle_high_flow": "1",
                 "printable_area": ["0x0", "250x0", "250x220", "0x220"],
@@ -6689,5 +6707,54 @@ mod tests {
         assert!(rt.warnings.is_empty(), "{:?}", rt.warnings);
         assert!(rt.unmapped_keys.is_empty(), "{:?}", rt.unmapped_keys);
         assert_eq!(rt.config.non_planar, res.config.non_planar);
+    }
+
+    #[test]
+    fn core_one_presets_populate_and_roundtrip_toolhead_clearance() {
+        let lib = ProfileLibrary::with_builtin_presets();
+        for machine in [
+            "LayerCraft CORE One+ HF 0.4mm",
+            "LayerCraft CORE One+ HF 0.2mm",
+        ] {
+            let res = lib
+                .build_print_config(&PrintConfig::default(), Some(machine), None, None)
+                .unwrap();
+            assert!(res.warnings.is_empty(), "{machine}: {:?}", res.warnings);
+            assert!(
+                res.unmapped_keys.is_empty(),
+                "{machine}: {:?}",
+                res.unmapped_keys
+            );
+            assert_eq!(
+                res.config.machine.toolhead_clearance,
+                Some(ToolheadClearanceConfig::prusa_core_one_nextruder())
+            );
+            assert_eq!(
+                res.config.effective_toolhead_envelope(),
+                layercraft_geom::ToolheadEnvelope::prusa_core_one_nextruder()
+            );
+
+            let doc = profile_document_from_config(
+                ProfileKind::Machine,
+                format!("{machine} RT"),
+                &res.config,
+            )
+            .unwrap();
+            let mut rt_lib = ProfileLibrary::new();
+            rt_lib.add_document(doc);
+            let rt = rt_lib
+                .build_print_config(
+                    &PrintConfig::default(),
+                    Some(&format!("{machine} RT")),
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert!(rt.unmapped_keys.is_empty(), "{:?}", rt.unmapped_keys);
+            assert_eq!(
+                rt.config.machine.toolhead_clearance,
+                res.config.machine.toolhead_clearance
+            );
+        }
     }
 }

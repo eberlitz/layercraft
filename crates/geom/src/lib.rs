@@ -1,5 +1,8 @@
 //! Fixed-point 2D geometry (`i64` nanometers) and 3D mesh primitives for LayerCraft.
 
+pub mod toolhead;
+pub use toolhead::{ToolheadEnvelope, ToolheadZone};
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

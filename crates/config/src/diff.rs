@@ -110,7 +110,7 @@ fn json_values_equal(a: &Value, b: &Value) -> bool {
 }
 
 fn is_opaque_leaf_key(key: &str) -> bool {
-    matches!(key, "thumbnails" | "height_ranges" | "z_events")
+    matches!(key, "thumbnails" | "height_ranges" | "z_events" | "zones")
 }
 
 fn format_float_concise(v: f64) -> String {
@@ -209,6 +209,12 @@ fn human_label_for_path(path: &str) -> String {
         "machine.start_gcode" => return "Start G-code".to_owned(),
         "machine.end_gcode" => return "End G-code".to_owned(),
         "machine.layer_change_gcode" => return "Layer change G-code".to_owned(),
+        "machine.toolhead_clearance" => return "Toolhead clearance".to_owned(),
+        "machine.toolhead_clearance.tip_radius_mm" => return "Nozzle tip radius".to_owned(),
+        "machine.toolhead_clearance.cone_deg" => return "Nozzle cone angle".to_owned(),
+        "machine.toolhead_clearance.tip_clearance_mm" => return "Nozzle tip clearance".to_owned(),
+        "machine.toolhead_clearance.gantry_z_mm" => return "Gantry clearance height".to_owned(),
+        "machine.toolhead_clearance.zones" => return "Toolhead clearance zones".to_owned(),
         "filament.nozzle_temp_c" => return "Nozzle temp".to_owned(),
         "filament.first_layer_nozzle_temp_c" => return "First layer nozzle temp".to_owned(),
         "filament.bed_temp_c" => return "Bed temp".to_owned(),
@@ -410,19 +416,25 @@ pub fn revert_config_field(
         });
     };
 
-    let Some(target_val) = get_json_path(&base_val, path) else {
-        return Err(ConfigError::Invalid {
-            field: "path",
-            reason: "unknown configuration field path",
-        });
+    let target_val = match get_json_path(&base_val, path) {
+        Some(v) => v.clone(),
+        None if path == "machine.toolhead_clearance" && get_json_path(&cur_val, path).is_some() => {
+            Value::Null
+        }
+        None => {
+            return Err(ConfigError::Invalid {
+                field: "path",
+                reason: "unknown configuration field path",
+            });
+        }
     };
     if let Some(existing) = get_json_path(&cur_val, path)
-        && json_values_equal(existing, target_val)
+        && json_values_equal(existing, &target_val)
     {
         return Ok(false);
     }
 
-    if !set_json_path(&mut cur_val, path, target_val.clone()) {
+    if !set_json_path(&mut cur_val, path, target_val) {
         return Err(ConfigError::Invalid {
             field: "path",
             reason: "failed updating configuration field path",
@@ -526,5 +538,47 @@ mod tests {
         revert_config_section(&mut cur, &base, ConfigSection::Process);
         assert!(diff_print_configs(&base, &cur).is_empty());
         assert_eq!(cur.non_planar, base.non_planar);
+    }
+
+    #[test]
+    fn diff_and_revert_machine_toolhead_clearance_in_both_directions() {
+        let base = PrintConfig::default();
+        let mut cur = base.clone();
+        cur.machine.toolhead_clearance =
+            Some(crate::ToolheadClearanceConfig::prusa_core_one_nextruder());
+
+        let rep = diff_print_configs(&base, &cur);
+        assert_eq!(rep.machine_changed, 1);
+        assert!(rep.entries.iter().any(|e| {
+            e.section == ConfigSection::Machine && e.path == "machine.toolhead_clearance"
+        }));
+
+        assert!(revert_config_field(&mut cur, &base, "machine.toolhead_clearance").unwrap());
+        assert!(cur.machine.toolhead_clearance.is_none());
+        assert!(diff_print_configs(&base, &cur).is_empty());
+
+        let base_core = cur.clone();
+        let mut base_with_tc = base_core;
+        base_with_tc.machine.toolhead_clearance =
+            Some(crate::ToolheadClearanceConfig::prusa_core_one_nextruder());
+        let mut cur_with_tc = base_with_tc.clone();
+        if let Some(tc) = &mut cur_with_tc.machine.toolhead_clearance {
+            tc.gantry_z_mm = 20.0;
+        }
+        let rep2 = diff_print_configs(&base_with_tc, &cur_with_tc);
+        assert_eq!(rep2.machine_changed, 1);
+        assert!(rep2.entries.iter().any(|e| {
+            e.section == ConfigSection::Machine
+                && e.path == "machine.toolhead_clearance.gantry_z_mm"
+        }));
+        assert!(
+            revert_config_field(
+                &mut cur_with_tc,
+                &base_with_tc,
+                "machine.toolhead_clearance.gantry_z_mm"
+            )
+            .unwrap()
+        );
+        assert!(diff_print_configs(&base_with_tc, &cur_with_tc).is_empty());
     }
 }
