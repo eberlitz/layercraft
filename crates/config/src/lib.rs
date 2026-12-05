@@ -1384,7 +1384,7 @@ impl Default for NonPlanarConfig {
         Self {
             enabled: false,
             mode: NonPlanarMode::ConformalTop,
-            max_slope_deg: 15.0,
+            max_slope_deg: 30.0,
             nozzle_clearance_deg: 20.0,
             nozzle_tip_clearance_mm: 2.5,
             conformal_layers: 2,
@@ -2808,7 +2808,7 @@ mod tests {
         let def = PrintConfig::default();
         assert!(!def.non_planar.enabled);
         assert_eq!(def.non_planar.mode, NonPlanarMode::ConformalTop);
-        assert!((def.non_planar.max_slope_deg - 15.0).abs() < 1e-9);
+        assert!((def.non_planar.max_slope_deg - 30.0).abs() < 1e-9);
         assert!((def.non_planar.nozzle_clearance_deg - 20.0).abs() < 1e-9);
         assert!((def.non_planar.nozzle_tip_clearance_mm - 2.5).abs() < 1e-9);
         assert_eq!(def.non_planar.conformal_layers, 2);

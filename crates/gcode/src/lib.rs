@@ -7636,4 +7636,131 @@ M84
         assert_eq!(rep.nozzle_cone_collisions, 0);
         assert_eq!(rep.travel_toolhead_collisions, 0);
     }
+
+    #[test]
+    fn steep_corner_interleaved_z_stripes_zero_collisions_core_one_and_cone() {
+        use layercraft_geom::{Point3, Triangle, TriangleMesh};
+        use layercraft_slice::slice_single_mesh;
+
+        // 50 x 25 mm ramp corner (Z = 0.60 -> 3.04 mm, ~27.2 deg near corner (50, 0)).
+        let nx = 50usize;
+        let ny = 25usize;
+        let height_at = |x: f64, y: f64| -> f64 {
+            let r = (50.0 - x).hypot(y);
+            let t = (r / 9.5).clamp(0.0, 1.0);
+            let smooth = 1.0 - (1.0 - t).powi(2);
+            0.60 + 2.44 * smooth
+        };
+        let mut tris = Vec::with_capacity(nx * ny * 2 + 2 * (nx + ny) * 2 + (nx + ny) * 2);
+        let top_pt = |ix: usize, iy: usize| -> Point3 {
+            let x = 50.0 * (ix as f64) / (nx as f64);
+            let y = 25.0 * (iy as f64) / (ny as f64);
+            Point3::new(x, y, height_at(x, y))
+        };
+        let bot_pt = |ix: usize, iy: usize| -> Point3 {
+            let x = 50.0 * (ix as f64) / (nx as f64);
+            let y = 25.0 * (iy as f64) / (ny as f64);
+            Point3::new(x, y, 0.0)
+        };
+        for iy in 0..ny {
+            for ix in 0..nx {
+                tris.push(Triangle::new(
+                    top_pt(ix, iy),
+                    top_pt(ix + 1, iy),
+                    top_pt(ix + 1, iy + 1),
+                ));
+                tris.push(Triangle::new(
+                    top_pt(ix, iy),
+                    top_pt(ix + 1, iy + 1),
+                    top_pt(ix, iy + 1),
+                ));
+            }
+        }
+        for ix in 0..nx {
+            tris.push(Triangle::new(
+                bot_pt(ix, 0),
+                bot_pt(ix + 1, 0),
+                top_pt(ix + 1, 0),
+            ));
+            tris.push(Triangle::new(
+                bot_pt(ix, 0),
+                top_pt(ix + 1, 0),
+                top_pt(ix, 0),
+            ));
+            tris.push(Triangle::new(
+                bot_pt(ix + 1, ny),
+                bot_pt(ix, ny),
+                top_pt(ix, ny),
+            ));
+            tris.push(Triangle::new(
+                bot_pt(ix + 1, ny),
+                top_pt(ix, ny),
+                top_pt(ix + 1, ny),
+            ));
+        }
+        for iy in 0..ny {
+            tris.push(Triangle::new(
+                bot_pt(nx, iy),
+                bot_pt(nx, iy + 1),
+                top_pt(nx, iy + 1),
+            ));
+            tris.push(Triangle::new(
+                bot_pt(nx, iy),
+                top_pt(nx, iy + 1),
+                top_pt(nx, iy),
+            ));
+            tris.push(Triangle::new(
+                bot_pt(0, iy + 1),
+                bot_pt(0, iy),
+                top_pt(0, iy),
+            ));
+            tris.push(Triangle::new(
+                bot_pt(0, iy + 1),
+                top_pt(0, iy),
+                top_pt(0, iy + 1),
+            ));
+        }
+        let bc = Point3::new(25.0, 12.5, 0.0);
+        for ix in 0..nx {
+            tris.push(Triangle::new(bc, bot_pt(ix + 1, 0), bot_pt(ix, 0)));
+            tris.push(Triangle::new(bc, bot_pt(ix, ny), bot_pt(ix + 1, ny)));
+        }
+        for iy in 0..ny {
+            tris.push(Triangle::new(bc, bot_pt(nx, iy + 1), bot_pt(nx, iy)));
+            tris.push(Triangle::new(bc, bot_pt(0, iy), bot_pt(0, iy + 1)));
+        }
+        let mesh = TriangleMesh::new(tris).unwrap();
+
+        for printer_model in [Some("COREONE".to_string()), None] {
+            let mut cfg = PrintConfig::default();
+            cfg.machine.printer_model = printer_model.clone();
+            cfg.non_planar.enabled = true;
+            cfg.non_planar.mode = layercraft_config::NonPlanarMode::ConformalTop;
+            cfg.non_planar.conformal_layers = 2;
+
+            let plate = slice_single_mesh(&mesh, &cfg).unwrap();
+            let out = emit_gcode(&plate, &cfg).unwrap();
+            let env = cfg.effective_toolhead_envelope();
+            let (rep, _) = evaluate_gcode_with_envelope(
+                &out.gcode,
+                cfg.filament.diameter_mm,
+                cfg.machine.bed_width_mm,
+                cfg.machine.bed_depth_mm,
+                &env,
+            )
+            .unwrap();
+            assert!(
+                rep.safety.is_clean(),
+                "model={printer_model:?} safety={:?}",
+                rep.safety
+            );
+            assert_eq!(rep.safety.z_regressions, 0, "model={printer_model:?}");
+            assert_eq!(rep.nozzle_cone_collisions, 0, "model={printer_model:?}");
+            assert_eq!(rep.travel_toolhead_collisions, 0, "model={printer_model:?}");
+            assert!(
+                rep.non_planar_extrusion_segments > 0,
+                "model={printer_model:?} expected conformal segments"
+            );
+        }
+    }
 }

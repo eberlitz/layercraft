@@ -3,7 +3,8 @@
 use std::f64::consts::{FRAC_PI_4, SQRT_2};
 
 use layercraft_clip::{
-    JoinType, clip_polylines_difference, intersection, offset, simplify, union, union_polygons,
+    JoinType, clip_polylines, clip_polylines_difference, intersection, offset, simplify, union,
+    union_polygons,
 };
 use layercraft_config::{NonPlanarMode, PrintConfig};
 use layercraft_geom::{ExPolygon, Point2, Polygon, ToolheadEnvelope, TriangleMesh, mm_to_nm};
@@ -38,6 +39,7 @@ struct ZBandSpec {
 
 struct AnalyzedBand {
     z_band_hi_eff: f64,
+    is_last_band: bool,
     /// Top-pass conformal regions `Omega_{P-1}`.
     regions: Vec<ExPolygon>,
     /// Progressive nested pass regions `Omega_0 subseteq ... subseteq Omega_{P-1}`.
@@ -60,6 +62,7 @@ struct ConformalAnalysis {
     vx_n: usize,
     vy_n: usize,
     all_regions: Vec<ExPolygon>,
+    global_pass_union: Vec<Vec<ExPolygon>>,
     min_region_z: f64,
     bands: Vec<AnalyzedBand>,
 }
@@ -125,6 +128,15 @@ pub(crate) fn apply_conformal_top_to_object_layers_with_siblings(
         compact_emptied,
     )?;
 
+    let global_pass_toolpaths = if analysis.bands.len() > 1 {
+        Some(build_global_pass_toolpaths(
+            &analysis.global_pass_union,
+            config,
+        )?)
+    } else {
+        None
+    };
+
     let mut out_bands = Vec::with_capacity(analysis.bands.len());
     let mut prior_conformal_layers: Vec<SlicedLayer> = Vec::new();
     for band in &analysis.bands {
@@ -154,6 +166,7 @@ pub(crate) fn apply_conformal_top_to_object_layers_with_siblings(
             object_id,
             z_shift_mm,
             planar_end_idx + 1,
+            global_pass_toolpaths.as_deref(),
         )?;
         if !layers.is_empty() {
             prior_conformal_layers.extend(layers.iter().cloned());
@@ -667,9 +680,13 @@ fn analyze_conformal_regions(
         }
     }
 
+    let effective_max_slope_deg = np
+        .max_slope_deg
+        .min((toolhead_env.cone_deg() - 0.25).max(0.5))
+        .clamp(0.5, 89.5);
     let r_relief_mm = 2.5_f64;
     let k_relief = ((r_relief_mm / step).ceil() as isize).max(1);
-    let neighbor_slope_cap_deg = (np.max_slope_deg + 10.0).clamp(1.0, 75.0);
+    let neighbor_slope_cap_deg = (effective_max_slope_deg + 10.0).clamp(1.0, 75.0);
     let tan_smooth_jump = neighbor_slope_cap_deg.to_radians().tan();
 
     let mut vertex_info: Vec<Option<SurfaceVertexInfo>> = vec![None; total];
@@ -697,7 +714,7 @@ fn analyze_conformal_regions(
             );
             let relief_mm = rel_max - rel_min;
             let qualifying = s.slope_deg.is_finite()
-                && s.slope_deg <= np.max_slope_deg
+                && s.slope_deg <= effective_max_slope_deg
                 && relief_mm > 0.05
                 && (s.slope_deg > 0.5 || any_sloped_nb);
             if let Some(slot) = vertex_info.get_mut(idx) {
@@ -759,12 +776,14 @@ fn analyze_conformal_regions(
     let nom_h = config.process.layer_height_mm;
     let n_conf = np.conformal_layers as usize;
     let shell_thickness = (n_conf as f64) * nom_h;
+    let lower_shell_depth_mm = ((n_conf.saturating_sub(1)) as f64) * nom_h;
     let band_specs = partition_z_bands(
         qual_min_z,
         qual_max_z,
         &planar_z_eff,
         np.nozzle_tip_clearance_mm,
         shell_thickness,
+        lower_shell_depth_mm,
         toolhead_env.min_overhang_z_mm(),
     );
     if band_specs.is_empty() {
@@ -772,11 +791,78 @@ fn analyze_conformal_regions(
     }
 
     let solid_w = config.process.solid_infill_width_mm;
-    let env_padded = toolhead_env.padded(0.5 * SQRT_2 * step + 0.5 * solid_w + 0.05);
+    let pad_xy = 0.5 * SQRT_2 * step + 0.5 * solid_w + 0.05;
+    let env_padded = if toolhead_env.is_isotropic_cone() {
+        toolhead_env.padded(pad_xy)
+    } else {
+        let full = toolhead_env.padded(pad_xy);
+        ToolheadEnvelope::new(
+            toolhead_env.tip_radius_mm() + 0.05,
+            full.cone_deg(),
+            full.tip_clearance_mm(),
+            full.gantry_z_mm(),
+            full.zones().to_vec(),
+        )
+    };
     let simp_nm = mm_to_nm(0.03)?;
     let lower_min_area = (0.20 * np.min_region_area_mm2)
         .max(1.5)
         .min(np.min_region_area_mm2);
+    let is_multi_band = band_specs.len() > 1;
+    let band_min_area = if is_multi_band {
+        (0.15 * np.min_region_area_mm2).clamp(1.0, np.min_region_area_mm2)
+    } else {
+        np.min_region_area_mm2
+    };
+
+    // Global qualifying conformal surface mask (across all Z) rejects tiny isolated islands
+    // while allowing narrow lower-corner Z-stripes of a large surface in multi-band mode.
+    let mut phi_global_qual = vec![-1.0_f64; total];
+    for vy in 1..(vy_n - 1) {
+        for vx in 1..(vx_n - 1) {
+            let idx = vy * vx_n + vx;
+            let Some(Some(info)) = ext_info.get(idx).copied() else {
+                continue;
+            };
+            let s = info.sample;
+            let phi_slope =
+                (effective_max_slope_deg - s.slope_deg) / effective_max_slope_deg.max(1.0);
+            let phi_relief = if s.slope_deg <= 0.5 && !info.any_sloped_nb {
+                -0.25
+            } else {
+                ((info.relief_mm - 0.05) / 0.15).clamp(-1.0, 1.0)
+            };
+            if let Some(slot) = phi_global_qual.get_mut(idx) {
+                *slot = phi_slope.min(phi_relief);
+            }
+        }
+    }
+    let global_qual_loops =
+        marching_squares_loops(&phi_global_qual, vx_n, vy_n, origin_x, origin_y, step)?;
+    let global_qual_mask: Vec<ExPolygon> = if global_qual_loops.is_empty() {
+        Vec::new()
+    } else {
+        union_polygons(&global_qual_loops)?
+            .into_iter()
+            .filter_map(|ex| {
+                let outer = simplify(&ex.outer, simp_nm);
+                if outer.points.len() < 3 {
+                    return None;
+                }
+                let holes = ex
+                    .holes
+                    .into_iter()
+                    .map(|h| simplify(&h, simp_nm))
+                    .filter(|h| h.points.len() >= 3 && h.area_mm2().abs() >= 0.25)
+                    .collect();
+                let cleaned = ExPolygon::new(outer, holes);
+                (cleaned.area_mm2() >= np.min_region_area_mm2).then_some(cleaned)
+            })
+            .collect()
+    };
+    if global_qual_mask.is_empty() {
+        return Ok(None);
+    }
 
     let mut footprint_cache: Option<Vec<ExPolygon>> = None;
     let mut prior_conformal_top: Vec<Option<f64>> = vec![None; total];
@@ -787,12 +873,19 @@ fn analyze_conformal_regions(
 
     for (band_idx, spec) in band_specs.iter().enumerate() {
         let is_last_band = band_idx + 1 == band_specs.len();
-        let in_band_z = |z: f64| -> bool {
-            if band_idx == 0 || spec.is_trailing_single {
-                z >= spec.z_lo - 1e-6 && z <= spec.z_hi + 1e-6
+        let max_d_k = if is_last_band {
+            0.0
+        } else {
+            ((n_conf.saturating_sub(1)) as f64) * nom_h
+        };
+        let seam_overlap_z = 0.015_f64;
+        let in_band_surf_z = |z: f64| -> bool {
+            let lo_ok = if band_idx == 0 || spec.is_trailing_single {
+                z >= spec.z_lo - 1e-6
             } else {
-                z > spec.z_lo + 1e-6 && z <= spec.z_hi + 1e-6
-            }
+                z >= spec.z_lo - seam_overlap_z - 1e-6
+            };
+            lo_ok && z <= spec.z_hi + max_d_k + 1e-6
         };
 
         // Build unified obstacle heightfield H_obs^{(b)}(u, v):
@@ -814,10 +907,24 @@ fn analyze_conformal_regions(
                 let Some(Some(info)) = vertex_info.get(idx).copied() else {
                     continue;
                 };
-                if info.qualifying && in_band_z(info.sample.z_mm) {
-                    any_cand_in_band = true;
-                    band_cand_min_z = band_cand_min_z.min(info.sample.z_mm);
-                    band_cand_max_z = band_cand_max_z.max(info.sample.z_mm);
+                if info.qualifying {
+                    if in_band_surf_z(info.sample.z_mm) {
+                        if info.sample.z_mm <= spec.z_hi + 1e-6 {
+                            any_cand_in_band = true;
+                            band_cand_min_z = band_cand_min_z.min(info.sample.z_mm);
+                            band_cand_max_z = band_cand_max_z.max(info.sample.z_mm);
+                        } else {
+                            let shelf_floor =
+                                (info.sample.z_mm - shell_thickness).clamp(0.0, spec.z_hi);
+                            h_obs.raise_cell(vx, vy, shelf_floor);
+                        }
+                    } else if info.sample.z_mm > spec.z_hi + max_d_k {
+                        // Uphill future-band conformal surface: planar bulk above
+                        // `z_surf - shell_thickness` is trimmed away by `trim_planar_layers_for_conformal`.
+                        let trimmed_bulk =
+                            (info.sample.z_mm - shell_thickness).clamp(0.0, spec.z_hi);
+                        h_obs.raise_cell(vx, vy, trimmed_bulk);
+                    }
                 } else {
                     h_obs.raise_cell(vx, vy, info.sample.z_mm.min(spec.z_hi));
                 }
@@ -866,11 +973,13 @@ fn analyze_conformal_regions(
                             && gy_i < (vy_n as isize) - 1
                         {
                             let idx = (gy_i as usize) * vx_n + (gx_i as usize);
-                            let is_conf_cell =
+                            let skip_trimmed_planar =
                                 vertex_info.get(idx).copied().flatten().is_some_and(|info| {
-                                    info.qualifying && in_band_z(info.sample.z_mm)
+                                    info.qualifying
+                                        && (in_band_surf_z(info.sample.z_mm)
+                                            || z_eff > info.sample.z_mm - shell_thickness + 0.02)
                                 });
-                            if !is_conf_cell {
+                            if !skip_trimmed_planar {
                                 h_obs.raise_cell(gx_i as usize, gy_i as usize, z_eff);
                             }
                         }
@@ -919,7 +1028,9 @@ fn analyze_conformal_regions(
                 let Some(Some(info)) = ext_info.get(idx).copied() else {
                     continue;
                 };
-                if info.sample.z_mm < spec.z_lo - 0.5 || info.sample.z_mm > spec.z_hi + 0.5 {
+                if info.sample.z_mm < spec.z_lo - 0.5
+                    || info.sample.z_mm > spec.z_hi + max_d_k + 0.5
+                {
                     continue;
                 }
                 let x_mm = origin_x + (vx as f64) * step;
@@ -956,7 +1067,7 @@ fn analyze_conformal_regions(
         let mut slice_polys = Vec::new();
         for l in planar_layers {
             let z_eff = l.z_top_mm - z_shift_mm;
-            if z_eff >= band_cand_min_z - 0.25 && z_eff <= band_cand_max_z + 0.25 {
+            if z_eff >= band_cand_min_z - 0.25 && z_eff <= band_cand_max_z + max_d_k + 0.25 {
                 slice_polys.extend(l.slice_regions.iter().cloned());
             }
         }
@@ -985,6 +1096,16 @@ fn analyze_conformal_regions(
 
         let hi_slack = if is_last_band { 0.05 } else { 0.0 };
         let compute_phi_for_pass = |d_k: f64| -> Vec<f64> {
+            let z_lo_k = if band_idx == 0 || spec.is_trailing_single {
+                spec.z_lo
+            } else {
+                spec.z_lo + d_k - seam_overlap_z
+            };
+            let z_hi_k = if is_last_band {
+                spec.z_hi + hi_slack
+            } else {
+                spec.z_hi + d_k
+            };
             let mut phi = vec![-1.0_f64; total];
             for vy in 1..(vy_n - 1) {
                 for vx in 1..(vx_n - 1) {
@@ -993,18 +1114,24 @@ fn analyze_conformal_regions(
                         continue;
                     };
                     let s = info.sample;
-                    let z_cap = s.z_mm.min(spec.z_hi);
+                    let z_cap_k = if is_last_band {
+                        s.z_mm.min(spec.z_hi)
+                    } else {
+                        s.z_mm.min(z_hi_k)
+                    };
+                    let z_nozzle = z_cap_k - d_k;
                     let env_z = z_env.get(idx).copied().unwrap_or(f64::NEG_INFINITY);
-                    let w_xy = z_cap - (env_z + 0.03);
-                    let phi_clear = (w_xy - d_k) / 0.5;
-                    let phi_slope = (np.max_slope_deg - s.slope_deg) / np.max_slope_deg.max(1.0);
+                    let w_k = z_nozzle - (env_z + 0.03);
+                    let phi_clear = w_k / 0.5;
+                    let phi_slope =
+                        (effective_max_slope_deg - s.slope_deg) / effective_max_slope_deg.max(1.0);
                     let phi_relief = if s.slope_deg <= 0.5 && !info.any_sloped_nb {
                         -0.25
                     } else {
                         ((info.relief_mm - 0.05) / 0.15).clamp(-1.0, 1.0)
                     };
-                    let phi_z_lo = (s.z_mm - spec.z_lo) / 0.5;
-                    let phi_z_hi = (spec.z_hi + hi_slack - s.z_mm) / 0.5;
+                    let phi_z_lo = (s.z_mm - z_lo_k) / 0.5;
+                    let phi_z_hi = (z_hi_k - s.z_mm) / 0.5;
                     if let Some(slot) = phi.get_mut(idx) {
                         *slot = phi_clear
                             .min(phi_slope)
@@ -1030,6 +1157,9 @@ fn analyze_conformal_regions(
                 return Ok(Vec::new());
             }
             let mut clipped = intersection(&raw_polys, &clip_footprint)?;
+            if !clipped.is_empty() {
+                clipped = intersection(&clipped, &global_qual_mask)?;
+            }
             if let Some(upper) = nest_mask
                 && !clipped.is_empty()
             {
@@ -1061,26 +1191,32 @@ fn analyze_conformal_regions(
         let mut pass_regions: Vec<Vec<ExPolygon>> = vec![Vec::new(); n_conf];
         let top_k = n_conf - 1;
         let phi_top = compute_phi_for_pass(0.0);
-        let top_regions = extract_pass_regions(&phi_top, np.min_region_area_mm2, None)?;
-        if top_regions.is_empty() {
+        let top_regions = extract_pass_regions(&phi_top, band_min_area, None)?;
+        if !is_multi_band && top_regions.is_empty() {
             continue;
         }
         if let Some(slot) = pass_regions.get_mut(top_k) {
             *slot = top_regions;
         }
 
-        // Extract lower passes top-down (`k = P-2 .. 0`) strictly nested inside `Omega_{k+1}`.
         for k in (0..top_k).rev() {
             let d_k = ((n_conf - 1 - k) as f64) * nom_h;
             let phi_k = compute_phi_for_pass(d_k);
-            let upper = pass_regions.get(k + 1).map(Vec::as_slice).unwrap_or(&[]);
-            if upper.is_empty() {
-                continue;
-            }
-            let regs_k = extract_pass_regions(&phi_k, lower_min_area, Some(upper))?;
+            let regs_k = if is_multi_band {
+                extract_pass_regions(&phi_k, band_min_area, None)?
+            } else {
+                let upper = pass_regions.get(k + 1).map(Vec::as_slice).unwrap_or(&[]);
+                if upper.is_empty() {
+                    continue;
+                }
+                extract_pass_regions(&phi_k, lower_min_area, Some(upper))?
+            };
             if let Some(slot) = pass_regions.get_mut(k) {
                 *slot = regs_k;
             }
+        }
+        if pass_regions.iter().all(Vec::is_empty) {
+            continue;
         }
 
         let band_regions = pass_regions.get(top_k).cloned().unwrap_or_default();
@@ -1120,44 +1256,64 @@ fn analyze_conformal_regions(
                 let Ok(pt) = Point2::from_mm(cx, cy) else {
                     continue;
                 };
-                if !point_in_pass(top_k, pt) {
-                    continue;
-                }
-                let z = info.sample.z_mm;
-                min_region_z = min_region_z.min(z);
-                max_region_z = max_region_z.max(z);
-                global_min_region_z = global_min_region_z.min(z);
-
-                let z_cap = z.min(spec.z_hi);
-                if let Some(slot) = prior_conformal_top.get_mut(idx) {
-                    *slot = Some(slot.map_or(z_cap, |p| p.max(z_cap)));
-                }
-
-                let mut active_passes = 1usize;
-                for k in (0..top_k).rev() {
+                let mut lowest_k = None;
+                let mut highest_k = None;
+                for k in 0..n_conf {
                     if point_in_pass(k, pt) {
-                        active_passes += 1;
-                    } else {
-                        break;
+                        if lowest_k.is_none() {
+                            lowest_k = Some(k);
+                        }
+                        highest_k = Some(k);
                     }
                 }
-                let active_thick = (active_passes as f64) * nom_h;
+                let (Some(lo_k), Some(hi_k)) = (lowest_k, highest_k) else {
+                    continue;
+                };
+                let z = info.sample.z_mm;
+                min_region_z = min_region_z.min(z);
+                global_min_region_z = global_min_region_z.min(z);
+                if hi_k == top_k {
+                    max_region_z = max_region_z.max(z);
+                }
+
+                let d_hi = ((n_conf - 1 - hi_k) as f64) * nom_h;
+                let z_cap_hi = if is_last_band {
+                    z.min(spec.z_hi)
+                } else {
+                    z.min(spec.z_hi + d_hi)
+                };
+                let printed_top = z_cap_hi - d_hi;
+                if let Some(slot) = prior_conformal_top.get_mut(idx) {
+                    *slot = Some(slot.map_or(printed_top, |p| p.max(printed_top)));
+                }
+
+                let d_lo = ((n_conf - 1 - lo_k) as f64) * nom_h;
+                let z_cap_lo = if is_last_band {
+                    z.min(spec.z_hi)
+                } else {
+                    z.min(spec.z_hi + d_lo)
+                };
+                let active_thick = ((n_conf - lo_k) as f64) * nom_h;
                 let env_z = z_env.get(idx).copied().unwrap_or(f64::NEG_INFINITY);
-                let shell_bot = (z_cap - active_thick).max(env_z + 0.03 - nom_h);
+                let shell_bot = (z_cap_lo - active_thick).max(env_z + 0.03 - nom_h);
                 if let Some(slot) = trim_shell_bottom.get_mut(idx) {
                     *slot = Some(shell_bot);
                 }
             }
         }
 
-        if !min_region_z.is_finite() || !max_region_z.is_finite() {
+        if !min_region_z.is_finite() {
             continue;
+        }
+        if !max_region_z.is_finite() {
+            max_region_z = spec.z_hi;
         }
 
         let sibling_points = sibling_data.map(|s| s.points).unwrap_or_default();
         all_regions.extend(band_regions.iter().cloned());
         analyzed_bands.push(AnalyzedBand {
             z_band_hi_eff: spec.z_hi,
+            is_last_band,
             regions: band_regions,
             pass_regions,
             min_region_z,
@@ -1172,6 +1328,42 @@ fn analyze_conformal_regions(
         return Ok(None);
     }
 
+    let mut global_pass_union = Vec::with_capacity(n_conf);
+    if analyzed_bands.len() <= 1 {
+        if let Some(only) = analyzed_bands.first() {
+            global_pass_union = only.pass_regions.clone();
+        }
+    } else {
+        let close_join = JoinType::Round {
+            arc_tolerance_nm: mm_to_nm(0.03)?,
+        };
+        let close_nm = mm_to_nm(0.08)?;
+        for k in 0..n_conf {
+            let mut combined_k = Vec::new();
+            for band in &analyzed_bands {
+                if let Some(regs_k) = band.pass_regions.get(k) {
+                    combined_k.extend(regs_k.iter().cloned());
+                }
+            }
+            if combined_k.is_empty() {
+                global_pass_union.push(Vec::new());
+                continue;
+            }
+            let raw_u = union(&combined_k)?;
+            let closed = if !raw_u.is_empty() {
+                let expanded = offset(&raw_u, close_nm, close_join)?;
+                if !expanded.is_empty() {
+                    offset(&expanded, -close_nm, close_join)?
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            global_pass_union.push(if closed.is_empty() { raw_u } else { closed });
+        }
+    }
+
     Ok(Some(ConformalAnalysis {
         sampler,
         origin_x,
@@ -1180,6 +1372,7 @@ fn analyze_conformal_regions(
         vx_n,
         vy_n,
         all_regions,
+        global_pass_union,
         min_region_z: global_min_region_z,
         bands: analyzed_bands,
     }))
@@ -1191,6 +1384,7 @@ fn partition_z_bands(
     planar_z_eff: &[f64],
     tip_clearance_mm: f64,
     shell_thickness_mm: f64,
+    lower_shell_depth_mm: f64,
     min_overhang_z_mm: Option<f64>,
 ) -> Vec<ZBandSpec> {
     if planar_z_eff.is_empty() {
@@ -1198,7 +1392,7 @@ fn partition_z_bands(
     }
     let base_band_h = (tip_clearance_mm - shell_thickness_mm).clamp(0.8, 2.0);
     let (max_band_h, single_band_limit) = if let Some(min_oh) = min_overhang_z_mm {
-        let capped = base_band_h.min((min_oh - 0.10).clamp(0.65, 2.0));
+        let capped = base_band_h.min((min_oh - lower_shell_depth_mm - 0.10).clamp(0.60, 2.0));
         (capped, capped)
     } else {
         (base_band_h, tip_clearance_mm)
@@ -1674,10 +1868,14 @@ fn trim_planar_layers_for_conformal(
 ) -> Result<(), SliceError> {
     let shell_thickness =
         (config.non_planar.conformal_layers as f64) * config.process.layer_height_mm;
-    let z_cutoff_min = analysis.min_region_z - shell_thickness + 0.02;
+    let z_cutoff_min = (analysis.min_region_z - shell_thickness + 0.02)
+        .max(config.process.first_layer_height_mm + 0.02);
 
     // Trim planar bulk ONLY inside smooth Omega_{P-1} inset by -0.05 mm for clean seam overlap.
-    let omega_top_union = union(&analysis.all_regions)?;
+    let omega_top_union = match analysis.global_pass_union.last() {
+        Some(top_u) if !top_u.is_empty() => top_u.clone(),
+        _ => union(&analysis.all_regions)?,
+    };
     let region_clip = offset(
         &omega_top_union,
         mm_to_nm(-0.05)?,
@@ -2231,6 +2429,133 @@ impl ConformalAnalysis {
     }
 }
 
+struct GlobalPassToolpaths {
+    contours_1: Vec<ExPolygon>,
+    contours_2: Vec<ExPolygon>,
+    hatch: Vec<ExtrusionPath>,
+    hatch_angle_rad: f64,
+}
+
+fn build_global_pass_toolpaths(
+    global_pass_union: &[Vec<ExPolygon>],
+    config: &PrintConfig,
+) -> Result<Vec<GlobalPassToolpaths>, SliceError> {
+    let n_conf = config.non_planar.conformal_layers as usize;
+    let h_nom = config.process.layer_height_mm;
+    let solid_w = config.process.solid_infill_width_mm;
+    let solid_spacing = stadium_spacing_mm(solid_w, h_nom);
+    let top_speed = config.process.effective_top_surface_speed_mm_s();
+    let round_join = JoinType::Round {
+        arc_tolerance_nm: mm_to_nm(0.04)?,
+    };
+
+    let mut out = Vec::with_capacity(n_conf);
+    for k in 0..n_conf {
+        let rev_k = n_conf - 1 - k;
+        let hatch_angle = if rev_k.is_multiple_of(2) {
+            FRAC_PI_4
+        } else {
+            -FRAC_PI_4
+        };
+        let regions_k = global_pass_union.get(k).map(Vec::as_slice).unwrap_or(&[]);
+        if regions_k.is_empty() {
+            out.push(GlobalPassToolpaths {
+                contours_1: Vec::new(),
+                contours_2: Vec::new(),
+                hatch: Vec::new(),
+                hatch_angle_rad: hatch_angle,
+            });
+            continue;
+        }
+        let c1 = offset(regions_k, mm_to_nm(-0.5 * solid_w)?, round_join)?;
+        let contours_1 = if c1.is_empty() {
+            regions_k.to_vec()
+        } else {
+            c1
+        };
+        let contours_2 = offset(regions_k, mm_to_nm(-1.5 * solid_w)?, round_join)?;
+        let n_contours = if contours_2.is_empty() {
+            1usize
+        } else {
+            2usize
+        };
+        let infill_inset_mm = -((n_contours as f64) - 0.15) * solid_w;
+        let infill_inset = offset(regions_k, mm_to_nm(infill_inset_mm)?, round_join)?;
+        let hatch = if infill_inset.is_empty() {
+            Vec::new()
+        } else {
+            generate_rectilinear_hatch(
+                &infill_inset,
+                hatch_angle,
+                solid_spacing,
+                0.0,
+                true,
+                ExtrusionRole::TopSurface,
+                solid_w,
+                h_nom,
+                top_speed,
+                1.0,
+            )?
+        };
+        out.push(GlobalPassToolpaths {
+            contours_1,
+            contours_2,
+            hatch,
+            hatch_angle_rad: hatch_angle,
+        });
+    }
+    Ok(out)
+}
+
+fn clip_closed_ring_to_band(
+    ring: &[Point2],
+    clip_mask: &[ExPolygon],
+) -> Result<Vec<(Vec<Point2>, bool)>, SliceError> {
+    if ring.len() < 3 || clip_mask.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut ring_closed = ring.to_vec();
+    if let (Some(&first), Some(&last)) = (ring_closed.first(), ring_closed.last())
+        && first != last
+    {
+        ring_closed.push(first);
+    }
+    let mut clipped = clip_polylines(std::slice::from_ref(&ring_closed), clip_mask)?;
+    if clipped.is_empty() {
+        return Ok(Vec::new());
+    }
+    if clipped.len() == 1
+        && let Some(only) = clipped.first()
+        && let (Some(&s), Some(&e)) = (only.first(), only.last())
+        && s.distance_mm(e) <= 0.02
+    {
+        let len_clipped = polyline_length_mm(only, false);
+        let len_orig = polyline_length_mm(ring, true);
+        if (len_clipped - len_orig).abs() <= 0.05 {
+            return Ok(vec![(ring.to_vec(), true)]);
+        }
+    }
+    if clipped.len() >= 2
+        && let (Some(first), Some(last)) = (clipped.first(), clipped.last())
+        && let (Some(&fp), Some(&lp)) = (first.first(), last.last())
+        && fp.distance_mm(lp) <= 0.02
+    {
+        let first_seg = clipped.remove(0);
+        if let Some(last_seg) = clipped.last_mut() {
+            let skip_dup = first_seg
+                .first()
+                .zip(last_seg.last())
+                .is_some_and(|(&a, &b)| a == b);
+            if skip_dup {
+                last_seg.extend(first_seg.into_iter().skip(1));
+            } else {
+                last_seg.extend(first_seg);
+            }
+        }
+    }
+    Ok(clipped.into_iter().map(|pts| (pts, false)).collect())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn generate_conformal_layers_for_band(
     sampler: &TopSurfaceHeightfield,
@@ -2242,6 +2567,7 @@ fn generate_conformal_layers_for_band(
     object_id: Option<u64>,
     z_shift_mm: f64,
     start_layer_idx: usize,
+    global_pass_toolpaths: Option<&[GlobalPassToolpaths]>,
 ) -> Result<Vec<SlicedLayer>, SliceError> {
     let n_conf = config.non_planar.conformal_layers as usize;
     let h_nom = config.process.layer_height_mm;
@@ -2253,8 +2579,14 @@ fn generate_conformal_layers_for_band(
     let mut out = Vec::with_capacity(n_conf);
     for k in 0..n_conf {
         let rev_k = n_conf - 1 - k;
-        let z_offset_eff = -((rev_k as f64) * h_nom);
+        let d_k = (rev_k as f64) * h_nom;
+        let z_offset_eff = -d_k;
         let z_offset = z_offset_eff + z_shift_mm;
+        let z_cap_surf_eff = if band.is_last_band {
+            band.z_band_hi_eff
+        } else {
+            band.z_band_hi_eff + d_k
+        };
         let hatch_angle = if rev_k.is_multiple_of(2) {
             FRAC_PI_4
         } else {
@@ -2271,22 +2603,69 @@ fn generate_conformal_layers_for_band(
         }
 
         let mut layer_paths = Vec::new();
-        for region in regions_k {
-            // 1. Emit 1..2 closed conformal boundary contour loops around smooth Omega_k.
-            let round_join = JoinType::Round {
-                arc_tolerance_nm: mm_to_nm(0.04)?,
-            };
-            let contour_inset_1 = offset(
-                std::slice::from_ref(region),
-                mm_to_nm(-0.5 * solid_w)?,
-                round_join,
-            )?;
-            let contours_1 = if contour_inset_1.is_empty() {
-                std::slice::from_ref(region)
-            } else {
-                contour_inset_1.as_slice()
-            };
-            for ex in contours_1 {
+        if let Some(global_pass) = global_pass_toolpaths.and_then(|gps| gps.get(k)) {
+            let emit_ring_clipped =
+                |ring: &[Point2], out_paths: &mut Vec<ExtrusionPath>| -> Result<(), SliceError> {
+                    for (pts, is_closed) in clip_closed_ring_to_band(ring, regions_k)? {
+                        out_paths.extend(build_non_planar_paths(
+                            sampler,
+                            analysis,
+                            band,
+                            planar_obstructions,
+                            toolhead_env,
+                            config,
+                            &pts,
+                            is_closed,
+                            chord_mm,
+                            z_offset,
+                            z_offset_eff,
+                            z_shift_mm,
+                            band.min_region_z,
+                            band.z_band_hi_eff,
+                            z_cap_surf_eff,
+                            h_nom,
+                            solid_w,
+                            top_speed,
+                            object_id,
+                        )?);
+                    }
+                    Ok(())
+                };
+
+            for ex in &global_pass.contours_1 {
+                emit_ring_clipped(&ex.outer.points, &mut layer_paths)?;
+                for hole in &ex.holes {
+                    emit_ring_clipped(&hole.points, &mut layer_paths)?;
+                }
+            }
+            for ex in &global_pass.contours_2 {
+                emit_ring_clipped(&ex.outer.points, &mut layer_paths)?;
+                for hole in &ex.holes {
+                    emit_ring_clipped(&hole.points, &mut layer_paths)?;
+                }
+            }
+
+            let cos_a = global_pass.hatch_angle_rad.cos();
+            let sin_a = global_pass.hatch_angle_rad.sin();
+            let mut clipped_hatch: Vec<(f64, f64, Vec<Point2>)> = Vec::new();
+            for hp in &global_pass.hatch {
+                for frag in clip_polylines(std::slice::from_ref(&hp.points), regions_k)? {
+                    if frag.len() < 2 {
+                        continue;
+                    }
+                    let inv_n = 1.0 / (frag.len() as f64);
+                    let mut sum_u = 0.0_f64;
+                    let mut sum_v = 0.0_f64;
+                    for pt in &frag {
+                        let (px, py) = pt.to_mm();
+                        sum_u += px * cos_a + py * sin_a;
+                        sum_v += -px * sin_a + py * cos_a;
+                    }
+                    clipped_hatch.push((sum_v * inv_n, sum_u * inv_n, frag));
+                }
+            }
+            clipped_hatch.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+            for (_, _, frag) in clipped_hatch {
                 layer_paths.extend(build_non_planar_paths(
                     sampler,
                     analysis,
@@ -2294,52 +2673,38 @@ fn generate_conformal_layers_for_band(
                     planar_obstructions,
                     toolhead_env,
                     config,
-                    &ex.outer.points,
-                    true,
+                    &frag,
+                    false,
                     chord_mm,
                     z_offset,
                     z_offset_eff,
                     z_shift_mm,
                     band.min_region_z,
                     band.z_band_hi_eff,
+                    z_cap_surf_eff,
                     h_nom,
                     solid_w,
                     top_speed,
                     object_id,
                 )?);
-                for hole in &ex.holes {
-                    layer_paths.extend(build_non_planar_paths(
-                        sampler,
-                        analysis,
-                        band,
-                        planar_obstructions,
-                        toolhead_env,
-                        config,
-                        &hole.points,
-                        true,
-                        chord_mm,
-                        z_offset,
-                        z_offset_eff,
-                        z_shift_mm,
-                        band.min_region_z,
-                        band.z_band_hi_eff,
-                        h_nom,
-                        solid_w,
-                        top_speed,
-                        object_id,
-                    )?);
-                }
             }
-
-            let contour_inset_2 = offset(
-                std::slice::from_ref(region),
-                mm_to_nm(-1.5 * solid_w)?,
-                round_join,
-            )?;
-            let n_contours = if contour_inset_2.is_empty() {
-                1usize
-            } else {
-                for ex in &contour_inset_2 {
+        } else {
+            for region in regions_k {
+                // 1. Emit 1..2 closed conformal boundary contour loops around smooth Omega_k.
+                let round_join = JoinType::Round {
+                    arc_tolerance_nm: mm_to_nm(0.04)?,
+                };
+                let contour_inset_1 = offset(
+                    std::slice::from_ref(region),
+                    mm_to_nm(-0.5 * solid_w)?,
+                    round_join,
+                )?;
+                let contours_1 = if contour_inset_1.is_empty() {
+                    std::slice::from_ref(region)
+                } else {
+                    contour_inset_1.as_slice()
+                };
+                for ex in contours_1 {
                     layer_paths.extend(build_non_planar_paths(
                         sampler,
                         analysis,
@@ -2355,6 +2720,7 @@ fn generate_conformal_layers_for_band(
                         z_shift_mm,
                         band.min_region_z,
                         band.z_band_hi_eff,
+                        z_cap_surf_eff,
                         h_nom,
                         solid_w,
                         top_speed,
@@ -2376,6 +2742,7 @@ fn generate_conformal_layers_for_band(
                             z_shift_mm,
                             band.min_region_z,
                             band.z_band_hi_eff,
+                            z_cap_surf_eff,
                             h_nom,
                             solid_w,
                             top_speed,
@@ -2383,64 +2750,126 @@ fn generate_conformal_layers_for_band(
                         )?);
                     }
                 }
-                2usize
-            };
 
-            // 2. Monotonic rectilinear hatch inset by -(n_contours - 0.15) * solid_w for 15% overlap.
-            let infill_inset_mm = -((n_contours as f64) - 0.15) * solid_w;
-            let infill_inset = offset(
-                std::slice::from_ref(region),
-                mm_to_nm(infill_inset_mm)?,
-                round_join,
-            )?;
-            if infill_inset.is_empty() {
-                continue;
-            }
-            let hatched = generate_rectilinear_hatch(
-                &infill_inset,
-                hatch_angle,
-                solid_spacing,
-                0.0,
-                true,
-                ExtrusionRole::TopSurface,
-                solid_w,
-                h_nom,
-                top_speed,
-                1.0,
-            )?;
-            for hp in hatched {
-                layer_paths.extend(build_non_planar_paths(
-                    sampler,
-                    analysis,
-                    band,
-                    planar_obstructions,
-                    toolhead_env,
-                    config,
-                    &hp.points,
-                    false,
-                    chord_mm,
-                    z_offset,
-                    z_offset_eff,
-                    z_shift_mm,
-                    band.min_region_z,
-                    band.z_band_hi_eff,
-                    h_nom,
+                let contour_inset_2 = offset(
+                    std::slice::from_ref(region),
+                    mm_to_nm(-1.5 * solid_w)?,
+                    round_join,
+                )?;
+                let n_contours = if contour_inset_2.is_empty() {
+                    1usize
+                } else {
+                    for ex in &contour_inset_2 {
+                        layer_paths.extend(build_non_planar_paths(
+                            sampler,
+                            analysis,
+                            band,
+                            planar_obstructions,
+                            toolhead_env,
+                            config,
+                            &ex.outer.points,
+                            true,
+                            chord_mm,
+                            z_offset,
+                            z_offset_eff,
+                            z_shift_mm,
+                            band.min_region_z,
+                            band.z_band_hi_eff,
+                            z_cap_surf_eff,
+                            h_nom,
+                            solid_w,
+                            top_speed,
+                            object_id,
+                        )?);
+                        for hole in &ex.holes {
+                            layer_paths.extend(build_non_planar_paths(
+                                sampler,
+                                analysis,
+                                band,
+                                planar_obstructions,
+                                toolhead_env,
+                                config,
+                                &hole.points,
+                                true,
+                                chord_mm,
+                                z_offset,
+                                z_offset_eff,
+                                z_shift_mm,
+                                band.min_region_z,
+                                band.z_band_hi_eff,
+                                z_cap_surf_eff,
+                                h_nom,
+                                solid_w,
+                                top_speed,
+                                object_id,
+                            )?);
+                        }
+                    }
+                    2usize
+                };
+
+                // 2. Monotonic rectilinear hatch inset by -(n_contours - 0.15) * solid_w for 15% overlap.
+                let infill_inset_mm = -((n_contours as f64) - 0.15) * solid_w;
+                let infill_inset = offset(
+                    std::slice::from_ref(region),
+                    mm_to_nm(infill_inset_mm)?,
+                    round_join,
+                )?;
+                if infill_inset.is_empty() {
+                    continue;
+                }
+                let hatched = generate_rectilinear_hatch(
+                    &infill_inset,
+                    hatch_angle,
+                    solid_spacing,
+                    0.0,
+                    true,
+                    ExtrusionRole::TopSurface,
                     solid_w,
+                    h_nom,
                     top_speed,
-                    object_id,
-                )?);
+                    1.0,
+                )?;
+                for hp in hatched {
+                    layer_paths.extend(build_non_planar_paths(
+                        sampler,
+                        analysis,
+                        band,
+                        planar_obstructions,
+                        toolhead_env,
+                        config,
+                        &hp.points,
+                        false,
+                        chord_mm,
+                        z_offset,
+                        z_offset_eff,
+                        z_shift_mm,
+                        band.min_region_z,
+                        band.z_band_hi_eff,
+                        z_cap_surf_eff,
+                        h_nom,
+                        solid_w,
+                        top_speed,
+                        object_id,
+                    )?);
+                }
             }
         }
 
         if layer_paths.is_empty() {
             continue;
         }
+        let max_emitted_z = layer_paths
+            .iter()
+            .flat_map(|p| p.point_z_mm.iter().copied())
+            .reduce(f64::max)
+            .unwrap_or(band.max_region_z.min(band.z_band_hi_eff) + z_offset);
         let layer_idx = start_layer_idx + out.len();
         let (fan_percent, estimated_time_s) =
             apply_flow_and_cooling(layer_idx, &mut layer_paths, config);
         out.push(SlicedLayer {
             index: layer_idx,
-            z_top_mm: band.max_region_z.min(band.z_band_hi_eff) + z_offset,
+            z_top_mm: max_emitted_z,
             height_mm: h_nom,
             slice_regions: regions_k.to_vec(),
             paths: layer_paths,
@@ -2468,7 +2897,8 @@ fn build_non_planar_paths(
     z_offset_eff_mm: f64,
     z_shift_mm: f64,
     min_band_z_mm: f64,
-    z_cap_eff_mm: f64,
+    planar_ceiling_eff_mm: f64,
+    z_cap_surf_eff_mm: f64,
     nominal_height_mm: f64,
     width_mm: f64,
     speed_mm_s: f64,
@@ -2518,9 +2948,9 @@ fn build_non_planar_paths(
                 x,
                 y,
                 vz_eff,
-                (band.max_region_z + 0.05).min(z_cap_eff_mm),
+                (band.max_region_z + 0.05).min(planar_ceiling_eff_mm),
                 z_offset_eff_mm,
-                config.non_planar.max_slope_deg,
+                safe_max_slope_deg,
                 min_band_z_mm,
                 &intra_band_env,
             );
@@ -2529,9 +2959,9 @@ fn build_non_planar_paths(
             x,
             y,
             vz_eff,
-            z_cap_eff_mm,
+            planar_ceiling_eff_mm,
             z_offset_eff_mm,
-            config.non_planar.max_slope_deg,
+            safe_max_slope_deg,
             min_band_z_mm,
             toolhead_env,
         )
@@ -2546,12 +2976,12 @@ fn build_non_planar_paths(
             valid_verts.push(None);
             continue;
         };
-        if sample.z_mm > z_cap_eff_mm + 0.30 {
+        if sample.z_mm > z_cap_surf_eff_mm + 0.30 {
             all_clear = false;
             valid_verts.push(None);
             continue;
         }
-        let eff_z = sample.z_mm.min(z_cap_eff_mm);
+        let eff_z = sample.z_mm.min(z_cap_surf_eff_mm);
         let vz = eff_z + z_offset_mm;
         if !point_is_envelope_clear(xmm, ymm, vz) {
             all_clear = false;
@@ -3324,8 +3754,20 @@ mod tests {
         y1: f64,
         z_fn: impl Fn(f64, f64) -> f64,
     ) {
-        let nx = 24usize;
-        let ny = 24usize;
+        append_sloped_apron_tris_grid(tris, x0, x1, y0, y1, 24, 24, z_fn);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_sloped_apron_tris_grid(
+        tris: &mut Vec<Triangle>,
+        x0: f64,
+        x1: f64,
+        y0: f64,
+        y1: f64,
+        nx: usize,
+        ny: usize,
+        z_fn: impl Fn(f64, f64) -> f64,
+    ) {
         let top_pt = |ix: usize, iy: usize| -> Point3 {
             let x = x0 + (x1 - x0) * (ix as f64) / (nx as f64);
             let y = y0 + (y1 - y0) * (iy as f64) / (ny as f64);
@@ -3631,25 +4073,24 @@ mod tests {
     }
 
     #[test]
-    fn partition_z_bands_keeps_120mm_relief_in_single_band_under_core_one_overhang_cap() {
+    fn partition_z_bands_keeps_100mm_relief_in_single_band_under_core_one_overhang_cap() {
         let planar_z_eff: Vec<f64> = (1..=20).map(|i| (i as f64) * 0.2).collect();
-        // 1.20 mm relief under CORE One+ Nextruder (`min_overhang_z_mm = Some(1.4)`):
-        // cap = (1.4 - 0.10).clamp(0.65, 2.0) = 1.30 mm -> single band!
-        let single = partition_z_bands(2.0, 3.2, &planar_z_eff, 2.5, 0.4, Some(1.4));
+        // 1.00 mm relief under CORE One+ Nextruder (`min_overhang_z_mm = Some(1.4)` with 0.20 mm lower shell):
+        // cap = (1.4 - 0.2 - 0.10).clamp(0.60, 2.0) = 1.10 mm -> single band!
+        let single = partition_z_bands(2.0, 3.0, &planar_z_eff, 2.5, 0.4, 0.2, Some(1.4));
         assert_eq!(
             single.len(),
             1,
-            "1.20 mm relief should stay in 1 band under CORE One+ cap, got {}",
+            "1.00 mm relief should stay in 1 band under CORE One+ cap, got {}",
             single.len()
         );
         assert!(single[0].is_trailing_single);
 
-        // 2.40 mm relief still partitions into 2 bands under the 1.30 mm cap.
-        let multi = partition_z_bands(1.6, 4.0, &planar_z_eff, 2.5, 0.4, Some(1.4));
-        assert_eq!(
-            multi.len(),
-            2,
-            "2.40 mm relief should split into 2 bands under 1.30 mm cap, got {}",
+        // 2.40 mm relief splits into >= 2 bands under the 1.10 mm cap.
+        let multi = partition_z_bands(1.6, 4.0, &planar_z_eff, 2.5, 0.4, 0.2, Some(1.4));
+        assert!(
+            multi.len() >= 2,
+            "2.40 mm relief should split into >= 2 bands under 1.10 mm cap, got {}",
             multi.len()
         );
     }
@@ -3693,5 +4134,135 @@ mod tests {
             total_micro_bridge_runs, 0,
             "expected zero micro InternalBridge slivers from smooth MS trim, got {total_micro_bridge_runs}"
         );
+    }
+
+    fn build_steep_corner_ramp_mesh() -> TriangleMesh {
+        let mut tris = Vec::new();
+        append_sloped_apron_tris_grid(&mut tris, 0.0, 50.0, 0.0, 25.0, 64, 32, |x, y| {
+            let r = (50.0 - x).hypot(y);
+            let t = (r / 12.0).clamp(0.0, 1.0);
+            let smooth = 1.0 - (1.0 - t).powi(2);
+            0.60 + 2.44 * smooth
+        });
+        TriangleMesh::new(tris).unwrap()
+    }
+
+    #[test]
+    fn interleaved_z_stripe_continuation_steep_corner_core_one() {
+        let mesh = build_steep_corner_ramp_mesh();
+        let mut cfg = PrintConfig::default();
+        cfg.machine.printer_model = Some("COREONE".to_string());
+        cfg.non_planar.enabled = true;
+        cfg.non_planar.mode = NonPlanarMode::ConformalTop;
+        cfg.non_planar.conformal_layers = 2;
+        cfg.non_planar.chord_length_mm = 0.6;
+
+        let plate = slice_single_mesh(&mesh, &cfg).unwrap();
+
+        let mut bands: Vec<Vec<&SlicedLayer>> = Vec::new();
+        let mut in_band = false;
+        for layer in &plate.layers {
+            let is_np = layer.paths.iter().any(|p| p.has_non_planar_z());
+            if is_np {
+                if !in_band {
+                    bands.push(Vec::new());
+                    in_band = true;
+                }
+                if let Some(last) = bands.last_mut() {
+                    last.push(layer);
+                }
+            } else {
+                in_band = false;
+            }
+        }
+        assert!(
+            bands.len() >= 2,
+            "expected >= 2 interleaved Z bands on steep corner, got {}",
+            bands.len()
+        );
+
+        let min_emitted_z = bands
+            .iter()
+            .flat_map(|b| b.iter())
+            .flat_map(|l| l.paths.iter())
+            .filter(|p| p.has_non_planar_z())
+            .flat_map(|p| p.point_z_mm.iter().copied())
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            min_emitted_z <= 0.85,
+            "expected conformal coverage down into steep corner <= 0.85 mm, got {min_emitted_z:.3}"
+        );
+
+        // No closed perimeter loop may lie purely inside the interior Z-handoff band boundary.
+        let mut handoff_welds = 0usize;
+        for w in bands.windows(2) {
+            let Some(top_b0) = w[0].last() else {
+                continue;
+            };
+            let Some(top_b1) = w[1].last() else {
+                continue;
+            };
+            let mut b0_interior_ends = Vec::new();
+            for p in top_b0.paths.iter().filter(|p| p.has_non_planar_z()) {
+                assert!(
+                    !p.closed,
+                    "inter-band open arc must not remain a closed loop around Band 0 boundary"
+                );
+                if let (Some(&first), Some(&last)) = (p.points.first(), p.points.last()) {
+                    b0_interior_ends.push(first.to_mm());
+                    b0_interior_ends.push(last.to_mm());
+                }
+            }
+            for p in top_b1.paths.iter().filter(|p| p.has_non_planar_z()) {
+                for &pt in &[p.points.first(), p.points.last()] {
+                    if let Some(&q) = pt {
+                        let (qx, qy) = q.to_mm();
+                        if b0_interior_ends
+                            .iter()
+                            .any(|&(bx, by)| (bx - qx).hypot(by - qy) <= 0.35)
+                        {
+                            handoff_welds += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            handoff_welds >= 2,
+            "expected >= 2 collinear endpoint handoff overlaps between consecutive Z bands, got {handoff_welds}"
+        );
+    }
+
+    #[test]
+    fn default_max_slope_clamps_safely_to_generic_cone() {
+        let mesh = build_steep_corner_ramp_mesh();
+        let mut cfg = PrintConfig::default();
+        cfg.non_planar.enabled = true;
+        cfg.non_planar.mode = NonPlanarMode::ConformalTop;
+        cfg.non_planar.conformal_layers = 2;
+        cfg.non_planar.nozzle_clearance_deg = 20.0;
+        cfg.non_planar.nozzle_tip_clearance_mm = 2.5;
+        assert!((cfg.non_planar.max_slope_deg - 30.0).abs() < 1e-9);
+
+        let plate = slice_single_mesh(&mesh, &cfg).unwrap();
+        let max_allowed_tan = 20.0_f64.to_radians().tan() + 1e-3;
+        for layer in &plate.layers {
+            for p in &layer.paths {
+                if !p.has_non_planar_z() || p.point_z_mm.len() != p.points.len() {
+                    continue;
+                }
+                for (i, pair) in p.points.windows(2).enumerate() {
+                    let len_xy = pair[0].distance_mm(pair[1]);
+                    if len_xy > 1e-4 {
+                        let dz = (p.point_z_mm[i + 1] - p.point_z_mm[i]).abs();
+                        assert!(
+                            dz / len_xy <= max_allowed_tan,
+                            "segment slope dz/dxy={:.4} exceeds 20 deg cone clamp ({max_allowed_tan:.4})",
+                            dz / len_xy
+                        );
+                    }
+                }
+            }
+        }
     }
 }

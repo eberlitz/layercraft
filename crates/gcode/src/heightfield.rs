@@ -290,7 +290,9 @@ impl PrintedHeightfield {
                         let dx = cell.x - nx;
                         let dy = cell.y - ny;
                         let d_xy = dx.hypot(dy);
-                        if d_xy <= local_skip_r && cell.max_z <= nz + 0.22 {
+                        let max_adj_slope = env.cone_deg().min(30.5).to_radians().tan();
+                        let max_adj_dz = (d_xy * max_adj_slope).clamp(0.22, 0.45);
+                        if d_xy <= local_skip_r && cell.max_z <= nz + max_adj_dz {
                             continue;
                         }
                         let clearance_dz = env.min_dz_at(dx, dy);
@@ -344,11 +346,18 @@ mod tests {
             "adjacent sloped bead within tip clearance should not self-collide"
         );
 
-        // A steep vertical step > 0.22 mm right beside the nozzle still hits.
+        // Adjacent ~24 deg sloped bead at d_xy = 0.58 mm, dz = +0.26 mm must also be allowed.
+        hf.deposit_segment(50.0, 50.58, 2.26, 60.0, 50.58, 2.26);
+        assert!(
+            !hf.segment_hits_envelope((50.0, 50.0, 2.0), (60.0, 50.0, 2.0), &env, 0.025, false),
+            "adjacent ~24 deg sloped bead within tip clearance should not self-collide"
+        );
+
+        // A steep vertical step >= 0.30 mm at d_xy = 0.50 mm beside the nozzle still hits.
         hf.deposit_segment(50.0, 51.0, 2.30, 60.0, 51.0, 2.30);
         assert!(
             hf.segment_hits_envelope((50.0, 50.5, 2.0), (60.0, 50.5, 2.0), &env, 0.025, false),
-            "vertical step > 0.22 mm beside nozzle should still trigger collision"
+            "vertical step >= 0.30 mm beside nozzle should still trigger collision"
         );
 
         // A 2.2 mm tall wall under the cooling fan horn (dx = 15.0 mm, dz = 2.0 mm > 1.5 mm) hits.

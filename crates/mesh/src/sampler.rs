@@ -327,14 +327,15 @@ impl TopSurfaceHeightfield {
                 else {
                     continue;
                 };
+                let z_surf_cap = z_cap_mm - z_offset_eff_mm.min(0.0);
                 let is_non_conformal =
-                    raw_z > z_cap_mm || cell_slope > max_slope_deg || raw_z < min_band_z_mm;
-                let obs_z = if raw_z > z_cap_mm {
+                    raw_z > z_surf_cap || cell_slope > max_slope_deg || raw_z < min_band_z_mm;
+                let obs_z = if raw_z > z_surf_cap {
                     z_cap_mm
                 } else if is_non_conformal {
-                    raw_z
+                    raw_z.min(z_cap_mm)
                 } else {
-                    raw_z + z_offset_eff_mm
+                    (raw_z + z_offset_eff_mm).min(z_cap_mm)
                 };
                 let dz = obs_z - z_mm;
                 if dz <= EPS {
