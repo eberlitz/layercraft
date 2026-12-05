@@ -865,32 +865,46 @@ pub fn slice_plate_objects_with_progress(
             let mut per_obj_layers: Vec<(u64, Vec<SlicedLayer>)> =
                 Vec::with_capacity(raw_per_obj.len());
             let mut conformal_per_obj: Vec<Vec<non_planar::ConformalBand>> = Vec::new();
-            for (obj_id, obj_cfg, raw) in raw_per_obj {
+            for (obj_idx, (obj_id, obj_cfg, raw)) in raw_per_obj.iter().enumerate() {
                 if progress.is_some_and(SliceProgress::is_cancelled) {
                     return Err(SliceError::Cancelled);
                 }
                 let mut sliced_layers = slice_raw_layers_internal(
-                    &raw,
-                    &obj_cfg,
+                    raw,
+                    obj_cfg,
                     modifiers,
                     false,
-                    Some(obj_id),
+                    Some(*obj_id),
                     progress,
                 )?;
-                if let Some(obj_entry) = objects.iter().find(|o| o.id == obj_id) {
-                    let conf = non_planar::apply_conformal_top_to_object_layers(
+                if let Some(obj_entry) = objects.iter().find(|o| o.id == *obj_id) {
+                    let sibling_layers: Vec<non_planar::SiblingLayerFootprint<'_>> = raw_per_obj
+                        .iter()
+                        .enumerate()
+                        .filter(|(other_idx, _)| *other_idx != obj_idx)
+                        .flat_map(|(_, (_, _, other_raw))| {
+                            other_raw
+                                .iter()
+                                .map(|rl| non_planar::SiblingLayerFootprint {
+                                    z_top_mm: rl.plane.z_top_mm,
+                                    regions: &rl.regions,
+                                })
+                        })
+                        .collect();
+                    let conf = non_planar::apply_conformal_top_to_object_layers_with_siblings(
                         obj_entry.prepared_mesh,
                         &mut sliced_layers,
-                        &obj_cfg,
-                        Some(obj_id),
+                        obj_cfg,
+                        Some(*obj_id),
                         0.0,
                         false,
+                        &sibling_layers,
                     )?;
                     if !conf.is_empty() {
                         conformal_per_obj.push(conf);
                     }
                 }
-                per_obj_layers.push((obj_id, sliced_layers));
+                per_obj_layers.push((*obj_id, sliced_layers));
             }
 
             let mut combined_layers = Vec::with_capacity(n_layers);
