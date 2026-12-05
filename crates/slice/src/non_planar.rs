@@ -685,50 +685,118 @@ fn analyze_conformal_regions(
         .max_slope_deg
         .min((toolhead_env.cone_deg() - 0.25).max(0.5))
         .clamp(0.5, 89.5);
-    let r_relief_mm = 3.6_f64;
-    let k_relief = ((r_relief_mm / step).ceil() as isize).clamp(1, 12);
-    let neighbor_slope_cap_deg = (effective_max_slope_deg + 2.0).clamp(1.0, 45.0);
+    let neighbor_slope_cap_deg = (effective_max_slope_deg + 2.0).clamp(1.0, 89.0);
     let tan_smooth_jump = neighbor_slope_cap_deg.to_radians().tan();
 
     let mut vertex_info: Vec<Option<SurfaceVertexInfo>> = vec![None; total];
+    let mut visited: Vec<bool> = vec![false; total];
+    let mut bfs_queue: Vec<usize> = Vec::new();
+    let mut comp_indices: Vec<usize> = Vec::new();
     let mut qual_min_z = f64::INFINITY;
     let mut qual_max_z = f64::NEG_INFINITY;
 
     for vy in 1..(vy_n - 1) {
         for vx in 1..(vx_n - 1) {
             let idx = vy * vx_n + vx;
-            let Some(Some(s)) = samples.get(idx).copied() else {
+            if visited.get(idx).copied().unwrap_or(true) {
+                continue;
+            }
+            let Some(Some(seed_s)) = samples.get(idx).copied() else {
                 continue;
             };
-            let (rel_min, rel_max, any_sloped_nb) = smooth_window_z_minmax(
-                &samples,
-                vx_n,
-                vy_n,
-                vx as isize,
-                vy as isize,
-                k_relief,
-                step,
-                r_relief_mm,
-                s.z_mm,
-                neighbor_slope_cap_deg,
-                tan_smooth_jump,
-            );
-            let relief_mm = rel_max - rel_min;
-            let qualifying = s.slope_deg.is_finite()
-                && s.slope_deg <= effective_max_slope_deg
-                && relief_mm > 0.05
-                && (s.slope_deg > 0.5 || any_sloped_nb);
-            if let Some(slot) = vertex_info.get_mut(idx) {
-                *slot = Some(SurfaceVertexInfo {
-                    sample: s,
-                    relief_mm,
-                    any_sloped_nb,
-                    qualifying,
-                });
+            if let Some(slot) = visited.get_mut(idx) {
+                *slot = true;
+            }
+            if !seed_s.slope_deg.is_finite() || seed_s.slope_deg > effective_max_slope_deg {
+                if let Some(slot) = vertex_info.get_mut(idx) {
+                    *slot = Some(SurfaceVertexInfo {
+                        sample: seed_s,
+                        relief_mm: 0.0,
+                        any_sloped_nb: false,
+                        qualifying: false,
+                    });
+                }
+                continue;
+            }
+
+            bfs_queue.clear();
+            comp_indices.clear();
+            bfs_queue.push(idx);
+            let mut head = 0usize;
+            let mut comp_min_z = seed_s.z_mm;
+            let mut comp_max_z = seed_s.z_mm;
+            let mut comp_any_sloped = seed_s.slope_deg > 0.5;
+
+            while let Some(&cur_idx) = bfs_queue.get(head) {
+                head += 1;
+                comp_indices.push(cur_idx);
+                let Some(Some(cur_s)) = samples.get(cur_idx).copied() else {
+                    continue;
+                };
+                comp_min_z = comp_min_z.min(cur_s.z_mm);
+                comp_max_z = comp_max_z.max(cur_s.z_mm);
+                if cur_s.slope_deg > 0.5 {
+                    comp_any_sloped = true;
+                }
+
+                let cur_vx = (cur_idx % vx_n) as isize;
+                let cur_vy = (cur_idx / vx_n) as isize;
+                for dy in -1_isize..=1 {
+                    let ny = cur_vy + dy;
+                    if ny < 1 || ny >= (vy_n as isize) - 1 {
+                        continue;
+                    }
+                    for dx in -1_isize..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let nx = cur_vx + dx;
+                        if nx < 1 || nx >= (vx_n as isize) - 1 {
+                            continue;
+                        }
+                        let nb_idx = (ny as usize) * vx_n + (nx as usize);
+                        if visited.get(nb_idx).copied().unwrap_or(true) {
+                            continue;
+                        }
+                        let Some(Some(nb_s)) = samples.get(nb_idx).copied() else {
+                            continue;
+                        };
+                        if !nb_s.slope_deg.is_finite() || nb_s.slope_deg > effective_max_slope_deg {
+                            continue;
+                        }
+                        let d_xy = if dx != 0 && dy != 0 {
+                            SQRT_2 * step
+                        } else {
+                            step
+                        };
+                        if (nb_s.z_mm - cur_s.z_mm).abs() <= d_xy * tan_smooth_jump + 0.08 {
+                            if let Some(slot) = visited.get_mut(nb_idx) {
+                                *slot = true;
+                            }
+                            bfs_queue.push(nb_idx);
+                        }
+                    }
+                }
+            }
+
+            let comp_relief = (comp_max_z - comp_min_z).max(0.0);
+            let qualifying = comp_relief > 0.05 && comp_any_sloped;
+            for &v_idx in &comp_indices {
+                let Some(Some(s)) = samples.get(v_idx).copied() else {
+                    continue;
+                };
+                if let Some(slot) = vertex_info.get_mut(v_idx) {
+                    *slot = Some(SurfaceVertexInfo {
+                        sample: s,
+                        relief_mm: comp_relief,
+                        any_sloped_nb: comp_any_sloped,
+                        qualifying,
+                    });
+                }
             }
             if qualifying {
-                qual_min_z = qual_min_z.min(s.z_mm);
-                qual_max_z = qual_max_z.max(s.z_mm);
+                qual_min_z = qual_min_z.min(comp_min_z);
+                qual_max_z = qual_max_z.max(comp_max_z);
             }
         }
     }
@@ -1695,68 +1763,6 @@ fn partition_z_bands(
     }
 
     bands
-}
-
-#[allow(clippy::too_many_arguments)]
-fn smooth_window_z_minmax(
-    samples: &[Option<TopSurfaceSample>],
-    nx: usize,
-    ny: usize,
-    gx: isize,
-    gy: isize,
-    k: isize,
-    step: f64,
-    radius_mm: f64,
-    center_z: f64,
-    slope_cap_deg: f64,
-    tan_slope_cap: f64,
-) -> (f64, f64, bool) {
-    let mut min_z = f64::INFINITY;
-    let mut max_z = f64::NEG_INFINITY;
-    let mut any_sloped = false;
-    let r2 = radius_mm * radius_mm + 1e-9;
-    let y0 = (gy - k).max(0) as usize;
-    let y1 = (gy + k).min((ny - 1) as isize) as usize;
-    let x0 = (gx - k).max(0) as usize;
-    let x1 = (gx + k).min((nx - 1) as isize) as usize;
-    for ny_i in y0..=y1 {
-        let dy = ((ny_i as isize - gy) as f64) * step;
-        for nx_i in x0..=x1 {
-            let dx = ((nx_i as isize - gx) as f64) * step;
-            let d2 = dx * dx + dy * dy;
-            if d2 > r2 {
-                continue;
-            }
-            if let Some(Some(nb)) = samples.get(ny_i * nx + nx_i).copied() {
-                let d_xy = d2.sqrt();
-                let max_dz = d_xy * tan_slope_cap + 0.08;
-                if nb.slope_deg <= slope_cap_deg && (nb.z_mm - center_z).abs() <= max_dz {
-                    let mid_gx = ((gx + (nx_i as isize)) / 2) as usize;
-                    let mid_gy = ((gy + (ny_i as isize)) / 2) as usize;
-                    let mid_ok = if let Some(Some(mid)) = samples.get(mid_gy * nx + mid_gx).copied()
-                    {
-                        (mid.z_mm - center_z).abs() <= 0.55 * d_xy * tan_slope_cap + 0.08
-                            && (nb.z_mm - mid.z_mm).abs() <= 0.55 * d_xy * tan_slope_cap + 0.08
-                    } else {
-                        false
-                    };
-                    if !mid_ok {
-                        continue;
-                    }
-                    min_z = min_z.min(nb.z_mm);
-                    max_z = max_z.max(nb.z_mm);
-                    if nb.slope_deg > 0.5 {
-                        any_sloped = true;
-                    }
-                }
-            }
-        }
-    }
-    if min_z.is_finite() && max_z.is_finite() {
-        (min_z, max_z, any_sloped)
-    } else {
-        (0.0, 0.0, false)
-    }
 }
 
 /// Extract closed CCW outer / CW hole zero-contour polygons (`phi >= 0`) via Marching Squares
@@ -4685,20 +4691,28 @@ mod tests {
 
         let plate = slice_single_mesh(&mesh, &cfg).unwrap();
 
-        let mut bands: Vec<Vec<&SlicedLayer>> = Vec::new();
+        let mut raw_groups: Vec<Vec<&SlicedLayer>> = Vec::new();
         let mut in_band = false;
         for layer in &plate.layers {
             let is_np = layer.paths.iter().any(|p| p.has_non_planar_z());
             if is_np {
                 if !in_band {
-                    bands.push(Vec::new());
+                    raw_groups.push(Vec::new());
                     in_band = true;
                 }
-                if let Some(last) = bands.last_mut() {
+                if let Some(last) = raw_groups.last_mut() {
                     last.push(layer);
                 }
             } else {
                 in_band = false;
+            }
+        }
+        // Adjacent conformal bands with no intervening non-empty planar layers still sit in
+        // `n_conf = 2`-layer chunks in print order.
+        let mut bands: Vec<Vec<&SlicedLayer>> = Vec::new();
+        for g in raw_groups {
+            for chunk in g.chunks(2) {
+                bands.push(chunk.to_vec());
             }
         }
         assert!(
@@ -4871,6 +4885,17 @@ mod tests {
                 in_band = false;
             }
         }
+        for (bi, b) in bands.iter().enumerate() {
+            let zs: Vec<f64> = b
+                .iter()
+                .flat_map(|l| l.paths.iter())
+                .filter(|p| p.has_non_planar_z())
+                .flat_map(|p| p.point_z_mm.iter().copied())
+                .collect();
+            let lo = zs.iter().copied().fold(f64::INFINITY, f64::min);
+            let hi = zs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            eprintln!("DEBUG band[{bi}]: layers={}, z=[{lo:.3}, {hi:.3}]", b.len());
+        }
         assert!(
             bands.len() >= 2,
             "expected >= 2 interleaved conformal bands on COREONE WaveCrestTile, got {}",
@@ -4927,6 +4952,58 @@ mod tests {
             interior_non_45, 0,
             "expected 0 interior turnaround/pothole contour segments on COREONE WaveCrestTile, got {interior_non_45}"
         );
+    }
+
+    #[test]
+    fn wave_crest_tile_conformal_covers_flat_blended_rounded_corners() {
+        let wave = build_sample_shape(SampleShape::WaveCrestTile).unwrap();
+        let corner_pts: [(f64, f64); 4] = [
+            (125.0 - 27.0, 125.0 - 17.0),
+            (125.0 + 27.0, 125.0 - 17.0),
+            (125.0 - 27.0, 125.0 + 17.0),
+            (125.0 + 27.0, 125.0 + 17.0),
+        ];
+
+        for (label, printer, n_conf) in [
+            ("default-cl2", None, 2u32),
+            ("COREONE-cl1", Some("COREONE"), 1u32),
+            ("COREONE-cl2", Some("COREONE"), 2u32),
+        ] {
+            let mut cfg = PrintConfig::default();
+            cfg.machine.printer_model = printer.map(str::to_string);
+            cfg.non_planar.enabled = true;
+            cfg.non_planar.conformal_layers = n_conf;
+            let plate = slice_single_mesh(&wave, &cfg).unwrap();
+
+            let mut np_regions = Vec::new();
+            for l in &plate.layers {
+                if l.paths.iter().any(|p| p.has_non_planar_z()) {
+                    np_regions.extend(l.slice_regions.iter().cloned());
+                } else if (l.z_top_mm - 6.0).abs() <= 0.12 {
+                    for p in &l.paths {
+                        assert!(
+                            matches!(
+                                p.role,
+                                ExtrusionRole::SparseInfill
+                                    | ExtrusionRole::InternalSolidInfill
+                                    | ExtrusionRole::InternalBridge
+                            ),
+                            "[{label}] planar layer at z={:.2} must have zero leftover corner walls/top surface, found {:?}",
+                            l.z_top_mm,
+                            p.role
+                        );
+                    }
+                }
+            }
+            let global_top_union = union(&np_regions).unwrap();
+            for &(cx, cy) in &corner_pts {
+                let pt = Point2::from_mm(cx, cy).unwrap();
+                assert!(
+                    global_top_union.iter().any(|ex| ex.contains_point(pt)),
+                    "[{label}] rounded corner ({cx}, {cy}) must be covered by conformal top surface"
+                );
+            }
+        }
     }
 
     fn build_wavy_ramp_mesh(x0: f64, y0: f64, w: f64, d: f64, z_span: f64) -> TriangleMesh {
