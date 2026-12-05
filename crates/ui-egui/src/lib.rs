@@ -180,6 +180,23 @@ fn json_patch_for_dot_path(path: &str, leaf: Value) -> Option<Value> {
     Some(cur)
 }
 
+fn json_value_at_dot_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut cur = root;
+    for seg in path.split('.').filter(|s| !s.is_empty()) {
+        cur = cur.as_object()?.get(seg)?;
+    }
+    if cur.is_null() { None } else { Some(cur) }
+}
+
+fn format_plate_override_leaf(val: &Value) -> String {
+    match val {
+        Value::Bool(b) => if *b { "On" } else { "Off" }.to_owned(),
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => val.to_string(),
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct GcodeLayerIndex {
     source_ptr: usize,
@@ -944,6 +961,16 @@ impl LayerCraftApp {
         }
 
         self.refresh_preset_diff_if_needed();
+        if matches!(
+            command,
+            "plates.patch_overrides"
+                | "plates.set_overrides"
+                | "plates.select"
+                | "project.load_file"
+                | "project.load_3mf_bytes"
+        ) {
+            self.sync_scope_for_active_plate_overrides();
+        }
         self.rebuild_scene();
         if sliced_just_now {
             self.refresh_printability_after_slice();
@@ -1128,6 +1155,7 @@ impl LayerCraftApp {
                     self.session.objects.len()
                 );
                 self.refresh_preset_diff_if_needed();
+                self.sync_scope_for_active_plate_overrides();
                 self.rebuild_scene();
                 if self.session.sliced.is_some() && self.view_mode == ViewMode::Preview {
                     let layers = self.scene.layer_ranges.len();
@@ -1164,6 +1192,7 @@ impl LayerCraftApp {
                 self.status_message =
                     format!("Added plate `{}`.", self.session.active_plate_name());
                 self.refresh_preset_diff_if_needed();
+                self.sync_scope_for_active_plate_overrides();
                 self.rebuild_scene();
             }
             Err(e) => {
@@ -1223,6 +1252,7 @@ impl LayerCraftApp {
                     self.session.objects.len()
                 );
                 self.refresh_preset_diff_if_needed();
+                self.sync_scope_for_active_plate_overrides();
                 self.rebuild_scene();
                 if self.session.sliced.is_some() && self.view_mode == ViewMode::Preview {
                     let layers = self.scene.layer_ranges.len();
@@ -1406,6 +1436,9 @@ impl LayerCraftApp {
                     self.layer_move_step = 0;
                     self.playback_playing = false;
                     self.refresh_preset_diff_if_needed();
+                    if !append {
+                        self.sync_scope_for_active_plate_overrides();
+                    }
                     self.frame_camera(CameraPreset::Isometric);
                     self.rebuild_scene();
                     #[cfg(target_arch = "wasm32")]
@@ -4707,6 +4740,35 @@ impl LayerCraftApp {
             .map(|e| e.preset_value.as_str())
     }
 
+    pub(crate) fn active_plate_has_overrides(&self) -> bool {
+        self.plate_overrides_state.filament_profile.is_some()
+            || self.plate_overrides_state.process_profile.is_some()
+            || self.plate_overrides_state.config_patch.is_some()
+            || !self.plate_diff_vs_project.is_empty()
+    }
+
+    pub(crate) fn plate_override_value_for(&self, path: &str) -> Option<String> {
+        if let Some(entry) = self
+            .plate_diff_vs_project
+            .entries
+            .iter()
+            .find(|e| e.path == path)
+        {
+            return Some(entry.current_value.clone());
+        }
+        self.plate_overrides_state
+            .config_patch
+            .as_ref()
+            .and_then(|root| json_value_at_dot_path(root, path))
+            .map(format_plate_override_leaf)
+    }
+
+    fn sync_scope_for_active_plate_overrides(&mut self) {
+        if self.active_plate_has_overrides() && self.settings_scope == SettingsScope::Project {
+            self.set_settings_scope(SettingsScope::ActivePlate);
+        }
+    }
+
     pub(crate) fn revert_setting(&mut self, path: &str) {
         match self.settings_scope {
             SettingsScope::Project => self.revert_setting_to_preset(path),
@@ -6023,5 +6085,58 @@ mod tests {
                 .any(|b| (b[9] - b[8]).abs() > 0.01),
             "WaveCrestTile conformal slice must produce sloped 3D GPU bead instances"
         );
+    }
+
+    #[test]
+    fn project_scope_surfaces_shadowed_plate_overrides_and_auto_switches_scope() {
+        let mut app = LayerCraftApp::new(Some(SampleShape::Cube20));
+        assert_eq!(app.settings_scope, SettingsScope::Project);
+
+        app.add_plate(Some("Gears"));
+        app.load_sample(SampleShape::Cylinder);
+        app.set_settings_scope(SettingsScope::ActivePlate);
+        app.patch_active_plate_overrides(
+            serde_json::json!({
+                "config_patch": {
+                    "process": {
+                        "sparse_infill_density": 0.25
+                    }
+                }
+            }),
+            None,
+        );
+        app.refresh_preset_diff_if_needed();
+
+        // Switching to Plate 1 (no overrides) and back to Plate 2 (has overrides) auto-selects ActivePlate.
+        app.select_plate(0);
+        app.set_settings_scope(SettingsScope::Project);
+        app.select_plate(1);
+        assert_eq!(app.settings_scope, SettingsScope::ActivePlate);
+
+        // Even when manually toggled back to Project scope, shadowed override lookup sees 0.25.
+        app.set_settings_scope(SettingsScope::Project);
+        assert_eq!(app.settings_scope, SettingsScope::Project);
+        assert_eq!(
+            app.plate_override_value_for("process.sparse_infill_density")
+                .as_deref(),
+            Some("0.25")
+        );
+        assert!(app.plate_override_value_for("process.wall_loops").is_none());
+
+        app.sidebar_tab = sidebar::SidebarTab::Strength;
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw_input, |ui| app.render_ui(ui));
+        out.textures_delta.clear();
+
+        // Simulating an MCP `plates.patch_overrides` sync while in Project scope auto-switches to ActivePlate.
+        app.sync_after_external_command("plates.patch_overrides");
+        assert_eq!(app.settings_scope, SettingsScope::ActivePlate);
     }
 }

@@ -16,8 +16,9 @@ use crate::SettingsScope;
 use crate::icons::{Icon, paint_icon};
 use crate::theme::ThemePalette;
 use crate::ui_kit::{
-    badge, card, icon_button, inspector_section, secondary_button, segmented_control, setting_row,
-    setting_row_diff_scoped, small_icon_button, toggle_switch, unit_drag, xy_row, xyz_row,
+    DiffRowAction, badge, card, icon_button, inspector_section, secondary_button,
+    segmented_control, setting_row, setting_row_diff_scoped, setting_row_diff_with_shadow,
+    small_icon_button, toggle_switch, unit_drag, xy_row, xyz_row,
 };
 
 /// Settings and Plate Outliner inspector tabs.
@@ -2587,10 +2588,35 @@ fn diff_row(
         } else if working_cfg != before_cfg {
             app.apply_plate_config_diff(&before_cfg, &working_cfg);
         }
-    } else if setting_row_diff_scoped(ui, p, label, hint.as_deref(), false, |ui| {
-        control(ui, &mut app.session.config);
-    }) {
-        app.revert_setting_to_preset(path);
+    } else {
+        let plate_shadow = app.plate_override_value_for(path);
+        let before_cfg = plate_shadow.as_ref().map(|_| app.session.config.clone());
+        match setting_row_diff_with_shadow(
+            ui,
+            p,
+            label,
+            hint.as_deref(),
+            false,
+            plate_shadow.as_deref(),
+            |ui| {
+                control(ui, &mut app.session.config);
+            },
+        ) {
+            DiffRowAction::Reset => app.revert_setting_to_preset(path),
+            DiffRowAction::SwitchToPlate => app.set_settings_scope(SettingsScope::ActivePlate),
+            DiffRowAction::None => {
+                if let Some(plate_val) = plate_shadow
+                    && before_cfg
+                        .as_ref()
+                        .is_some_and(|b| b != &app.session.config)
+                {
+                    app.status_message = format!(
+                        "Updated project `{label}`, but plate `{}` overrides it ({plate_val}). Click `Plate` to edit this plate.",
+                        app.session.active_plate_name()
+                    );
+                }
+            }
+        }
     }
 }
 

@@ -302,6 +302,14 @@ pub fn setting_row(ui: &mut Ui, p: &ThemePalette, label: &str, control: impl FnO
     });
 }
 
+/// Outcome from rendering a scope-aware settings diff row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffRowAction {
+    None,
+    Reset,
+    SwitchToPlate,
+}
+
 /// Key/control row with scope-aware modified indicator (`is_plate_override`) and inline reset button.
 pub fn setting_row_diff_scoped(
     ui: &mut Ui,
@@ -311,7 +319,22 @@ pub fn setting_row_diff_scoped(
     is_plate_override: bool,
     control: impl FnOnce(&mut Ui),
 ) -> bool {
-    let mut reset_clicked = false;
+    setting_row_diff_with_shadow(ui, p, label, hint, is_plate_override, None, control)
+        == DiffRowAction::Reset
+}
+
+/// Key/control row that also surfaces an inline clickable `Plate` pill when a Project-scope
+/// setting is shadowed by an active-plate override.
+pub fn setting_row_diff_with_shadow(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    label: &str,
+    hint: Option<&str>,
+    is_plate_override: bool,
+    plate_shadow_value: Option<&str>,
+    control: impl FnOnce(&mut Ui),
+) -> DiffRowAction {
+    let mut action = DiffRowAction::None;
     let highlight = if is_plate_override {
         p.accent
     } else {
@@ -335,6 +358,23 @@ pub fn setting_row_diff_scoped(
         } else {
             ui.label(RichText::new(label).color(p.text_secondary));
         }
+        if !is_plate_override && let Some(plate_val) = plate_shadow_value {
+            let tip = format!(
+                "Overridden on active plate ({plate_val}). Editing Project scope will not change the active plate. Click to switch to Active Plate scope."
+            );
+            let pill = ui
+                .add(
+                    egui::Button::new(RichText::new("Plate").size(10.0).color(p.accent))
+                        .fill(p.accent_muted)
+                        .stroke(Stroke::new(1.0, p.accent))
+                        .corner_radius(CornerRadius::same(4))
+                        .min_size(vec2(0.0, 16.0)),
+                )
+                .on_hover_text(tip);
+            if pill.clicked() {
+                action = DiffRowAction::SwitchToPlate;
+            }
+        }
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
             if let Some(hint) = hint {
                 let reset_tip = if is_plate_override {
@@ -350,13 +390,13 @@ pub fn setting_row_diff_scoped(
                     )
                     .on_hover_text(reset_tip);
                 if reset_resp.clicked() {
-                    reset_clicked = true;
+                    action = DiffRowAction::Reset;
                 }
             }
             control(ui);
         });
     });
-    reset_clicked
+    action
 }
 
 /// Compact 20×20 icon-only button for dense list rows.
