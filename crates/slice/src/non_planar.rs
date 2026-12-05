@@ -50,8 +50,9 @@ struct AnalyzedBand {
     trim_shell_bottom: Vec<Option<f64>>,
     /// Band sibling obstruction points `(x, y, z_eff)` for `PlanarObstructionGrid`.
     sibling_points: Vec<(f64, f64, f64)>,
-    /// Downward Minkowski clearance ceiling `Z_env^{(b)}` on the `(vx_n, vy_n)` vertex grid.
-    z_env: Vec<f64>,
+    /// Downward Minkowski clearance ceiling `Z_env^{(b)}` on the `(vx_n, vy_n)` vertex grid
+    /// (`None` if the grid vertex was outside the band evaluation window).
+    z_env: Vec<Option<f64>>,
 }
 
 struct ConformalAnalysis {
@@ -810,7 +811,7 @@ fn analyze_conformal_regions(
         .min(np.min_region_area_mm2);
     let is_multi_band = band_specs.len() > 1;
     let band_min_area = if is_multi_band {
-        (0.15 * np.min_region_area_mm2).clamp(1.0, np.min_region_area_mm2)
+        (0.04 * np.min_region_area_mm2).clamp(0.25, np.min_region_area_mm2)
     } else {
         np.min_region_area_mm2
     };
@@ -937,6 +938,7 @@ fn analyze_conformal_regions(
 
     let mut footprint_cache: Option<Vec<ExPolygon>> = None;
     let mut prior_conformal_top: Vec<Option<f64>> = vec![None; total];
+    let mut prior_pass_covered: Vec<Vec<bool>> = vec![vec![false; total]; n_conf];
     let mut global_min_region_z = f64::INFINITY;
     let mut analyzed_bands = Vec::with_capacity(band_specs.len());
     let mut all_regions = Vec::new();
@@ -949,7 +951,7 @@ fn analyze_conformal_regions(
         } else {
             ((n_conf.saturating_sub(1)) as f64) * nom_h
         };
-        let seam_overlap_z = 0.015_f64;
+        let seam_overlap_z = 0.020_f64;
         let in_band_surf_z = |z: f64| -> bool {
             let lo_ok = if band_idx == 0 || spec.is_trailing_single {
                 z >= spec.z_lo - 1e-6
@@ -1046,12 +1048,22 @@ fn analyze_conformal_regions(
                             && gy_i < (vy_n as isize) - 1
                         {
                             let idx = (gy_i as usize) * vx_n + (gx_i as usize);
-                            let skip_trimmed_planar =
-                                vertex_info.get(idx).copied().flatten().is_some_and(|info| {
+                            let skip_trimmed_planar = match vertex_info.get(idx).copied().flatten()
+                            {
+                                Some(info) => {
                                     info.qualifying
                                         && (in_band_surf_z(info.sample.z_mm)
                                             || z_eff > info.sample.z_mm - shell_thickness + 0.02)
-                                });
+                                }
+                                None => ext_info.get(idx).copied().flatten().is_some_and(|ext| {
+                                    ext.qualifying
+                                        && sampler.sample_at(px, py).is_some_and(|sp| {
+                                            sp.slope_deg <= effective_max_slope_deg
+                                                && (in_band_surf_z(sp.z_mm)
+                                                    || z_eff > sp.z_mm - shell_thickness + 0.02)
+                                        })
+                                }),
+                            };
                             if !skip_trimmed_planar {
                                 h_obs.raise_cell(gx_i as usize, gy_i as usize, z_eff);
                             }
@@ -1093,7 +1105,7 @@ fn analyze_conformal_regions(
             0.0
         };
 
-        let mut z_env = vec![f64::NEG_INFINITY; total];
+        let mut z_env: Vec<Option<f64>> = vec![None; total];
         for vy in 1..(vy_n - 1) {
             let y_mm = origin_y + (vy as f64) * step;
             for vx in 1..(vx_n - 1) {
@@ -1134,7 +1146,7 @@ fn analyze_conformal_regions(
                     }
                 }
                 if let Some(slot) = z_env.get_mut(idx) {
-                    *slot = cur_env_z;
+                    *slot = Some(cur_env_z);
                 }
             }
         }
@@ -1171,12 +1183,21 @@ fn analyze_conformal_regions(
         }
 
         let hi_slack = if is_last_band { 0.05 } else { 0.0 };
-        let compute_phi_for_pass = |d_k: f64| -> Vec<f64> {
-            let z_lo_k = if band_idx == 0 || spec.is_trailing_single {
+        let vertex_z_lo_for_pass = |pass_k: usize, d_k: f64, idx: usize| -> f64 {
+            if band_idx == 0 || spec.is_trailing_single {
                 spec.z_lo
-            } else {
+            } else if prior_pass_covered
+                .get(pass_k)
+                .and_then(|v| v.get(idx))
+                .copied()
+                .unwrap_or(false)
+            {
                 spec.z_lo + d_k - seam_overlap_z
-            };
+            } else {
+                spec.z_lo - seam_overlap_z
+            }
+        };
+        let compute_phi_for_pass = |pass_k: usize, d_k: f64| -> Vec<f64> {
             let z_hi_k = if is_last_band {
                 spec.z_hi + hi_slack
             } else {
@@ -1190,13 +1211,16 @@ fn analyze_conformal_regions(
                         continue;
                     };
                     let s = info.sample;
+                    let z_lo_k = vertex_z_lo_for_pass(pass_k, d_k, idx);
                     let z_cap_k = if is_last_band {
                         s.z_mm.min(spec.z_hi)
                     } else {
                         s.z_mm.min(z_hi_k)
                     };
                     let z_nozzle = z_cap_k - d_k;
-                    let env_z = z_env.get(idx).copied().unwrap_or(f64::NEG_INFINITY);
+                    let Some(env_z) = z_env.get(idx).copied().flatten() else {
+                        continue;
+                    };
                     let w_k = z_nozzle - (env_z + 0.03);
                     let phi_clear = w_k / 0.5;
                     let phi_slope =
@@ -1220,7 +1244,7 @@ fn analyze_conformal_regions(
             phi
         };
 
-        let keep_pass_hole = |h: &Polygon, d_k: f64| -> bool {
+        let keep_pass_hole = |h: &Polygon, pass_k: usize, d_k: f64| -> bool {
             if h.points.len() < 3 || h.area_mm2().abs() < 0.25 {
                 return false;
             }
@@ -1229,11 +1253,6 @@ fn analyze_conformal_regions(
             }
             let Some(bb) = h.aabb() else {
                 return false;
-            };
-            let z_lo_k = if band_idx == 0 || spec.is_trailing_single {
-                spec.z_lo
-            } else {
-                spec.z_lo + d_k - seam_overlap_z
             };
             let z_hi_k = if is_last_band {
                 spec.z_hi + hi_slack
@@ -1270,6 +1289,7 @@ fn analyze_conformal_regions(
                         return true;
                     };
                     let s = info.sample;
+                    let z_lo_k = vertex_z_lo_for_pass(pass_k, d_k, idx);
                     if s.slope_deg > effective_max_slope_deg
                         || s.z_mm < z_lo_k
                         || (!is_last_band && s.z_mm > z_hi_k)
@@ -1282,7 +1302,11 @@ fn analyze_conformal_regions(
                         s.z_mm.min(z_hi_k)
                     };
                     let z_nozzle = z_cap_k - d_k;
-                    let env_z = z_env.get(idx).copied().unwrap_or(f64::NEG_INFINITY);
+                    let env_z = z_env
+                        .get(idx)
+                        .copied()
+                        .flatten()
+                        .unwrap_or(f64::NEG_INFINITY);
                     let w_k = z_nozzle - (env_z + 0.03);
                     if (info.qualifying && w_k < 0.0)
                         || (!info.qualifying && env_z > z_nozzle + 0.01)
@@ -1302,6 +1326,7 @@ fn analyze_conformal_regions(
                             return true;
                         };
                         let s = info.sample;
+                        let z_lo_k = vertex_z_lo_for_pass(pass_k, d_k, idx);
                         if s.slope_deg > effective_max_slope_deg
                             || s.z_mm < z_lo_k
                             || (!is_last_band && s.z_mm > z_hi_k)
@@ -1314,7 +1339,11 @@ fn analyze_conformal_regions(
                             s.z_mm.min(z_hi_k)
                         };
                         let z_nozzle = z_cap_k - d_k;
-                        let env_z = z_env.get(idx).copied().unwrap_or(f64::NEG_INFINITY);
+                        let env_z = z_env
+                            .get(idx)
+                            .copied()
+                            .flatten()
+                            .unwrap_or(f64::NEG_INFINITY);
                         let w_k = z_nozzle - (env_z + 0.03);
                         if (info.qualifying && w_k < 0.0)
                             || (!info.qualifying && env_z > z_nozzle + 0.01)
@@ -1325,11 +1354,16 @@ fn analyze_conformal_regions(
                 }
                 let mx = 0.5 * (min_x + max_x);
                 let my = 0.5 * (min_y + max_y);
+                let mvx = (((mx - origin_x) / step).round() as isize).clamp(1, (vx_n as isize) - 2)
+                    as usize;
+                let mvy = (((my - origin_y) / step).round() as isize).clamp(1, (vy_n as isize) - 2)
+                    as usize;
+                let mid_z_lo = vertex_z_lo_for_pass(pass_k, d_k, mvy * vx_n + mvx);
                 return match sampler.sample_at(mx, my) {
                     None => true,
                     Some(s) => {
                         s.slope_deg > effective_max_slope_deg
-                            || s.z_mm < z_lo_k
+                            || s.z_mm < mid_z_lo
                             || (!is_last_band && s.z_mm > z_hi_k)
                     }
                 };
@@ -1340,6 +1374,7 @@ fn analyze_conformal_regions(
         let extract_pass_regions = |phi: &[f64],
                                     min_area: f64,
                                     nest_mask: Option<&[ExPolygon]>,
+                                    pass_k: usize,
                                     d_k: f64|
          -> Result<Vec<ExPolygon>, SliceError> {
             let loops = marching_squares_loops(phi, vx_n, vy_n, origin_x, origin_y, step)?;
@@ -1371,7 +1406,7 @@ fn analyze_conformal_regions(
                 let holes = ex
                     .holes
                     .into_iter()
-                    .filter(|h| keep_pass_hole(h, d_k))
+                    .filter(|h| keep_pass_hole(h, pass_k, d_k))
                     .map(|h| simplify(&h, simp_nm))
                     .filter(|h| h.points.len() >= 3 && h.area_mm2().abs() >= 0.25)
                     .collect();
@@ -1385,8 +1420,8 @@ fn analyze_conformal_regions(
 
         let mut pass_regions: Vec<Vec<ExPolygon>> = vec![Vec::new(); n_conf];
         let top_k = n_conf - 1;
-        let phi_top = compute_phi_for_pass(0.0);
-        let top_regions = extract_pass_regions(&phi_top, band_min_area, None, 0.0)?;
+        let phi_top = compute_phi_for_pass(top_k, 0.0);
+        let top_regions = extract_pass_regions(&phi_top, band_min_area, None, top_k, 0.0)?;
         if !is_multi_band && top_regions.is_empty() {
             continue;
         }
@@ -1396,15 +1431,15 @@ fn analyze_conformal_regions(
 
         for k in (0..top_k).rev() {
             let d_k = ((n_conf - 1 - k) as f64) * nom_h;
-            let phi_k = compute_phi_for_pass(d_k);
+            let phi_k = compute_phi_for_pass(k, d_k);
             let regs_k = if is_multi_band {
-                extract_pass_regions(&phi_k, band_min_area, None, d_k)?
+                extract_pass_regions(&phi_k, band_min_area, None, k, d_k)?
             } else {
                 let upper = pass_regions.get(k + 1).map(Vec::as_slice).unwrap_or(&[]);
                 if upper.is_empty() {
                     continue;
                 }
-                extract_pass_regions(&phi_k, lower_min_area, Some(upper), d_k)?
+                extract_pass_regions(&phi_k, lower_min_area, Some(upper), k, d_k)?
             };
             if let Some(slot) = pass_regions.get_mut(k) {
                 *slot = regs_k;
@@ -1455,6 +1490,11 @@ fn analyze_conformal_regions(
                 let mut highest_k = None;
                 for k in 0..n_conf {
                     if point_in_pass(k, pt) {
+                        if let Some(cov_k) = prior_pass_covered.get_mut(k)
+                            && let Some(flag) = cov_k.get_mut(idx)
+                        {
+                            *flag = true;
+                        }
                         if lowest_k.is_none() {
                             lowest_k = Some(k);
                         }
@@ -1489,7 +1529,11 @@ fn analyze_conformal_regions(
                     z.min(spec.z_hi + d_lo)
                 };
                 let active_thick = ((n_conf - lo_k) as f64) * nom_h;
-                let env_z = z_env.get(idx).copied().unwrap_or(f64::NEG_INFINITY);
+                let env_z = z_env
+                    .get(idx)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(f64::NEG_INFINITY);
                 let shell_bot = (z_cap_lo - active_thick).max(env_z + 0.03 - nom_h);
                 if let Some(slot) = trim_shell_bottom.get_mut(idx) {
                     *slot = Some(shell_bot);
@@ -2594,7 +2638,7 @@ fn collect_planar_obstructions(
 }
 
 impl ConformalAnalysis {
-    /// Bilinear `Z_env` estimate inside `(vx_n, vy_n)` when all 4 enclosing corners are finite.
+    /// Bilinear `Z_env` estimate inside `(vx_n, vy_n)` when all 4 enclosing corners were evaluated.
     fn local_z_env_bilinear(&self, band: &AnalyzedBand, x_mm: f64, y_mm: f64) -> Option<f64> {
         if self.vx_n < 2 || self.vy_n < 2 || !x_mm.is_finite() || !y_mm.is_finite() {
             return None;
@@ -2605,33 +2649,28 @@ impl ConformalAnalysis {
         let vy0 = (fy.floor() as isize).clamp(0, (self.vy_n - 2) as isize) as usize;
         let tx = (fx - (vx0 as f64)).clamp(0.0, 1.0);
         let ty = (fy - (vy0 as f64)).clamp(0.0, 1.0);
-        let z00 = band
-            .z_env
-            .get(vy0 * self.vx_n + vx0)
-            .copied()
-            .unwrap_or(f64::NEG_INFINITY);
+        let z00 = band.z_env.get(vy0 * self.vx_n + vx0).copied().flatten()?;
         let z10 = band
             .z_env
             .get(vy0 * self.vx_n + vx0 + 1)
             .copied()
-            .unwrap_or(f64::NEG_INFINITY);
+            .flatten()?;
         let z01 = band
             .z_env
             .get((vy0 + 1) * self.vx_n + vx0)
             .copied()
-            .unwrap_or(f64::NEG_INFINITY);
+            .flatten()?;
         let z11 = band
             .z_env
             .get((vy0 + 1) * self.vx_n + vx0 + 1)
             .copied()
-            .unwrap_or(f64::NEG_INFINITY);
+            .flatten()?;
         if z00.is_finite() && z10.is_finite() && z01.is_finite() && z11.is_finite() {
             let zx0 = z00 + tx * (z10 - z00);
             let zx1 = z01 + tx * (z11 - z01);
             Some(zx0 + ty * (zx1 - zx0))
         } else {
-            let best = z00.max(z10).max(z01).max(z11);
-            best.is_finite().then_some(best)
+            Some(z00.max(z10).max(z01).max(z11))
         }
     }
 }
@@ -2834,6 +2873,7 @@ fn generate_conformal_layers_for_band(
                             solid_w,
                             top_speed,
                             object_id,
+                            true,
                         )?);
                     }
                     Ok(())
@@ -2893,6 +2933,7 @@ fn generate_conformal_layers_for_band(
                     solid_w,
                     top_speed,
                     object_id,
+                    true,
                 )?);
             }
         } else {
@@ -2932,6 +2973,7 @@ fn generate_conformal_layers_for_band(
                         solid_w,
                         top_speed,
                         object_id,
+                        false,
                     )?);
                     for hole in &ex.holes {
                         layer_paths.extend(build_non_planar_paths(
@@ -2954,6 +2996,7 @@ fn generate_conformal_layers_for_band(
                             solid_w,
                             top_speed,
                             object_id,
+                            false,
                         )?);
                     }
                 }
@@ -2987,6 +3030,7 @@ fn generate_conformal_layers_for_band(
                             solid_w,
                             top_speed,
                             object_id,
+                            false,
                         )?);
                         for hole in &ex.holes {
                             layer_paths.extend(build_non_planar_paths(
@@ -3009,6 +3053,7 @@ fn generate_conformal_layers_for_band(
                                 solid_w,
                                 top_speed,
                                 object_id,
+                                false,
                             )?);
                         }
                     }
@@ -3058,6 +3103,7 @@ fn generate_conformal_layers_for_band(
                         solid_w,
                         top_speed,
                         object_id,
+                        false,
                     )?);
                 }
             }
@@ -3089,6 +3135,68 @@ fn generate_conformal_layers_for_band(
     Ok(out)
 }
 
+/// Compute transverse-slope Cavalieri bead width compensation so sloped conformal passes
+/// maintain continuous lateral shoulder overlap without under-extrusion.
+fn build_transverse_widths(
+    pts: &[Point2],
+    zs: &[f64],
+    hs: &[f64],
+    width_mm: f64,
+    nominal_height_mm: f64,
+    closed: bool,
+) -> Vec<f64> {
+    let n = pts.len();
+    if n < 2 || zs.len() != n || hs.len() != n || nominal_height_mm <= 1e-4 {
+        return Vec::new();
+    }
+    let mut ws = Vec::with_capacity(n);
+    let mut min_w = f64::INFINITY;
+    let mut max_w = 0.0_f64;
+    for i in 0..n {
+        let prev = if i > 0 {
+            i - 1
+        } else if closed {
+            n - 1
+        } else {
+            0
+        };
+        let next = if i + 1 < n {
+            i + 1
+        } else if closed {
+            0
+        } else {
+            n - 1
+        };
+        let (Some(&pa), Some(&pb), Some(&za), Some(&zb), Some(&hi)) = (
+            pts.get(prev),
+            pts.get(next),
+            zs.get(prev),
+            zs.get(next),
+            hs.get(i),
+        ) else {
+            return Vec::new();
+        };
+        let ds_xy = pa.distance_mm(pb);
+        let dz_abs = (zb - za).abs();
+        let cos_alpha = if ds_xy > 1e-5 {
+            ds_xy / ds_xy.hypot(dz_abs)
+        } else {
+            1.0
+        };
+        let cos_theta = (hi / nominal_height_mm).clamp(0.25, 1.0);
+        let cos_beta = (cos_theta / cos_alpha.max(1e-4)).clamp(0.82, 1.0);
+        let wi = width_mm / cos_beta;
+        min_w = min_w.min(wi);
+        max_w = max_w.max(wi);
+        ws.push(wi);
+    }
+    if max_w - min_w > 0.005 {
+        ws
+    } else {
+        Vec::new()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_non_planar_paths(
     sampler: &TopSurfaceHeightfield,
@@ -3110,6 +3218,7 @@ fn build_non_planar_paths(
     width_mm: f64,
     speed_mm_s: f64,
     object_id: Option<u64>,
+    allow_short_seam_frags: bool,
 ) -> Result<Vec<ExtrusionPath>, SliceError> {
     if points.len() < 2 || (closed && points.len() < 3) {
         return Ok(Vec::new());
@@ -3126,7 +3235,11 @@ fn build_non_planar_paths(
         .min((toolhead_env.cone_deg() - 0.25).max(0.5))
         .clamp(0.5, 89.5);
     let max_tan_slope = safe_max_slope_deg.to_radians().tan();
-    let min_frag_len_mm = (1.5 * width_mm).max(0.60);
+    let min_frag_len_mm = if allow_short_seam_frags {
+        (0.35 * width_mm).clamp(0.14, 0.22)
+    } else {
+        (1.5 * width_mm).max(0.60)
+    };
 
     let intra_band_env = if toolhead_env.is_isotropic_cone() {
         toolhead_env.clone()
@@ -3174,30 +3287,31 @@ fn build_non_planar_paths(
         )
     };
 
-    let mut valid_verts: Vec<Option<(Point2, f64, f64)>> = Vec::with_capacity(sub_pts.len());
-    let mut all_clear = true;
-    for &pt in &sub_pts {
+    let eval_vertex = |pt: Point2| -> Option<(Point2, f64, f64)> {
         let (xmm, ymm) = pt.to_mm();
-        let Some(sample) = sample_surface_with_fallback(sampler, xmm, ymm) else {
-            all_clear = false;
-            valid_verts.push(None);
-            continue;
-        };
-        if sample.z_mm > z_cap_surf_eff_mm + 0.30 {
-            all_clear = false;
-            valid_verts.push(None);
-            continue;
+        let sample = sample_surface_with_fallback(sampler, xmm, ymm)?;
+        if sample.z_mm > z_cap_surf_eff_mm + 0.30 || sample.slope_deg > safe_max_slope_deg {
+            return None;
         }
         let eff_z = sample.z_mm.min(z_cap_surf_eff_mm);
         let vz = eff_z + z_offset_mm;
         if !point_is_envelope_clear(xmm, ymm, vz) {
-            all_clear = false;
-            valid_verts.push(None);
-            continue;
+            return None;
         }
         let cos_slope = sample.normal[2].clamp(0.25, 1.0);
         let local_h = (nominal_height_mm * cos_slope).max(0.02);
-        valid_verts.push(Some((pt, vz, local_h)));
+        Some((pt, vz, local_h))
+    };
+
+    let mut valid_verts: Vec<Option<(Point2, f64, f64)>> = Vec::with_capacity(sub_pts.len());
+    let mut all_clear = true;
+    for &pt in &sub_pts {
+        if let Some(v) = eval_vertex(pt) {
+            valid_verts.push(Some(v));
+        } else {
+            all_clear = false;
+            valid_verts.push(None);
+        }
     }
 
     let segment_is_clear = |a: (Point2, f64, f64), b: (Point2, f64, f64)| -> bool {
@@ -3218,6 +3332,49 @@ fn build_non_planar_paths(
             }
         }
         true
+    };
+
+    let bisect_valid_toward_invalid = |ok_v: (Point2, f64, f64),
+                                       bad_pt: Point2,
+                                       is_leading: bool|
+     -> Option<(Point2, f64, f64)> {
+        let (ox, oy) = ok_v.0.to_mm();
+        let (bx, by) = bad_pt.to_mm();
+        if (bx - ox).hypot(by - oy) < 0.04 {
+            return None;
+        }
+        if sample_surface_with_fallback(sampler, bx, by)
+            .is_none_or(|s| s.slope_deg > safe_max_slope_deg)
+        {
+            return None;
+        }
+        let mut lo = 0.0_f64;
+        let mut hi = 1.0_f64;
+        let mut best: Option<(Point2, f64, f64)> = None;
+        for _ in 0..4 {
+            let mid = 0.5 * (lo + hi);
+            let cx = ox + mid * (bx - ox);
+            let cy = oy + mid * (by - oy);
+            let Ok(cand_pt) = Point2::from_mm(cx, cy) else {
+                hi = mid;
+                continue;
+            };
+            if sample_surface_with_fallback(sampler, cx, cy)
+                .is_some_and(|s| s.slope_deg <= safe_max_slope_deg - 0.5)
+                && let Some(cv) = eval_vertex(cand_pt)
+                && if is_leading {
+                    segment_is_clear(cv, ok_v)
+                } else {
+                    segment_is_clear(ok_v, cv)
+                }
+            {
+                best = Some(cv);
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        best.filter(|cv| cv.0.distance_mm(ok_v.0) >= 0.05)
     };
 
     if all_clear {
@@ -3251,10 +3408,12 @@ fn build_non_planar_paths(
             if total_len < min_frag_len_mm {
                 return Ok(Vec::new());
             }
+            let point_widths_mm =
+                build_transverse_widths(&pts, &zs, &hs, width_mm, nominal_height_mm, closed);
             return Ok(vec![ExtrusionPath {
                 role: ExtrusionRole::TopSurface,
                 width_mm,
-                point_widths_mm: Vec::new(),
+                point_widths_mm,
                 height_mm: nominal_height_mm,
                 speed_mm_s,
                 flow_ratio: 1.0,
@@ -3272,9 +3431,16 @@ fn build_non_planar_paths(
     // Split around any obstructed vertices or segments so we never emit a colliding move.
     let mut runs: Vec<Vec<(Point2, f64, f64)>> = Vec::new();
     let mut cur: Vec<(Point2, f64, f64)> = Vec::new();
-    for entry in valid_verts {
-        if let Some(v) = entry {
-            if let Some(&prev) = cur.last()
+    for i in 0..sub_pts.len() {
+        if let Some(v) = valid_verts.get(i).copied().flatten() {
+            if cur.is_empty()
+                && i > 0
+                && valid_verts.get(i - 1).copied().flatten().is_none()
+                && let Some(&bad_prev) = sub_pts.get(i - 1)
+                && let Some(lead_v) = bisect_valid_toward_invalid(v, bad_prev, true)
+            {
+                cur.push(lead_v);
+            } else if let Some(&prev) = cur.last()
                 && !segment_is_clear(prev, v)
             {
                 if cur.len() >= 2 {
@@ -3284,10 +3450,17 @@ fn build_non_planar_paths(
                 }
             }
             cur.push(v);
-        } else if cur.len() >= 2 {
-            runs.push(std::mem::take(&mut cur));
         } else {
-            cur.clear();
+            if let (Some(&last_ok), Some(&bad_pt)) = (cur.last(), sub_pts.get(i))
+                && let Some(trail_v) = bisect_valid_toward_invalid(last_ok, bad_pt, false)
+            {
+                cur.push(trail_v);
+            }
+            if cur.len() >= 2 {
+                runs.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
         }
     }
     if cur.len() >= 2 {
@@ -3322,10 +3495,12 @@ fn build_non_planar_paths(
         if polyline_length_mm(&pts, false) < min_frag_len_mm {
             continue;
         }
+        let point_widths_mm =
+            build_transverse_widths(&pts, &zs, &hs, width_mm, nominal_height_mm, false);
         out.push(ExtrusionPath {
             role: ExtrusionRole::TopSurface,
             width_mm,
-            point_widths_mm: Vec::new(),
+            point_widths_mm,
             height_mm: nominal_height_mm,
             speed_mm_s,
             flow_ratio: 1.0,
@@ -4607,6 +4782,271 @@ mod tests {
         assert_eq!(
             interior_non_45, 0,
             "expected 0 interior turnaround/pothole contour segments on COREONE WaveCrestTile, got {interior_non_45}"
+        );
+    }
+
+    #[test]
+    fn multi_band_wavy_ramp_has_zero_seam_pinholes_and_full_lower_pass_backing() {
+        use layercraft_geom::{Point3, Triangle, TriangleMesh};
+
+        // 50 x 25 mm wavy sloped ramp (Z = 0.55..3.04 mm, max slope ~25 deg) similar to Kobra_3.
+        let nx = 100usize;
+        let ny = 50usize;
+        let x0 = 100.0_f64;
+        let y0 = 112.5_f64;
+        let w = 50.0_f64;
+        let d = 25.0_f64;
+        let height_at = |x: f64, y: f64| -> f64 {
+            let edge_t = ((x - x0) / w).clamp(0.0, 1.0);
+            let sym_x = (2.0 * (edge_t - 0.5)).abs();
+            let base = 0.55 + 2.15 * (1.0 - sym_x.powi(2));
+            let wave = 0.34
+                * (std::f64::consts::TAU * (x - x0) / 16.0).cos()
+                * (std::f64::consts::PI * (y - y0) / d).sin();
+            (base + wave).clamp(0.52, 3.04)
+        };
+
+        let mut tris = Vec::new();
+        let p = |ix: usize, iy: usize, z: f64| -> Point3 {
+            Point3::new(
+                x0 + (ix as f64) / (nx as f64) * w,
+                y0 + (iy as f64) / (ny as f64) * d,
+                z,
+            )
+        };
+        for iy in 0..ny {
+            for ix in 0..nx {
+                let t00 = p(
+                    ix,
+                    iy,
+                    height_at(
+                        x0 + (ix as f64) / (nx as f64) * w,
+                        y0 + (iy as f64) / (ny as f64) * d,
+                    ),
+                );
+                let t10 = p(
+                    ix + 1,
+                    iy,
+                    height_at(
+                        x0 + ((ix + 1) as f64) / (nx as f64) * w,
+                        y0 + (iy as f64) / (ny as f64) * d,
+                    ),
+                );
+                let t11 = p(
+                    ix + 1,
+                    iy + 1,
+                    height_at(
+                        x0 + ((ix + 1) as f64) / (nx as f64) * w,
+                        y0 + ((iy + 1) as f64) / (ny as f64) * d,
+                    ),
+                );
+                let t01 = p(
+                    ix,
+                    iy + 1,
+                    height_at(
+                        x0 + (ix as f64) / (nx as f64) * w,
+                        y0 + ((iy + 1) as f64) / (ny as f64) * d,
+                    ),
+                );
+                tris.push(Triangle::new(t00, t10, t11));
+                tris.push(Triangle::new(t00, t11, t01));
+
+                let b00 = p(ix, iy, 0.0);
+                let b10 = p(ix + 1, iy, 0.0);
+                let b11 = p(ix + 1, iy + 1, 0.0);
+                let b01 = p(ix, iy + 1, 0.0);
+                tris.push(Triangle::new(b00, b11, b10));
+                tris.push(Triangle::new(b00, b01, b11));
+            }
+        }
+        for ix in 0..nx {
+            let tf0 = p(ix, 0, height_at(x0 + (ix as f64) / (nx as f64) * w, y0));
+            let tf1 = p(
+                ix + 1,
+                0,
+                height_at(x0 + ((ix + 1) as f64) / (nx as f64) * w, y0),
+            );
+            tris.push(Triangle::new(p(ix, 0, 0.0), p(ix + 1, 0, 0.0), tf1));
+            tris.push(Triangle::new(p(ix, 0, 0.0), tf1, tf0));
+
+            let tb0 = p(
+                ix,
+                ny,
+                height_at(x0 + (ix as f64) / (nx as f64) * w, y0 + d),
+            );
+            let tb1 = p(
+                ix + 1,
+                ny,
+                height_at(x0 + ((ix + 1) as f64) / (nx as f64) * w, y0 + d),
+            );
+            tris.push(Triangle::new(p(ix, ny, 0.0), tb1, p(ix + 1, ny, 0.0)));
+            tris.push(Triangle::new(p(ix, ny, 0.0), tb0, tb1));
+        }
+        for iy in 0..ny {
+            let tl0 = p(0, iy, height_at(x0, y0 + (iy as f64) / (ny as f64) * d));
+            let tl1 = p(
+                0,
+                iy + 1,
+                height_at(x0, y0 + ((iy + 1) as f64) / (ny as f64) * d),
+            );
+            tris.push(Triangle::new(p(0, iy, 0.0), tl1, p(0, iy + 1, 0.0)));
+            tris.push(Triangle::new(p(0, iy, 0.0), tl0, tl1));
+
+            let tr0 = p(
+                nx,
+                iy,
+                height_at(x0 + w, y0 + (iy as f64) / (ny as f64) * d),
+            );
+            let tr1 = p(
+                nx,
+                iy + 1,
+                height_at(x0 + w, y0 + ((iy + 1) as f64) / (ny as f64) * d),
+            );
+            tris.push(Triangle::new(p(nx, iy, 0.0), p(nx, iy + 1, 0.0), tr1));
+            tris.push(Triangle::new(p(nx, iy, 0.0), tr1, tr0));
+        }
+
+        let mesh = TriangleMesh::new(tris).unwrap();
+        let mut cfg = PrintConfig::default();
+        cfg.machine.printer_model = Some("COREONE".to_string());
+        cfg.non_planar.enabled = true;
+        let plate = slice_single_mesh(&mesh, &cfg).unwrap();
+
+        let mut top_layers: Vec<&SlicedLayer> = Vec::new();
+        let mut lower_layers: Vec<&SlicedLayer> = Vec::new();
+        for l in &plate.layers {
+            if !l.paths.iter().any(|p| p.has_non_planar_z()) {
+                continue;
+            }
+            let mut len_45 = 0.0_f64;
+            let mut len_135 = 0.0_f64;
+            for path in l.paths.iter().filter(|p| p.has_non_planar_z()) {
+                let n = path.points.len();
+                let edges = if path.closed { n } else { n.saturating_sub(1) };
+                for i in 0..edges {
+                    let (ax, ay) = path.points[i].to_mm();
+                    let (bx, by) = path.points[(i + 1) % n].to_mm();
+                    let d = (bx - ax).hypot(by - ay);
+                    if d <= 1e-6 {
+                        continue;
+                    }
+                    let ang = (by - ay).atan2(bx - ax).to_degrees().rem_euclid(180.0);
+                    if (ang - 45.0).abs() <= 15.0 {
+                        len_45 += d;
+                    } else if (ang - 135.0).abs() <= 15.0 {
+                        len_135 += d;
+                    }
+                }
+            }
+            if len_45 >= len_135 {
+                top_layers.push(l);
+            } else {
+                lower_layers.push(l);
+            }
+        }
+        assert!(
+            top_layers.len() >= 2 && lower_layers.len() >= 2,
+            "expected multi-band top and lower conformal layers on wavy COREONE ramp, got top={}, lower={}",
+            top_layers.len(),
+            lower_layers.len()
+        );
+
+        let rasterize =
+            |layers: &[&SlicedLayer], cs: f64, bead_r: f64| -> (usize, usize, Vec<bool>) {
+                let gx_n = ((w / cs).floor() as usize).max(1);
+                let gy_n = ((d / cs).floor() as usize).max(1);
+                let mut grid = vec![false; gx_n * gy_n];
+                let r2 = bead_r * bead_r;
+                for l in layers {
+                    for path in l.paths.iter().filter(|p| p.has_non_planar_z()) {
+                        let n = path.points.len();
+                        let edges = if path.closed { n } else { n.saturating_sub(1) };
+                        for i in 0..edges {
+                            let (ax, ay) = path.points[i].to_mm();
+                            let (bx, by) = path.points[(i + 1) % n].to_mm();
+                            let dist = (bx - ax).hypot(by - ay);
+                            let steps = ((dist / (0.5 * cs)).ceil() as usize).max(1);
+                            for s in 0..=steps {
+                                let t = (s as f64) / (steps as f64);
+                                let px = ax + t * (bx - ax);
+                                let py = ay + t * (by - ay);
+                                let ix0 = (((px - bead_r - x0) / cs).floor() as isize)
+                                    .clamp(0, (gx_n - 1) as isize)
+                                    as usize;
+                                let ix1 = (((px + bead_r - x0) / cs).ceil() as isize)
+                                    .clamp(0, (gx_n - 1) as isize)
+                                    as usize;
+                                let iy0 = (((py - bead_r - y0) / cs).floor() as isize)
+                                    .clamp(0, (gy_n - 1) as isize)
+                                    as usize;
+                                let iy1 = (((py + bead_r - y0) / cs).ceil() as isize)
+                                    .clamp(0, (gy_n - 1) as isize)
+                                    as usize;
+                                for iy in iy0..=iy1 {
+                                    let cy = y0 + ((iy as f64) + 0.5) * cs;
+                                    for ix in ix0..=ix1 {
+                                        let cx = x0 + ((ix as f64) + 0.5) * cs;
+                                        if (cx - px).powi(2) + (cy - py).powi(2) <= r2 {
+                                            grid[iy * gx_n + ix] = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                (gx_n, gy_n, grid)
+            };
+
+        let (gx_n, gy_n, top_cov) = rasterize(&top_layers, 0.15, 0.22);
+        let mut uncovered_pinholes = 0usize;
+        for iy in 0..gy_n {
+            let cy = y0 + ((iy as f64) + 0.5) * 0.15;
+            if cy < y0 + 0.8 || cy > y0 + d - 0.8 {
+                continue;
+            }
+            for ix in 0..gx_n {
+                let cx = x0 + ((ix as f64) + 0.5) * 0.15;
+                if cx < x0 + 0.8 || cx > x0 + w - 0.8 {
+                    continue;
+                }
+                if !top_cov[iy * gx_n + ix] {
+                    uncovered_pinholes += 1;
+                }
+            }
+        }
+        assert_eq!(
+            uncovered_pinholes, 0,
+            "expected 0 uncovered interior cells on multi-band wavy ramp, got {uncovered_pinholes}"
+        );
+
+        let (lx_n, ly_n, k1_cov) = rasterize(&top_layers, 0.50, 0.30);
+        let (_, _, k0_cov) = rasterize(&lower_layers, 0.50, 0.30);
+        let mut k1_count = 0usize;
+        let mut both_count = 0usize;
+        for iy in 0..ly_n {
+            let cy = y0 + ((iy as f64) + 0.5) * 0.50;
+            if cy < y0 + 0.6 || cy > y0 + d - 0.6 {
+                continue;
+            }
+            for ix in 0..lx_n {
+                let cx = x0 + ((ix as f64) + 0.5) * 0.50;
+                if cx < x0 + 0.6 || cx > x0 + w - 0.6 {
+                    continue;
+                }
+                if k1_cov[iy * lx_n + ix] {
+                    k1_count += 1;
+                    if k0_cov[iy * lx_n + ix] {
+                        both_count += 1;
+                    }
+                }
+            }
+        }
+        let backing_ratio = (both_count as f64) / (k1_count.max(1) as f64);
+        assert!(
+            backing_ratio >= 0.98,
+            "expected >= 98% lower-pass k=0 backing under top pass k=1, got {:.2}% ({both_count}/{k1_count})",
+            backing_ratio * 100.0
         );
     }
 }

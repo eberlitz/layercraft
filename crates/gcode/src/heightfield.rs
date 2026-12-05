@@ -246,7 +246,7 @@ impl PrintedHeightfield {
         };
         let steps = ((len_xy / step_mm).max(len_z / 0.5).ceil() as usize).clamp(1, 2048);
         let local_skip_r = if !is_travel && env.tip_radius_mm() > 0.0 {
-            (env.tip_radius_mm() + 0.5 * self.cell_size).max(0.45)
+            (env.tip_radius_mm() + std::f64::consts::FRAC_1_SQRT_2 * self.cell_size).max(0.45)
         } else {
             (0.5 * env.tip_radius_mm()).max(0.35)
         };
