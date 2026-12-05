@@ -1,5 +1,7 @@
 //! Coarse 2D max-printed-Z heightfield for collision-safe travel planning and nozzle-cone checks.
 
+use layercraft_geom::ToolheadEnvelope;
+
 /// One cell in the coarse 2D deposited-Z heightfield, storing the highest deposited sample.
 #[derive(Debug, Clone, Copy)]
 struct HeightCell {
@@ -26,6 +28,7 @@ pub(crate) struct PrintedHeightfield {
     ny: usize,
     cells: Vec<HeightCell>,
     global_max_z: f64,
+    max_deposited_z: f64,
 }
 
 impl PrintedHeightfield {
@@ -56,7 +59,14 @@ impl PrintedHeightfield {
             ny,
             cells: vec![HeightCell::EMPTY; nx * ny],
             global_max_z: f64::NEG_INFINITY,
+            max_deposited_z: 0.0,
         }
+    }
+
+    /// Maximum deposited Z recorded in this heightfield (`0.0` when empty).
+    #[inline]
+    pub fn max_deposited_z(&self) -> f64 {
+        self.max_deposited_z
     }
 
     fn cell_coords(&self, x: f64, y: f64) -> Option<(usize, usize)> {
@@ -106,6 +116,9 @@ impl PrintedHeightfield {
             *cell = HeightCell { max_z: z, x, y };
         }
         self.global_max_z = self.global_max_z.max(z);
+        if z > 0.0 {
+            self.max_deposited_z = self.max_deposited_z.max(z);
+        }
     }
 
     /// Record an extruded 3D segment `(x0, y0, z0) -> (x1, y1, z1)` into the heightfield.
@@ -128,45 +141,173 @@ impl PrintedHeightfield {
         }
     }
 
-    /// Return the maximum deposited Z found within `pad_mm` of any point along `pts`, if any.
-    pub(crate) fn max_z_along_polyline(&self, pts: &[(f64, f64)], pad_mm: f64) -> Option<f64> {
-        if !self.global_max_z.is_finite() || pts.len() < 2 {
+    /// Compute the minimum safe travel Z (`req_z`) along XY polyline `pts` against `env`, if any
+    /// deposited cell imposes a positive Z clearance requirement (`cell_z - clearance_dz > 0`).
+    pub fn required_travel_z_along_polyline(
+        &self,
+        pts: &[(f64, f64)],
+        env: &ToolheadEnvelope,
+    ) -> Option<f64> {
+        if pts.is_empty() || self.max_deposited_z <= 0.0 {
             return None;
         }
-        let pad = pad_mm.max(0.0);
-        let mut best = f64::NEG_INFINITY;
+        let reach = env.max_xy_reach_mm(self.max_deposited_z);
+        let sample_step = (0.5 * self.cell_size).max(0.4);
+        let mut best_req_z = 0.0_f64;
+
+        let mut check_point = |nx: f64, ny: f64| {
+            if !nx.is_finite() || !ny.is_finite() {
+                return;
+            }
+            let Some((gx0, gx1, gy0, gy1)) =
+                self.cell_range(nx - reach, nx + reach, ny - reach, ny + reach)
+            else {
+                return;
+            };
+            for gy in gy0..=gy1 {
+                let cell_y0 = self.min_y + (gy as f64) * self.cell_size - ny;
+                let cell_y1 = cell_y0 + self.cell_size;
+                for gx in gx0..=gx1 {
+                    let Some(cell) = self.cells.get(gy * self.nx + gx) else {
+                        continue;
+                    };
+                    if !cell.max_z.is_finite() || cell.max_z <= 0.0 || cell.max_z <= best_req_z {
+                        continue;
+                    }
+                    let cell_x0 = self.min_x + (gx as f64) * self.cell_size - nx;
+                    let cell_x1 = cell_x0 + self.cell_size;
+                    let clearance_dz = env.min_dz_over_box(cell_x0, cell_x1, cell_y0, cell_y1);
+                    let req_z = cell.max_z - clearance_dz;
+                    if req_z > best_req_z {
+                        best_req_z = req_z;
+                    }
+                }
+            }
+        };
+
+        if let Some(&first) = pts.first() {
+            check_point(first.0, first.1);
+        }
         for pair in pts.windows(2) {
             let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) else {
                 continue;
             };
+            if !a.0.is_finite() || !a.1.is_finite() || !b.0.is_finite() || !b.1.is_finite() {
+                continue;
+            }
             let len = (b.0 - a.0).hypot(b.1 - a.1);
-            let steps = ((len / (0.5 * self.cell_size)).ceil() as usize).clamp(1, 512);
-            for i in 0..=steps {
+            let steps = ((len / sample_step).ceil() as usize).clamp(1, 4096);
+            for i in 1..=steps {
                 let t = (i as f64) / (steps as f64);
-                let x = a.0 + t * (b.0 - a.0);
-                let y = a.1 + t * (b.1 - a.1);
-                let Some((gx0, gx1, gy0, gy1)) =
-                    self.cell_range(x - pad, x + pad, y - pad, y + pad)
-                else {
-                    continue;
-                };
-                for gy in gy0..=gy1 {
-                    for gx in gx0..=gx1 {
-                        if let Some(cell) = self.cells.get(gy * self.nx + gx)
-                            && cell.max_z > best
-                        {
-                            best = cell.max_z;
+                let nx = a.0 + t * (b.0 - a.0);
+                let ny = a.1 + t * (b.1 - a.1);
+                check_point(nx, ny);
+            }
+        }
+
+        (best_req_z > 0.0).then_some(best_req_z)
+    }
+
+    /// Check whether moving the nozzle tip along `p0 -> p1` intersects any previously deposited
+    /// cell inside the 2.5D toolhead clearance envelope `env` (with vertical tolerance `margin_mm`).
+    pub fn segment_hits_envelope(
+        &self,
+        p0: (f64, f64, f64),
+        p1: (f64, f64, f64),
+        env: &ToolheadEnvelope,
+        margin_mm: f64,
+        is_travel: bool,
+    ) -> bool {
+        if !p0.0.is_finite()
+            || !p0.1.is_finite()
+            || !p0.2.is_finite()
+            || !p1.0.is_finite()
+            || !p1.1.is_finite()
+            || !p1.2.is_finite()
+        {
+            return true;
+        }
+        let safe_margin = if margin_mm.is_finite() {
+            margin_mm.max(0.0)
+        } else {
+            0.0
+        };
+        let min_seg_z = p0.2.min(p1.2);
+        if !self.global_max_z.is_finite() || self.max_deposited_z <= min_seg_z + safe_margin {
+            return false;
+        }
+
+        let len_xy = (p1.0 - p0.0).hypot(p1.1 - p0.1);
+        let len_z = (p1.2 - p0.2).abs();
+        let step_mm = if !is_travel && env.is_isotropic_cone() {
+            0.25
+        } else {
+            0.5
+        };
+        let steps = ((len_xy / step_mm).max(len_z / 0.5).ceil() as usize).clamp(1, 2048);
+        let local_skip_r = (0.5 * env.tip_radius_mm()).max(0.35);
+
+        for i in 0..=steps {
+            let t = (i as f64) / (steps as f64);
+            let nx = p0.0 + t * (p1.0 - p0.0);
+            let ny = p0.1 + t * (p1.1 - p0.1);
+            let nz = p0.2 + t * (p1.2 - p0.2);
+            if self.max_deposited_z - nz <= safe_margin {
+                continue;
+            }
+            let reach = env.max_xy_reach_mm((self.max_deposited_z - nz.min(p1.2)).max(0.0));
+            let Some((gx0, gx1, gy0, gy1)) =
+                self.cell_range(nx - reach, nx + reach, ny - reach, ny + reach)
+            else {
+                continue;
+            };
+            for gy in gy0..=gy1 {
+                for gx in gx0..=gx1 {
+                    let Some(cell) = self.cells.get(gy * self.nx + gx) else {
+                        continue;
+                    };
+                    if !cell.max_z.is_finite() || cell.max_z <= nz + safe_margin {
+                        continue;
+                    }
+                    if is_travel {
+                        let d0 = (cell.x - p0.0).hypot(cell.y - p0.1);
+                        if d0 <= 0.75 && cell.max_z <= p0.2 + 0.25 {
+                            continue;
+                        }
+                        let d1 = (cell.x - p1.0).hypot(cell.y - p1.1);
+                        if d1 <= 0.75 && cell.max_z <= p1.2 + 0.25 {
+                            continue;
+                        }
+                        let clearance_dz = env.min_dz_at(cell.x - nx, cell.y - ny);
+                        if cell.max_z - nz > clearance_dz + safe_margin {
+                            return true;
+                        }
+                    } else {
+                        let dx = cell.x - nx;
+                        let dy = cell.y - ny;
+                        let d_xy = dx.hypot(dy);
+                        if d_xy <= local_skip_r && cell.max_z <= nz + 0.05 {
+                            continue;
+                        }
+                        let clearance_dz = env.min_dz_at(dx, dy);
+                        let eff_margin = if env.is_isotropic_cone() {
+                            safe_margin.max(1e-4)
+                        } else {
+                            safe_margin
+                        };
+                        if cell.max_z - nz > clearance_dz + eff_margin {
+                            return true;
                         }
                     }
                 }
             }
         }
-        best.is_finite().then_some(best)
+        false
     }
 
     /// Check whether moving the nozzle tip along `(x0, y0, z0) -> (x1, y1, z1)` intersects any
     /// previously deposited cell inside the truncated nozzle clearance cone.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub(crate) fn segment_hits_cone(
         &self,
         x0: f64,
@@ -178,70 +319,7 @@ impl PrintedHeightfield {
         clearance_deg: f64,
         tip_clearance_mm: f64,
     ) -> bool {
-        const EPS: f64 = 0.025;
-        let min_seg_z = z0.min(z1);
-        if !self.global_max_z.is_finite() || self.global_max_z <= min_seg_z + EPS {
-            return false;
-        }
-        if !x0.is_finite()
-            || !y0.is_finite()
-            || !z0.is_finite()
-            || !x1.is_finite()
-            || !y1.is_finite()
-            || !z1.is_finite()
-        {
-            return true;
-        }
-        let clamped_deg = clearance_deg.clamp(0.5, 89.5);
-        let tip_clear = tip_clearance_mm.max(0.0);
-        let tan_tip = clamped_deg.to_radians().tan();
-        let tan_shroud = (clamped_deg * 0.5).clamp(0.5, 89.5).to_radians().tan();
-
-        let len_xy = (x1 - x0).hypot(y1 - y0);
-        let steps = ((len_xy / 0.25).ceil() as usize).clamp(1, 256);
-        for i in 0..=steps {
-            let t = (i as f64) / (steps as f64);
-            let nx = x0 + t * (x1 - x0);
-            let ny = y0 + t * (y1 - y0);
-            let nz = z0 + t * (z1 - z0);
-            let max_dz = self.global_max_z - nz;
-            if max_dz <= EPS {
-                continue;
-            }
-            let max_r = cone_radius_at_dz(max_dz, tip_clear, tan_tip, tan_shroud);
-            let Some((gx0, gx1, gy0, gy1)) =
-                self.cell_range(nx - max_r, nx + max_r, ny - max_r, ny + max_r)
-            else {
-                continue;
-            };
-            for gy in gy0..=gy1 {
-                for gx in gx0..=gx1 {
-                    let Some(cell) = self.cells.get(gy * self.nx + gx) else {
-                        continue;
-                    };
-                    if cell.max_z <= nz + EPS {
-                        continue;
-                    }
-                    let dz = cell.max_z - nz;
-                    let r_cone = cone_radius_at_dz(dz, tip_clear, tan_tip, tan_shroud);
-                    let d_xy = (cell.x - nx).hypot(cell.y - ny);
-                    if d_xy < r_cone - 1e-4 {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-}
-
-#[inline]
-fn cone_radius_at_dz(dz: f64, tip_clear: f64, tan_tip: f64, tan_shroud: f64) -> f64 {
-    if dz <= 0.0 {
-        0.0
-    } else if dz <= tip_clear {
-        dz / tan_tip
-    } else {
-        tip_clear / tan_tip + (dz - tip_clear) / tan_shroud
+        let env = ToolheadEnvelope::from_cone(clearance_deg, tip_clearance_mm);
+        self.segment_hits_envelope((x0, y0, z0), (x1, y1, z1), &env, 0.025, false)
     }
 }

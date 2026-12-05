@@ -10,7 +10,9 @@ use layercraft_engine::{
     command_registry, decode_bgcode, encode_bgcode, execute, is_bgcode, probe_printer,
     slice_with_config, upload_to_printer,
 };
-use layercraft_gcode::{BgcodeOptions, compare_layer_iou, emit_gcode, evaluate_gcode};
+use layercraft_gcode::{
+    BgcodeOptions, compare_layer_iou, emit_gcode, evaluate_gcode, evaluate_gcode_with_envelope,
+};
 use layercraft_io::{
     ThreeMfBuildItem, ThreeMfExportDocument, ThreeMfResourceMesh, read_mesh_file,
     write_3mf_document_bytes, write_stl_binary,
@@ -245,12 +247,20 @@ enum Cmd {
     /// Evaluate physical invariants on a G-code file.
     Eval {
         gcode: PathBuf,
-        #[arg(long, default_value_t = 1.75)]
-        filament_diameter: f64,
-        #[arg(long, default_value_t = 250.0)]
-        bed_width: f64,
-        #[arg(long, default_value_t = 250.0)]
-        bed_depth: f64,
+        #[arg(long)]
+        filament_diameter: Option<f64>,
+        #[arg(long)]
+        bed_width: Option<f64>,
+        #[arg(long)]
+        bed_depth: Option<f64>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        profile_dir: Vec<PathBuf>,
+        #[arg(long)]
+        profile_file: Vec<PathBuf>,
+        #[arg(long)]
+        machine: Option<String>,
     },
     /// Compare physical metrics and per-layer 2D raster IoU between two G-code files.
     Compare {
@@ -856,7 +866,34 @@ fn run(cli: Cli) -> Result<(), String> {
             filament_diameter,
             bed_width,
             bed_depth,
+            config,
+            profile_dir,
+            profile_file,
+            machine,
         } => {
+            let mut cfg = if let Some(cfg_path) = &config {
+                let txt = std::fs::read_to_string(cfg_path)
+                    .map_err(|e| format!("{}: {e}", cfg_path.display()))?;
+                serde_json::from_str::<PrintConfig>(&txt)
+                    .map_err(|e| format!("{}: {e}", cfg_path.display()))?
+            } else {
+                PrintConfig::default()
+            };
+            if !profile_dir.is_empty() || !profile_file.is_empty() || machine.is_some() {
+                let (lib, file_summaries) = load_cli_profile_library(&profile_dir, &profile_file)?;
+                let m_sel =
+                    machine.or_else(|| auto_select_single(&file_summaries, ProfileKind::Machine));
+                if let Some(m_name) = m_sel.as_deref() {
+                    let res = lib
+                        .build_print_config(&cfg, Some(m_name), None, None)
+                        .map_err(|e| e.to_string())?;
+                    cfg = res.config;
+                }
+            }
+            let d = filament_diameter.unwrap_or(cfg.filament.diameter_mm);
+            let w = bed_width.unwrap_or(cfg.machine.bed_width_mm);
+            let depth = bed_depth.unwrap_or(cfg.machine.bed_depth_mm);
+            let env = cfg.effective_toolhead_envelope();
             let bytes = std::fs::read(&gcode).map_err(|e| format!("{}: {e}", gcode.display()))?;
             let txt = if is_bgcode(&bytes) {
                 decode_bgcode(&bytes)
@@ -865,8 +902,8 @@ fn run(cli: Cli) -> Result<(), String> {
             } else {
                 String::from_utf8(bytes).map_err(|e| format!("{}: {e}", gcode.display()))?
             };
-            let (report, _) = evaluate_gcode(&txt, filament_diameter, bed_width, bed_depth)
-                .map_err(|e| e.to_string())?;
+            let (report, _) =
+                evaluate_gcode_with_envelope(&txt, d, w, depth, &env).map_err(|e| e.to_string())?;
             let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
             println!("{json}");
             Ok(())
@@ -923,11 +960,12 @@ fn run(cli: Cli) -> Result<(), String> {
                             plate.as_deref(),
                             false,
                         )?;
-                        let (rep, _) = evaluate_gcode(
+                        let (rep, _) = evaluate_gcode_with_envelope(
                             &gcode_out.gcode,
                             effective_cfg.filament.diameter_mm,
                             effective_cfg.machine.bed_width_mm,
                             effective_cfg.machine.bed_depth_mm,
+                            &effective_cfg.effective_toolhead_envelope(),
                         )
                         .map_err(|e| e.to_string())?;
                         if !rep.safety.is_clean() {

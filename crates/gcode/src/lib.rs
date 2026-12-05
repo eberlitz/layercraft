@@ -11,7 +11,7 @@ use heightfield::PrintedHeightfield;
 use layercraft_config::{
     GcodeFlavor, PrintConfig, PrintSequence, SeamPosition, ThumbnailFormat, ZEventAction, ZHopType,
 };
-use layercraft_geom::{ExPolygon, Point2};
+use layercraft_geom::{ExPolygon, Point2, ToolheadEnvelope};
 pub use layercraft_slice::{
     DEFAULT_EXTRUSION_ACCEL_MM_S2, DEFAULT_JUNCTION_DEVIATION_MM, DEFAULT_Z_ACCEL_MM_S2,
     ExtrusionPath, ExtrusionRole, SlicedLayer, SlicedObjectInfo, SlicedPlate, bead_area_mm2,
@@ -417,6 +417,8 @@ pub fn emit_gcode(plate: &SlicedPlate, config: &PrintConfig) -> Result<GcodeOutp
     let mut transitioned_from_first_layer = false;
     let mut prev_layer_seams: Vec<(f64, f64)> = Vec::new();
     let mut last_path_trail: Vec<(f64, f64, f64)> = Vec::new();
+    let toolhead_env = config.effective_toolhead_envelope();
+    let travel_env = toolhead_env.padded(0.25);
     let mut heightfield = PrintedHeightfield::new(
         config.machine.bed_width_mm,
         config.machine.bed_depth_mm,
@@ -584,7 +586,9 @@ pub fn emit_gcode(plate: &SlicedPlate, config: &PrintConfig) -> Result<GcodeOutp
             true
         } else if retracted && config.machine.z_hop_mm > 0.0 {
             let hop_z = layer.z_top_mm + config.machine.z_hop_mm;
-            if is_non_planar_layer && hop_z <= cur_z + 1e-4 {
+            if (is_non_planar_layer || heightfield.max_deposited_z() > layer.z_top_mm + 0.02)
+                && hop_z <= cur_z + 1e-4
+            {
                 false
             } else {
                 writeln!(out, "G0 Z{hop_z:.3} F{zhop_f:.0}")
@@ -597,7 +601,9 @@ pub fn emit_gcode(plate: &SlicedPlate, config: &PrintConfig) -> Result<GcodeOutp
                 cur_z = hop_z;
                 true
             }
-        } else if is_non_planar_layer && layer.z_top_mm <= cur_z + 1e-4 {
+        } else if (is_non_planar_layer || heightfield.max_deposited_z() > layer_entry_z + 0.02)
+            && layer_entry_z <= cur_z + 1e-4
+        {
             false
         } else {
             writeln!(out, "G0 Z{layer_entry_z:.3} F{zhop_f:.0}")
@@ -688,6 +694,7 @@ pub fn emit_gcode(plate: &SlicedPlate, config: &PrintConfig) -> Result<GcodeOutp
             is_non_planar_layer,
             combing: combing.as_ref(),
             heightfield: &mut heightfield,
+            travel_env: &travel_env,
             travel_f,
             retract_len,
             retract_f,
@@ -1613,6 +1620,7 @@ struct LayerEmitState<'a> {
     is_non_planar_layer: bool,
     combing: Option<&'a CombingLayer>,
     heightfield: &'a mut PrintedHeightfield,
+    travel_env: &'a ToolheadEnvelope,
     travel_f: f64,
     retract_len: f64,
     retract_f: f64,
@@ -1839,6 +1847,7 @@ fn emit_single_layer_path(
         None
     };
 
+    let max_dep_z = st.heightfield.max_deposited_z();
     if travel_dist > 1e-4 {
         let mut travel_pts = Vec::with_capacity(combing_waypoints.as_ref().map_or(0, Vec::len) + 2);
         travel_pts.push((*st.cur_x, *st.cur_y));
@@ -1849,39 +1858,81 @@ fn emit_single_layer_path(
         }
         travel_pts.push((sx, sy));
 
-        let max_obs_z = st.heightfield.max_z_along_polyline(&travel_pts, 0.35);
         let z_min_end = (*st.cur_z).min(landing_z);
-        let heightfield_obstructed = max_obs_z.is_some_and(|mz| mz > z_min_end + 0.02);
+        let z_hop = config.machine.z_hop_mm.max(0.0);
+        let hop_extra = if *st.retracted && !*st.z_hopped {
+            z_hop
+        } else {
+            0.0
+        };
+        let req_z_opt = if max_dep_z > z_min_end + 0.02 {
+            st.heightfield
+                .required_travel_z_along_polyline(&travel_pts, st.travel_env)
+        } else {
+            None
+        };
+        let req_safe_z = req_z_opt
+            .map(|rz| rz + TRAVEL_HEIGHTFIELD_CLEARANCE_MM + hop_extra)
+            .unwrap_or(0.0);
+        let higher_geometry_exists = max_dep_z > *st.cur_z + 0.02 || req_safe_z > *st.cur_z + 1e-4;
 
-        if st.is_non_planar_layer || heightfield_obstructed {
-            let peak_z = max_obs_z.unwrap_or(z_min_end).max(*st.cur_z).max(landing_z);
-            let hop_extra = if *st.retracted {
-                config.machine.z_hop_mm.max(0.0)
-            } else {
-                0.0
-            };
-            let safe_travel_z = round3(
-                (peak_z + TRAVEL_HEIGHTFIELD_CLEARANCE_MM + hop_extra)
+        if higher_geometry_exists {
+            let hop_z = round3(
+                (*st.cur_z + hop_extra)
+                    .max(req_safe_z)
                     .min(config.machine.bed_height_mm),
             );
-            if safe_travel_z > *st.cur_z + 1e-4 {
-                writeln!(st.out, "G0 Z{safe_travel_z:.3} F{:.0}", st.zhop_f)
+            if hop_z > *st.cur_z + 1e-4 {
+                writeln!(st.out, "G0 Z{hop_z:.3} F{:.0}", st.zhop_f)
                     .map_err(|_| GcodeError::FormatError)?;
                 *st.total_time_s += estimate_trapezoid_move_time_s(
-                    safe_travel_z - *st.cur_z,
+                    hop_z - *st.cur_z,
                     config.machine.z_hop_speed_mm_s,
                     DEFAULT_Z_ACCEL_MM_S2,
                 );
-                *st.cur_z = safe_travel_z;
+                *st.cur_z = hop_z;
                 *st.z_hopped = true;
             }
-        } else if *st.retracted && config.machine.z_hop_mm > 0.0 && !*st.z_hopped {
+        } else if st.is_non_planar_layer {
+            let hop_z = round3(
+                ((*st.cur_z).max(landing_z) + TRAVEL_HEIGHTFIELD_CLEARANCE_MM + hop_extra)
+                    .min(config.machine.bed_height_mm),
+            );
+            if hop_z > *st.cur_z + 1e-4 {
+                writeln!(st.out, "G0 Z{hop_z:.3} F{:.0}", st.zhop_f)
+                    .map_err(|_| GcodeError::FormatError)?;
+                *st.total_time_s += estimate_trapezoid_move_time_s(
+                    hop_z - *st.cur_z,
+                    config.machine.z_hop_speed_mm_s,
+                    DEFAULT_Z_ACCEL_MM_S2,
+                );
+                *st.cur_z = hop_z;
+                *st.z_hopped = true;
+            }
+        } else if *st.retracted && z_hop > 0.0 && !*st.z_hopped {
             emit_z_hop_lift(st, sx, sy, combing_waypoints.as_deref())?;
             travel_dist = (sx - *st.cur_x).hypot(sy - *st.cur_y);
         }
     } else if *st.retracted && config.machine.z_hop_mm > 0.0 && !*st.z_hopped {
-        emit_z_hop_lift(st, sx, sy, combing_waypoints.as_deref())?;
-        travel_dist = (sx - *st.cur_x).hypot(sy - *st.cur_y);
+        if st.is_non_planar_layer || max_dep_z > *st.cur_z + 0.02 {
+            let hop_z = round3(
+                (*st.cur_z + config.machine.z_hop_mm.max(0.0)).min(config.machine.bed_height_mm),
+            );
+            if hop_z > *st.cur_z + 1e-4 {
+                writeln!(st.out, "G0 Z{hop_z:.3} F{:.0}", st.zhop_f)
+                    .map_err(|_| GcodeError::FormatError)?;
+                *st.total_time_s += estimate_trapezoid_move_time_s(
+                    hop_z - *st.cur_z,
+                    config.machine.z_hop_speed_mm_s,
+                    DEFAULT_Z_ACCEL_MM_S2,
+                );
+                *st.cur_z = hop_z;
+                *st.z_hopped = true;
+            }
+        } else {
+            emit_z_hop_lift(st, sx, sy, combing_waypoints.as_deref())?;
+            travel_dist = (sx - *st.cur_x).hypot(sy - *st.cur_y);
+        }
     }
 
     if travel_dist > 1e-4 {
@@ -3365,6 +3416,8 @@ pub struct GcodeReport {
     pub max_non_planar_slope_deg: f64,
     #[serde(default)]
     pub nozzle_cone_collisions: usize,
+    #[serde(default)]
+    pub travel_toolhead_collisions: usize,
 }
 
 fn default_wall_variation_ratio() -> f64 {
@@ -3532,13 +3585,16 @@ pub fn evaluate_gcode(
     bed_width_mm: f64,
     bed_depth_mm: f64,
 ) -> Result<(GcodeReport, Vec<GcodeExtrusionSegment>), GcodeError> {
-    evaluate_gcode_with_cone_params(
+    let env = ToolheadEnvelope::from_cone(
+        DEFAULT_EVAL_NOZZLE_CLEARANCE_DEG,
+        DEFAULT_EVAL_NOZZLE_TIP_CLEARANCE_MM,
+    );
+    evaluate_gcode_with_envelope(
         gcode,
         filament_diameter_mm,
         bed_width_mm,
         bed_depth_mm,
-        DEFAULT_EVAL_NOZZLE_CLEARANCE_DEG,
-        DEFAULT_EVAL_NOZZLE_TIP_CLEARANCE_MM,
+        &env,
     )
 }
 
@@ -3552,14 +3608,33 @@ pub fn evaluate_gcode_with_cone_params(
     nozzle_clearance_deg: f64,
     nozzle_tip_clearance_mm: f64,
 ) -> Result<(GcodeReport, Vec<GcodeExtrusionSegment>), GcodeError> {
-    if !filament_diameter_mm.is_finite() || filament_diameter_mm <= 0.0 {
-        return Err(GcodeError::InvalidParameter("filament_diameter_mm"));
-    }
     if !nozzle_clearance_deg.is_finite() || nozzle_clearance_deg <= 0.0 {
         return Err(GcodeError::InvalidParameter("nozzle_clearance_deg"));
     }
     if !nozzle_tip_clearance_mm.is_finite() || nozzle_tip_clearance_mm < 0.0 {
         return Err(GcodeError::InvalidParameter("nozzle_tip_clearance_mm"));
+    }
+    let env = ToolheadEnvelope::from_cone(nozzle_clearance_deg, nozzle_tip_clearance_mm);
+    evaluate_gcode_with_envelope(
+        gcode,
+        filament_diameter_mm,
+        bed_width_mm,
+        bed_depth_mm,
+        &env,
+    )
+}
+
+/// Evaluate physical invariants from any Marlin/Klipper G-code file using a 2.5D [`ToolheadEnvelope`]
+/// for both non-planar extrusion and travel/Z-hop collision checking.
+pub fn evaluate_gcode_with_envelope(
+    gcode: &str,
+    filament_diameter_mm: f64,
+    bed_width_mm: f64,
+    bed_depth_mm: f64,
+    env: &ToolheadEnvelope,
+) -> Result<(GcodeReport, Vec<GcodeExtrusionSegment>), GcodeError> {
+    if !filament_diameter_mm.is_finite() || filament_diameter_mm <= 0.0 {
+        return Err(GcodeError::InvalidParameter("filament_diameter_mm"));
     }
     let fil_area = filament_area_mm2(filament_diameter_mm);
 
@@ -3576,6 +3651,7 @@ pub fn evaluate_gcode_with_cone_params(
     let mut in_scarf = false;
     let mut in_combing = false;
     let mut in_non_planar_layer = false;
+    let mut in_end_gcode = false;
     let mut pending_thumb: Option<PendingThumbnail> = None;
     let mut layer_change_count = 0usize;
     let mut retraction_debt_mm = 0.0;
@@ -3614,6 +3690,7 @@ pub fn evaluate_gcode_with_cone_params(
     let mut non_planar_extrusion_segments = 0usize;
     let mut max_non_planar_slope_deg = 0.0f64;
     let mut nozzle_cone_collisions = 0usize;
+    let mut travel_toolhead_collisions = 0usize;
 
     let mut min_ex_x = f64::INFINITY;
     let mut min_ex_y = f64::INFINITY;
@@ -3785,6 +3862,22 @@ pub fn evaluate_gcode_with_cone_params(
                 }
                 pending_z_event_marker = false;
             }
+            "M84" | "M18" => {
+                if has_extrusion {
+                    in_end_gcode = true;
+                }
+            }
+            "M104" | "M109" => {
+                if has_extrusion
+                    && tokens.any(|tok| {
+                        tok.strip_prefix('S')
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .is_some_and(|t| t <= 0.0)
+                    })
+                {
+                    in_end_gcode = true;
+                }
+            }
             "G92" => {
                 for tok in tokens {
                     let Some(first) = tok.chars().next() else {
@@ -3903,15 +3996,12 @@ pub fn evaluate_gcode_with_cone_params(
                                 max_non_planar_slope_deg = max_non_planar_slope_deg.max(slope_deg);
                             }
                             if has_xy
-                                && heightfield.segment_hits_cone(
-                                    cur_x,
-                                    cur_y,
-                                    cur_z,
-                                    tx,
-                                    ty,
-                                    tz,
-                                    nozzle_clearance_deg,
-                                    nozzle_tip_clearance_mm,
+                                && heightfield.segment_hits_envelope(
+                                    (cur_x, cur_y, cur_z),
+                                    (tx, ty, tz),
+                                    env,
+                                    0.025,
+                                    false,
                                 )
                             {
                                 nozzle_cone_collisions += 1;
@@ -3995,10 +4085,35 @@ pub fn evaluate_gcode_with_cone_params(
                             });
                         }
                     }
-                } else if xy_dist > 1e-5 {
-                    total_travel_mm += xy_dist;
-                    if in_combing && !is_custom {
-                        combed_travel_moves_count += 1;
+                } else if xy_dist > 1e-5 || (next_z.is_some() && (tz - cur_z).abs() > 1e-4) {
+                    if xy_dist > 1e-5 {
+                        total_travel_mm += xy_dist;
+                        if in_combing && !is_custom {
+                            combed_travel_moves_count += 1;
+                        }
+                    }
+                    if !is_custom && !in_end_gcode && has_extrusion && has_xy {
+                        let seg_min_z = cur_z.min(tz);
+                        let xy_in_bed = cur_x >= -1.0
+                            && cur_x <= bed_width_mm + 1.0
+                            && cur_y >= -1.0
+                            && cur_y <= bed_depth_mm + 1.0
+                            && tx >= -1.0
+                            && tx <= bed_width_mm + 1.0
+                            && ty >= -1.0
+                            && ty <= bed_depth_mm + 1.0;
+                        if xy_in_bed
+                            && heightfield.max_deposited_z() > seg_min_z + 0.25
+                            && heightfield.segment_hits_envelope(
+                                (cur_x, cur_y, cur_z),
+                                (tx, ty, tz),
+                                env,
+                                0.05,
+                                true,
+                            )
+                        {
+                            travel_toolhead_collisions += 1;
+                        }
                     }
                 }
 
@@ -4258,6 +4373,7 @@ pub fn evaluate_gcode_with_cone_params(
         non_planar_extrusion_segments,
         max_non_planar_slope_deg,
         nozzle_cone_collisions,
+        travel_toolhead_collisions,
     };
 
     Ok((report, segments))
@@ -7317,5 +7433,207 @@ G1 X51.000 Y60.000 Z4.500 E2.00000 F1800
                 "expected lowered {expected_cmd} before normal {layer_z_cmd} on layer"
             );
         }
+    }
+
+    #[test]
+    fn evaluate_gcode_with_envelope_catches_core_one_fan_horn_and_sock_travel_collisions() {
+        // Deposit a 6.0 mm tall ridge at X=65, Y=40..60.
+        // Then travel at Z=3.0 along X=50, Y=40..60 (15.0 mm to the -X side of the ridge, placing
+        // the ridge directly under the CORE One+ +X fan horn [12.0, 22.0] x [-8.0, 6.0] at dz=1.5).
+        // With legacy 20 deg cone (min_dz(15,0) ~= 3.93 > 3.0) it passes, but CORE One+ catches it.
+        let horn_colliding_gcode = "\
+;LAYER_CHANGE
+;Z:6.000
+;HEIGHT:0.200
+;TYPE:Outer wall
+G0 X65.000 Y40.000 Z6.000 F9000
+G1 X65.000 Y60.000 E1.00000 F1800
+;LAYER_CHANGE
+;Z:3.000
+;HEIGHT:0.200
+;TYPE:Top surface
+G0 X50.000 Y30.000 Z3.000 F9000
+G1 X50.000 Y35.000 E1.50000 F1800
+G0 X50.000 Y65.000 F9000
+G1 X50.000 Y70.000 E2.00000 F1800
+M104 S0
+G0 X65.000 Y50.000 Z3.000 F9000
+M84
+";
+        let core_one = ToolheadEnvelope::prusa_core_one_nextruder();
+        let (rep_core, _) =
+            evaluate_gcode_with_envelope(horn_colliding_gcode, 1.75, 250.0, 250.0, &core_one)
+                .unwrap();
+        assert!(
+            rep_core.travel_toolhead_collisions > 0,
+            "expected CORE One+ +X fan horn travel collision, got 0"
+        );
+
+        let (rep_cone, _) = evaluate_gcode(horn_colliding_gcode, 1.75, 250.0, 250.0).unwrap();
+        assert_eq!(
+            rep_cone.travel_toolhead_collisions, 0,
+            "isotropic 20deg cone misses 15mm side horn collision"
+        );
+
+        // Silicone heater sock collision: ridge at (50, 56, Z=5.0) while traveling at (50, 64, Z=2.0)
+        // places ridge at dy = -8.0 (inside -Y sock [-10.3, 5.4] at dz=2.0 -> 2.0 + 2.0 = 4.0 < 5.0).
+        let sock_colliding_gcode = "\
+;LAYER_CHANGE
+;Z:5.000
+;HEIGHT:0.200
+;TYPE:Outer wall
+G0 X50.000 Y56.000 Z5.000 F9000
+G1 X55.000 Y56.000 E1.00000 F1800
+;LAYER_CHANGE
+;Z:2.000
+;HEIGHT:0.200
+;TYPE:Top surface
+G0 X40.000 Y64.000 Z2.000 F9000
+G1 X42.000 Y64.000 E1.20000 F1800
+G0 X60.000 Y64.000 F9000
+G1 X62.000 Y64.000 E1.40000 F1800
+";
+        let (rep_sock, _) =
+            evaluate_gcode_with_envelope(sock_colliding_gcode, 1.75, 250.0, 250.0, &core_one)
+                .unwrap();
+        assert!(
+            rep_sock.travel_toolhead_collisions > 0,
+            "expected CORE One+ silicone sock travel collision, got 0"
+        );
+
+        // End-park move after M104 S0 / M84 must not trigger a false positive.
+        let end_park_only = "\
+;LAYER_CHANGE
+;Z:6.000
+;HEIGHT:0.200
+;TYPE:Outer wall
+G0 X65.000 Y40.000 Z6.000 F9000
+G1 X65.000 Y60.000 E1.00000 F1800
+M104 S0
+G0 X65.000 Y50.000 Z1.000 F9000
+M84
+";
+        let (rep_end, _) =
+            evaluate_gcode_with_envelope(end_park_only, 1.75, 250.0, 250.0, &core_one).unwrap();
+        assert_eq!(rep_end.travel_toolhead_collisions, 0);
+    }
+
+    #[test]
+    fn emit_gcode_with_slope_zhop_and_core_one_lifts_vertically_with_zero_travel_collisions() {
+        let mut cfg = PrintConfig::default();
+        cfg.machine.printer_model = Some("COREONE".to_owned());
+        cfg.machine.start_gcode = None;
+        cfg.machine.end_gcode = None;
+        cfg.machine.retraction_length_mm = 0.8;
+        cfg.machine.z_hop_mm = 0.4;
+        cfg.machine.z_hop_type = ZHopType::Slope;
+        cfg.machine.wipe_on_retract = false;
+
+        // Layer 0 deposits a 6.0 mm wall at X=65, Y=40..60.
+        // Layer 1 has two non-planar beads at Z=3.0..3.2 on either side in Y along X=50,
+        // so the travel passes 15 mm left of the 6.0 mm wall (under the +X fan horn at dz=1.5).
+        let plate = SlicedPlate {
+            layers: vec![
+                SlicedLayer {
+                    index: 0,
+                    z_top_mm: 6.0,
+                    height_mm: 0.2,
+                    slice_regions: Vec::new(),
+                    paths: vec![ExtrusionPath {
+                        role: ExtrusionRole::OuterWall,
+                        width_mm: 0.45,
+                        point_widths_mm: Vec::new(),
+                        height_mm: 0.2,
+                        speed_mm_s: 40.0,
+                        flow_ratio: 1.0,
+                        points: vec![
+                            Point2::from_mm(65.0, 40.0).unwrap(),
+                            Point2::from_mm(65.0, 60.0).unwrap(),
+                        ],
+                        closed: false,
+                        object_id: None,
+                        fan_percent: None,
+                        point_z_mm: Vec::new(),
+                        point_heights_mm: Vec::new(),
+                        z_top_mm_override: None,
+                    }],
+                    fan_percent: 0,
+                    estimated_time_s: 1.0,
+                    object_id: None,
+                },
+                SlicedLayer {
+                    index: 1,
+                    z_top_mm: 3.5,
+                    height_mm: 0.2,
+                    slice_regions: Vec::new(),
+                    paths: vec![
+                        ExtrusionPath {
+                            role: ExtrusionRole::TopSurface,
+                            width_mm: 0.45,
+                            point_widths_mm: Vec::new(),
+                            height_mm: 0.2,
+                            speed_mm_s: 40.0,
+                            flow_ratio: 1.0,
+                            points: vec![
+                                Point2::from_mm(50.0, 28.0).unwrap(),
+                                Point2::from_mm(50.0, 32.0).unwrap(),
+                            ],
+                            closed: false,
+                            object_id: None,
+                            fan_percent: None,
+                            point_z_mm: vec![3.0, 3.2],
+                            point_heights_mm: vec![0.2, 0.2],
+                            z_top_mm_override: None,
+                        },
+                        ExtrusionPath {
+                            role: ExtrusionRole::TopSurface,
+                            width_mm: 0.45,
+                            point_widths_mm: Vec::new(),
+                            height_mm: 0.2,
+                            speed_mm_s: 40.0,
+                            flow_ratio: 1.0,
+                            points: vec![
+                                Point2::from_mm(50.0, 70.0).unwrap(),
+                                Point2::from_mm(50.0, 74.0).unwrap(),
+                            ],
+                            closed: false,
+                            object_id: None,
+                            fan_percent: None,
+                            point_z_mm: vec![3.0, 3.2],
+                            point_heights_mm: vec![0.2, 0.2],
+                            z_top_mm_override: None,
+                        },
+                    ],
+                    fan_percent: 0,
+                    estimated_time_s: 1.0,
+                    object_id: None,
+                },
+            ],
+            objects: Vec::new(),
+            print_sequence: PrintSequence::ByLayer,
+        };
+
+        let out = emit_gcode(&plate, &cfg).unwrap();
+        let np_part = out.gcode.split(";NONPLANAR_LAYER").nth(1).unwrap();
+        // Verify ZHopType::Slope did NOT emit a diagonal G0 X.. Y.. Z.. ramp over the obstacle.
+        assert!(
+            !np_part
+                .lines()
+                .any(|l| l.starts_with("G0 X") && l.contains(" Y") && l.contains(" Z")),
+            "expected purely vertical Z-hop before XY travel when higher geometry exists:\n{np_part}"
+        );
+
+        let env = cfg.effective_toolhead_envelope();
+        let (rep, _) = evaluate_gcode_with_envelope(
+            &out.gcode,
+            cfg.filament.diameter_mm,
+            cfg.machine.bed_width_mm,
+            cfg.machine.bed_depth_mm,
+            &env,
+        )
+        .unwrap();
+        assert!(rep.safety.is_clean(), "safety={:?}", rep.safety);
+        assert_eq!(rep.nozzle_cone_collisions, 0);
+        assert_eq!(rep.travel_toolhead_collisions, 0);
     }
 }

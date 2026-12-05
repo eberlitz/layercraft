@@ -18,7 +18,7 @@ use layercraft_config::{
 pub use layercraft_gcode::{BgcodeCompression, decode_bgcode, encode_bgcode, is_bgcode};
 use layercraft_gcode::{
     BgcodeError, BgcodeOptions, GcodeError, GcodeOutput, GcodeReport, PrintStatistics,
-    RasterComparison, compare_layer_iou, emit_gcode, evaluate_gcode,
+    RasterComparison, compare_layer_iou, emit_gcode, evaluate_gcode_with_envelope,
 };
 use layercraft_geom::{Aabb3, GeomError, TriangleMesh};
 use layercraft_io::{
@@ -3900,11 +3900,12 @@ fn build_side_metrics(
 > {
     let plate = slice_with_config(session, cfg)?;
     let out = emit_gcode(&plate, cfg)?;
-    let (report, segs) = evaluate_gcode(
+    let (report, segs) = evaluate_gcode_with_envelope(
         &out.gcode,
         cfg.filament.diameter_mm,
         cfg.machine.bed_width_mm,
         cfg.machine.bed_depth_mm,
+        &cfg.effective_toolhead_envelope(),
     )?;
     let metrics = SliceSideMetrics {
         layer_count: out.stats.layer_count,
@@ -4579,7 +4580,13 @@ fn execute_inner(session: &mut Session, name: &str, params: Value) -> Result<Val
                 .unwrap_or(eff_cfg.filament.diameter_mm);
             let w = p.bed_width_mm.unwrap_or(eff_cfg.machine.bed_width_mm);
             let depth = p.bed_depth_mm.unwrap_or(eff_cfg.machine.bed_depth_mm);
-            let (report, _) = evaluate_gcode(&p.gcode, d, w, depth)?;
+            let (report, _) = evaluate_gcode_with_envelope(
+                &p.gcode,
+                d,
+                w,
+                depth,
+                &eff_cfg.effective_toolhead_envelope(),
+            )?;
             Ok(serde_json::to_value(report)?)
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -4633,11 +4640,12 @@ fn execute_inner(session: &mut Session, name: &str, params: Value) -> Result<Val
                 } else {
                     gcode_out.gcode.clone()
                 };
-                let (rep, _) = evaluate_gcode(
+                let (rep, _) = evaluate_gcode_with_envelope(
                     &eval_text,
                     eff_cfg.filament.diameter_mm,
                     eff_cfg.machine.bed_width_mm,
                     eff_cfg.machine.bed_depth_mm,
+                    &eff_cfg.effective_toolhead_envelope(),
                 )?;
                 Some(rep)
             } else {
@@ -4785,11 +4793,12 @@ fn execute_inner(session: &mut Session, name: &str, params: Value) -> Result<Val
                 } else {
                     gcode_out.gcode.clone()
                 };
-                let (rep, _) = evaluate_gcode(
+                let (rep, _) = evaluate_gcode_with_envelope(
                     &eval_text,
                     eff_cfg.filament.diameter_mm,
                     eff_cfg.machine.bed_width_mm,
                     eff_cfg.machine.bed_depth_mm,
+                    &eff_cfg.effective_toolhead_envelope(),
                 )?;
                 if p.require_clean_safety && !rep.safety.is_clean() {
                     return Err(EngineError::SafetyCheckFailed(format!(
@@ -5071,6 +5080,7 @@ fn execute_inner(session: &mut Session, name: &str, params: Value) -> Result<Val
 #[cfg(test)]
 mod tests {
     use super::*;
+    use layercraft_gcode::evaluate_gcode;
     use layercraft_geom::{Point3, Triangle};
     use layercraft_io::write_stl_binary;
 
