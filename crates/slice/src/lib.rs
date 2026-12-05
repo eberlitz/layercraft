@@ -244,6 +244,9 @@ pub struct ExtrusionPath {
     pub point_z_mm: Vec<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub point_heights_mm: Vec<f64>,
+    /// Optional per-path top-Z override (mm) when printing fractional Z support contact layers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z_top_mm_override: Option<f64>,
 }
 
 impl ExtrusionPath {
@@ -310,13 +313,20 @@ impl ExtrusionPath {
         !self.point_z_mm.is_empty() && self.point_z_mm.len() == self.points.len()
     }
 
-    /// Z coordinate (mm) at vertex `idx`, falling back to `layer_z_mm` for planar paths.
+    /// Effective top Z coordinate (mm) for planar or fractional-Z override paths.
+    #[inline]
+    pub fn effective_z_top_mm(&self, layer_z_mm: f64) -> f64 {
+        self.z_top_mm_override.unwrap_or(layer_z_mm)
+    }
+
+    /// Z coordinate (mm) at vertex `idx`, falling back to [`Self::effective_z_top_mm`].
     #[inline]
     pub fn vertex_z_mm(&self, idx: usize, layer_z_mm: f64) -> f64 {
+        let base_z = self.effective_z_top_mm(layer_z_mm);
         if self.has_non_planar_z() {
-            self.point_z_mm.get(idx).copied().unwrap_or(layer_z_mm)
+            self.point_z_mm.get(idx).copied().unwrap_or(base_z)
         } else {
-            layer_z_mm
+            base_z
         }
     }
 
@@ -2736,6 +2746,7 @@ fn flush_split_wall_segment(
             fan_percent: None,
             point_z_mm: Vec::new(),
             point_heights_mm: Vec::new(),
+            z_top_mm_override: None,
         });
     } else {
         active_pts.clear();
@@ -3323,6 +3334,7 @@ fn split_open_path_at_dist(
                     fan_percent: path.fan_percent,
                     point_z_mm: Vec::new(),
                     point_heights_mm: Vec::new(),
+                    z_top_mm_override: None,
                 }
             };
             let left = make_sub(left_pts, left_ws);
@@ -3722,40 +3734,66 @@ pub(crate) fn bed_clamp_expolygon(config: &PrintConfig) -> Result<ExPolygon, Sli
     Ok(ExPolygon::new(outer, Vec::new()))
 }
 
-pub(crate) fn find_support_contact_layer(
+pub(crate) const SUPPORT_INTERFACE_FLOW_RATIO: f64 = 0.92;
+const MIN_FRACTIONAL_SUPPORT_HEIGHT_MM: f64 = 0.08;
+const SUPPORT_PLANAR_SNAP_EPS_MM: f64 = 0.005;
+
+/// Resolve `(target_layer_idx, z_top_mm_override, effective_height_mm)` for an overhang at
+/// `overhang_idx` with requested top Z gap `gap_mm`.
+pub(crate) fn resolve_support_contact_layer(
     raw_layers: &[RawSliceLayer],
     overhang_idx: usize,
     gap_mm: f64,
-) -> Option<usize> {
+) -> Option<(usize, Option<f64>, f64)> {
     if overhang_idx == 0 {
         return None;
     }
     let ovh_layer = raw_layers.get(overhang_idx)?;
     let z_ovh_bot = ovh_layer.plane.z_top_mm - ovh_layer.plane.height_mm;
     if gap_mm <= 1e-6 {
-        return Some(overhang_idx - 1);
+        let prev_idx = overhang_idx - 1;
+        let h = raw_layers.get(prev_idx)?.plane.height_mm;
+        return Some((prev_idx, None, h));
     }
 
-    let mut best_diff = (z_ovh_bot - gap_mm).abs();
-    let mut best_gap = z_ovh_bot;
-    let mut best_idx: Option<usize> = None;
+    let z_target = z_ovh_bot - gap_mm;
+    if z_target <= 1e-6 {
+        return None;
+    }
 
-    for j in (0..overhang_idx).rev() {
+    for j in 0..overhang_idx {
         let Some(cand) = raw_layers.get(j) else {
             continue;
         };
-        let gap = (z_ovh_bot - cand.plane.z_top_mm).max(0.0);
-        let diff = (gap - gap_mm).abs();
-        if diff + 1e-9 < best_diff || ((diff - best_diff).abs() <= 1e-9 && gap > best_gap) {
-            best_diff = diff;
-            best_gap = gap;
-            best_idx = Some(j);
-        }
-        if gap > gap_mm && diff > best_diff + 1e-6 {
-            break;
+        let z_prev_top = cand.plane.z_top_mm - cand.plane.height_mm;
+        if z_target > z_prev_top - 1e-9 && z_target <= cand.plane.z_top_mm + 1e-9 {
+            if (cand.plane.z_top_mm - z_target).abs() <= SUPPORT_PLANAR_SNAP_EPS_MM {
+                return Some((j, None, cand.plane.height_mm));
+            }
+            let eff_h = z_target - z_prev_top;
+            if eff_h >= MIN_FRACTIONAL_SUPPORT_HEIGHT_MM - 1e-9 {
+                return Some((j, Some(z_target), eff_h));
+            }
+            if j > 0
+                && let Some(below) = raw_layers.get(j - 1)
+            {
+                return Some((j - 1, None, below.plane.height_mm));
+            }
+            return Some((0, None, cand.plane.height_mm));
         }
     }
-    best_idx
+
+    let last_idx = overhang_idx - 1;
+    let last_h = raw_layers.get(last_idx)?.plane.height_mm;
+    Some((last_idx, None, last_h))
+}
+
+pub(crate) fn find_support_contact_layer(
+    raw_layers: &[RawSliceLayer],
+    overhang_idx: usize,
+    gap_mm: f64,
+) -> Option<usize> {
+    resolve_support_contact_layer(raw_layers, overhang_idx, gap_mm).map(|(idx, _, _)| idx)
 }
 
 pub(crate) fn bottom_gap_exclusion_range(
@@ -3773,17 +3811,20 @@ pub(crate) fn bottom_gap_exclusion_range(
     start..idx
 }
 
-pub(crate) fn detect_contact_overhangs(
+pub(crate) type ContactOverhangsResult = (Vec<Vec<ExPolygon>>, Vec<Option<(f64, f64)>>);
+
+pub(crate) fn detect_contact_overhangs_with_overrides(
     raw_layers: &[RawSliceLayer],
     bed_slice: &[ExPolygon],
     config: &PrintConfig,
     blocker_masks: &[Vec<ExPolygon>],
     enforcer_masks: &[Vec<ExPolygon>],
-) -> Result<Vec<Vec<ExPolygon>>, SliceError> {
+) -> Result<ContactOverhangsResult, SliceError> {
     let n = raw_layers.len();
     let s = &config.process.support;
     let join = JoinType::Miter { limit: 2.0 };
     let mut contact_overhangs: Vec<Vec<ExPolygon>> = vec![Vec::new(); n];
+    let mut contact_z_overrides: Vec<Option<(f64, f64)>> = vec![None; n];
 
     for idx in 1..n {
         let Some(here_layer) = raw_layers.get(idx) else {
@@ -3844,7 +3885,9 @@ pub(crate) fn detect_contact_overhangs(
             ovh = intersection(&expanded, bed_slice)?;
         }
 
-        if let Some(target_idx) = find_support_contact_layer(raw_layers, idx, s.top_z_distance_mm) {
+        if let Some((target_idx, z_ov, eff_h)) =
+            resolve_support_contact_layer(raw_layers, idx, s.top_z_distance_mm)
+        {
             let blocker_target = blocker_masks
                 .get(target_idx)
                 .map(Vec::as_slice)
@@ -3856,6 +3899,14 @@ pub(crate) fn detect_contact_overhangs(
                 && let Some(slot) = contact_overhangs.get_mut(target_idx)
             {
                 slot.extend(ovh);
+                if let Some(z_target) = z_ov
+                    && let Some(z_slot) = contact_z_overrides.get_mut(target_idx)
+                {
+                    *z_slot = Some(match *z_slot {
+                        Some((prev_z, prev_h)) if prev_z <= z_target => (prev_z, prev_h),
+                        _ => (z_target, eff_h),
+                    });
+                }
             }
         }
     }
@@ -3866,7 +3917,7 @@ pub(crate) fn detect_contact_overhangs(
         }
     }
 
-    Ok(contact_overhangs)
+    Ok((contact_overhangs, contact_z_overrides))
 }
 
 fn generate_support_paths(
@@ -3896,8 +3947,13 @@ fn generate_support_paths(
     let bed_slice = std::slice::from_ref(&bed_box);
 
     // Pass 1: Overhang detection & top Z contact mapping.
-    let contact_overhangs =
-        detect_contact_overhangs(raw_layers, bed_slice, config, blocker_masks, enforcer_masks)?;
+    let (contact_overhangs, contact_z_overrides) = detect_contact_overhangs_with_overrides(
+        raw_layers,
+        bed_slice,
+        config,
+        blocker_masks,
+        enforcer_masks,
+    )?;
 
     // Pass 2: Top-down column projection with XY & bottom-Z model clearance.
     let mut support_volume: Vec<Vec<ExPolygon>> = vec![Vec::new(); n];
@@ -4071,14 +4127,19 @@ fn generate_support_paths(
         }
 
         if !interface_here.is_empty() {
-            let dense_floor = stadium_spacing_mm(s.line_width_mm, h);
+            let (iface_h, iface_z_override) = match contact_z_overrides.get(idx).copied().flatten()
+            {
+                Some((z_ov, eff_h)) => (eff_h, Some(z_ov)),
+                None => (h, None),
+            };
+            let dense_floor = stadium_spacing_mm(s.line_width_mm, iface_h);
             let iface_spacing = if s.interface_spacing_mm <= 1e-6 {
                 dense_floor
             } else {
                 (s.line_width_mm + s.interface_spacing_mm).max(dense_floor)
             };
             let angle = if idx % 2 == 0 { FRAC_PI_4 } else { -FRAC_PI_4 };
-            let hatched = generate_rectilinear_hatch(
+            let mut hatched = generate_rectilinear_hatch(
                 &interface_here,
                 angle,
                 iface_spacing,
@@ -4086,10 +4147,15 @@ fn generate_support_paths(
                 false,
                 ExtrusionRole::SupportInterface,
                 s.line_width_mm,
-                h,
+                iface_h,
                 iface_speed,
-                1.0,
+                SUPPORT_INTERFACE_FLOW_RATIO,
             )?;
+            if iface_z_override.is_some() {
+                for p in &mut hatched {
+                    p.z_top_mm_override = iface_z_override;
+                }
+            }
             layer_paths.extend(hatched);
         }
 
@@ -4325,6 +4391,7 @@ fn generate_gyroid_infill(
                 fan_percent: None,
                 point_z_mm: Vec::new(),
                 point_heights_mm: Vec::new(),
+                z_top_mm_override: None,
             });
             if let Some((idx, rev, _)) = best_jump {
                 let mut chosen = waves.remove(idx);
@@ -4351,6 +4418,7 @@ fn generate_gyroid_infill(
             fan_percent: None,
             point_z_mm: Vec::new(),
             point_heights_mm: Vec::new(),
+            z_top_mm_override: None,
         });
     }
     Ok(paths)
@@ -5085,6 +5153,7 @@ fn clip_path_to_support_impl(
             fan_percent: path.fan_percent,
             point_z_mm: Vec::new(),
             point_heights_mm: Vec::new(),
+            z_top_mm_override: None,
         });
     }
     out
@@ -5603,6 +5672,7 @@ fn generate_concentric_fill(
                     fan_percent: None,
                     point_z_mm: Vec::new(),
                     point_heights_mm: Vec::new(),
+                    z_top_mm_override: None,
                 });
             }
             for hole in ex.holes {
@@ -5620,6 +5690,7 @@ fn generate_concentric_fill(
                         fan_percent: None,
                         point_z_mm: Vec::new(),
                         point_heights_mm: Vec::new(),
+                        z_top_mm_override: None,
                     });
                 }
             }
@@ -5884,11 +5955,36 @@ fn order_layer_paths_by_island(
             out.extend(greedy_order_paths(open_raft, cursor_xy));
         }
     }
-    if !support_base.is_empty() {
-        out.extend(greedy_order_paths(support_base, cursor_xy));
-    }
-    if !support_iface.is_empty() {
-        out.extend(greedy_order_paths(support_iface, cursor_xy));
+    let has_lowered_iface = support_iface.iter().any(|p| p.z_top_mm_override.is_some());
+    if has_lowered_iface {
+        let mut lower_iface = Vec::new();
+        let mut normal_iface = Vec::new();
+        for p in support_iface {
+            if p.z_top_mm_override.is_some() {
+                lower_iface.push(p);
+            } else {
+                normal_iface.push(p);
+            }
+        }
+        lower_iface.sort_by(|a, b| {
+            a.z_top_mm_override
+                .unwrap_or(f64::INFINITY)
+                .total_cmp(&b.z_top_mm_override.unwrap_or(f64::INFINITY))
+        });
+        out.extend(greedy_order_paths(lower_iface, cursor_xy));
+        if !support_base.is_empty() {
+            out.extend(greedy_order_paths(support_base, cursor_xy));
+        }
+        if !normal_iface.is_empty() {
+            out.extend(greedy_order_paths(normal_iface, cursor_xy));
+        }
+    } else {
+        if !support_base.is_empty() {
+            out.extend(greedy_order_paths(support_base, cursor_xy));
+        }
+        if !support_iface.is_empty() {
+            out.extend(greedy_order_paths(support_iface, cursor_xy));
+        }
     }
 
     let mut remaining: Vec<IslandPathBucket> =
@@ -5956,6 +6052,7 @@ pub(crate) fn push_closed_poly(
             fan_percent: None,
             point_z_mm: Vec::new(),
             point_heights_mm: Vec::new(),
+            z_top_mm_override: None,
         });
     }
 }
@@ -6164,6 +6261,11 @@ fn build_raft_layers(
     for (p_idx, layer) in layers.iter_mut().enumerate() {
         layer.index = n_raft + p_idx;
         layer.z_top_mm += z_shift;
+        for p in &mut layer.paths {
+            if let Some(ref mut z_ov) = p.z_top_mm_override {
+                *z_ov += z_shift;
+            }
+        }
         let (fan_percent, estimated_time_s) =
             apply_flow_and_cooling(layer.index, &mut layer.paths, config);
         layer.fan_percent = fan_percent;
@@ -6554,6 +6656,7 @@ fn flush_hatch_pts(
             fan_percent: None,
             point_z_mm: Vec::new(),
             point_heights_mm: Vec::new(),
+            z_top_mm_override: None,
         });
     } else {
         pts.clear();
@@ -8694,7 +8797,7 @@ mod tests {
                     if !matches!(
                         p.role,
                         ExtrusionRole::Support | ExtrusionRole::SupportInterface
-                    ) || !p.closed
+                    ) || (!p.closed && p.role == ExtrusionRole::Support)
                         || p.points.is_empty()
                     {
                         continue;
@@ -9964,6 +10067,7 @@ mod tests {
             fan_percent: None,
             point_z_mm: Vec::new(),
             point_heights_mm: Vec::new(),
+            z_top_mm_override: None,
         }];
 
         let split = split_overhang_wall_paths(&walls, &below, 0.20, &cfg).unwrap();
@@ -10990,6 +11094,69 @@ mod tests {
         assert!(
             dist_from_x < 0.25,
             "expected X-spanning anchored bridge angle, got {angle} rad (|sin|={dist_from_x})"
+        );
+    }
+
+    #[test]
+    fn tree_support_fractional_top_z_gap_is_exact_and_unwalled() {
+        let mesh =
+            layercraft_mesh::build_sample_shape(layercraft_mesh::SampleShape::BridgeArch).unwrap();
+        let mut cfg = PrintConfig::default();
+        cfg.process.layer_height_mm = 0.20;
+        cfg.process.first_layer_height_mm = 0.20;
+        cfg.process.support.enabled = true;
+        cfg.process.support.style = SupportStyle::Tree;
+        cfg.process.support.top_z_distance_mm = 0.24;
+        cfg.process.support.interface_layers = 2;
+
+        let plate = slice_single_mesh(&mesh, &cfg).unwrap();
+        let bridge_bot_z = plate
+            .layers
+            .iter()
+            .filter(|l| {
+                l.paths
+                    .iter()
+                    .any(|p| matches!(p.role, ExtrusionRole::Bridge | ExtrusionRole::OverhangWall))
+            })
+            .map(|l| l.z_top_mm - l.height_mm)
+            .fold(f64::INFINITY, f64::min);
+        assert!(bridge_bot_z.is_finite(), "expected bridge/overhang layer");
+
+        let mut iface_paths: Vec<(f64, &ExtrusionPath)> = Vec::new();
+        for l in &plate.layers {
+            for p in &l.paths {
+                if p.role == ExtrusionRole::SupportInterface {
+                    iface_paths.push((p.effective_z_top_mm(l.z_top_mm), p));
+                }
+            }
+        }
+        assert!(
+            !iface_paths.is_empty(),
+            "expected tree SupportInterface paths"
+        );
+        for &(_, p) in &iface_paths {
+            assert!(!p.closed, "SupportInterface should be unwalled open hatch");
+            assert!(
+                p.flow_ratio <= 0.95,
+                "expected reduced SupportInterface flow_ratio <= 0.95, got {}",
+                p.flow_ratio
+            );
+        }
+
+        let top_iface_z = iface_paths
+            .iter()
+            .map(|&(z, _)| z)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let expected_z = bridge_bot_z - 0.24;
+        assert!(
+            (top_iface_z - expected_z).abs() <= 0.005,
+            "expected topmost SupportInterface Z={expected_z:.3} (0.24 mm gap below {bridge_bot_z:.3}), got {top_iface_z:.3}"
+        );
+        assert!(
+            iface_paths
+                .iter()
+                .any(|&(z, p)| (z - expected_z).abs() <= 0.005 && p.z_top_mm_override.is_some()),
+            "expected z_top_mm_override on fractional top interface layer"
         );
     }
 }

@@ -8,9 +8,9 @@ use layercraft_geom::{ExPolygon, Point2, Polygon, mm_to_nm};
 use layercraft_mesh::RawSliceLayer;
 
 use crate::{
-    ExtrusionPath, ExtrusionRole, SliceError, bed_clamp_expolygon, bottom_gap_exclusion_range,
-    detect_contact_overhangs, find_support_contact_layer, generate_rectilinear_hatch,
-    push_closed_poly, stadium_spacing_mm,
+    ExtrusionPath, ExtrusionRole, SUPPORT_INTERFACE_FLOW_RATIO, SliceError, bed_clamp_expolygon,
+    bottom_gap_exclusion_range, detect_contact_overhangs_with_overrides,
+    find_support_contact_layer, generate_rectilinear_hatch, push_closed_poly, stadium_spacing_mm,
 };
 
 const CONE_SIMPLIFY_EPS_NM: i64 = 25_000;
@@ -58,8 +58,13 @@ pub(crate) fn generate_tree_support_paths(
     let bed_slice = std::slice::from_ref(&bed_box);
 
     // Pass 1: Overhang detection & top Z contact mapping.
-    let contact_overhangs =
-        detect_contact_overhangs(raw_layers, bed_slice, config, blocker_masks, enforcer_masks)?;
+    let (contact_overhangs, contact_z_overrides) = detect_contact_overhangs_with_overrides(
+        raw_layers,
+        bed_slice,
+        config,
+        blocker_masks,
+        enforcer_masks,
+    )?;
     if contact_overhangs.iter().all(Vec::is_empty) {
         return Ok(per_layer);
     }
@@ -584,27 +589,12 @@ pub(crate) fn generate_tree_support_paths(
 
         if !interface_here.is_empty() {
             let irings = offset(&interface_here, -mm_to_nm(0.5 * s.line_width_mm)?, join)?;
-            for ex in &irings {
-                push_closed_poly(
-                    &ex.outer,
-                    ExtrusionRole::SupportInterface,
-                    s.line_width_mm,
-                    h,
-                    iface_speed,
-                    &mut layer_paths,
-                );
-                for hole in &ex.holes {
-                    push_closed_poly(
-                        hole,
-                        ExtrusionRole::SupportInterface,
-                        s.line_width_mm,
-                        h,
-                        iface_speed,
-                        &mut layer_paths,
-                    );
-                }
-            }
-            let dense_floor = stadium_spacing_mm(s.line_width_mm, h);
+            let (iface_h, iface_z_override) = match contact_z_overrides.get(idx).copied().flatten()
+            {
+                Some((z_ov, eff_h)) => (eff_h, Some(z_ov)),
+                None => (h, None),
+            };
+            let dense_floor = stadium_spacing_mm(s.line_width_mm, iface_h);
             let iface_spacing = if s.interface_spacing_mm <= 1e-6 {
                 dense_floor
             } else {
@@ -620,7 +610,7 @@ pub(crate) fn generate_tree_support_paths(
             } else {
                 irings.as_slice()
             };
-            let hatched = generate_rectilinear_hatch(
+            let mut hatched = generate_rectilinear_hatch(
                 hatch_region,
                 angle,
                 iface_spacing,
@@ -628,10 +618,15 @@ pub(crate) fn generate_tree_support_paths(
                 false,
                 ExtrusionRole::SupportInterface,
                 s.line_width_mm,
-                h,
+                iface_h,
                 iface_speed,
-                1.0,
+                SUPPORT_INTERFACE_FLOW_RATIO,
             )?;
+            if iface_z_override.is_some() {
+                for p in &mut hatched {
+                    p.z_top_mm_override = iface_z_override;
+                }
+            }
             layer_paths.extend(hatched);
         }
 

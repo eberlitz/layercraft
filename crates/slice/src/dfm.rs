@@ -1226,6 +1226,7 @@ mod tests {
             fan_percent: None,
             point_z_mm: Vec::new(),
             point_heights_mm: Vec::new(),
+            z_top_mm_override: None,
         });
 
         let rep = analyze_printability(&mesh, Some(&sliced), &cfg);

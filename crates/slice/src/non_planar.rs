@@ -189,6 +189,9 @@ pub(crate) fn shift_conformal_bands_z(bands: &mut [ConformalBand], z_shift_mm: f
         for layer in &mut band.layers {
             layer.z_top_mm += z_shift_mm;
             for path in &mut layer.paths {
+                if let Some(ref mut z_ov) = path.z_top_mm_override {
+                    *z_ov += z_shift_mm;
+                }
                 for z in &mut path.point_z_mm {
                     *z += z_shift_mm;
                 }
@@ -1275,6 +1278,7 @@ fn trim_path_against_mask(
             fan_percent: path.fan_percent,
             point_z_mm: Vec::new(),
             point_heights_mm: Vec::new(),
+            z_top_mm_override: None,
         });
     }
     Ok(out)
@@ -1780,6 +1784,7 @@ fn build_non_planar_paths(
                 fan_percent: None,
                 point_z_mm: zs,
                 point_heights_mm: hs,
+                z_top_mm_override: None,
             }]);
         }
     }
@@ -1847,6 +1852,7 @@ fn build_non_planar_paths(
             fan_percent: None,
             point_z_mm: zs,
             point_heights_mm: hs,
+            z_top_mm_override: None,
         });
     }
     Ok(out)

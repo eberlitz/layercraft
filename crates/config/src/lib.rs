@@ -1037,7 +1037,7 @@ impl Default for SupportConfig {
             xy_distance_mm: 0.35,
             base_pattern_spacing_mm: 2.5,
             interface_layers: 2,
-            interface_spacing_mm: 0.2,
+            interface_spacing_mm: 0.25,
             line_width_mm: 0.42,
             speed_mm_s: 80.0,
             interface_speed_mm_s: 50.0,
@@ -1108,7 +1108,7 @@ impl Default for ProcessConfig {
             draft_shield: DraftShieldMode::Disabled,
             brim_type: BrimType::OuterOnly,
             brim_width_mm: 0.0,
-            brim_object_gap_mm: 0.1,
+            brim_object_gap_mm: 0.15,
             brim_ear_diameter_mm: 10.0,
             brim_ear_max_angle_deg: 125.0,
             raft_layers: 0,
@@ -2571,7 +2571,7 @@ mod tests {
         assert!(loaded.validate().is_ok());
         assert_eq!(loaded.process.brim_type, BrimType::OuterOnly);
         assert_eq!(loaded.process.effective_brim_type(), BrimType::OuterOnly);
-        assert!((loaded.process.brim_object_gap_mm - 0.1).abs() < 1e-9);
+        assert!((loaded.process.brim_object_gap_mm - 0.15).abs() < 1e-9);
         assert!((loaded.process.skirt_distance_mm - 4.0).abs() < 1e-9);
         assert_eq!(loaded.process.skirt_height_layers, 1);
         assert_eq!(loaded.process.draft_shield, DraftShieldMode::Disabled);

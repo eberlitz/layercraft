@@ -546,6 +546,15 @@ pub fn emit_gcode(plate: &SlicedPlate, config: &PrintConfig) -> Result<GcodeOutp
             current_fan_percent = Some(layer.fan_percent);
         }
 
+        let layer_entry_z = if is_non_planar_layer {
+            layer.z_top_mm
+        } else {
+            layer
+                .paths
+                .iter()
+                .map(|p| round3(p.effective_z_top_mm(layer.z_top_mm)))
+                .fold(layer.z_top_mm, f64::min)
+        };
         let mut z_hopped = if seq_object_changed {
             true
         } else if layer_seq_idx == 0 && config.machine.start_gcode.is_some() {
@@ -591,14 +600,14 @@ pub fn emit_gcode(plate: &SlicedPlate, config: &PrintConfig) -> Result<GcodeOutp
         } else if is_non_planar_layer && layer.z_top_mm <= cur_z + 1e-4 {
             false
         } else {
-            writeln!(out, "G0 Z{:.3} F{zhop_f:.0}", layer.z_top_mm)
+            writeln!(out, "G0 Z{layer_entry_z:.3} F{zhop_f:.0}")
                 .map_err(|_| GcodeError::FormatError)?;
             total_time_s += estimate_trapezoid_move_time_s(
-                (layer.z_top_mm - cur_z).abs(),
+                (layer_entry_z - cur_z).abs(),
                 config.machine.z_hop_speed_mm_s,
                 DEFAULT_Z_ACCEL_MM_S2,
             );
-            cur_z = layer.z_top_mm;
+            cur_z = layer_entry_z;
             false
         };
 
@@ -707,25 +716,44 @@ pub fn emit_gcode(plate: &SlicedPlate, config: &PrintConfig) -> Result<GcodeOutp
             fil_area,
         };
 
+        let mut ordered_layer_indices: Vec<usize> = (0..layer.paths.len()).collect();
+        if !is_non_planar_layer && layer.paths.iter().any(|p| p.z_top_mm_override.is_some()) {
+            ordered_layer_indices.sort_by_key(|&idx| {
+                let z_mm = layer.paths.get(idx).map_or(layer.z_top_mm, |p| {
+                    round3(p.effective_z_top_mm(layer.z_top_mm))
+                });
+                (z_mm * 1000.0).round() as i64
+            });
+        }
+
         let mut i = 0usize;
-        while i < layer.paths.len() {
-            let Some(first_path) = layer.paths.get(i) else {
+        while i < ordered_layer_indices.len() {
+            let Some(&first_idx) = ordered_layer_indices.get(i) else {
+                break;
+            };
+            let Some(first_path) = layer.paths.get(first_idx) else {
                 break;
             };
             if is_post_seam_reorderable(first_path) {
                 let run_role = first_path.role;
                 let run_obj = first_path.object_id;
                 let run_fan = first_path.fan_percent;
+                let run_z_key =
+                    (round3(first_path.effective_z_top_mm(layer.z_top_mm)) * 1000.0).round() as i64;
                 let mut end = i + 1;
-                while let Some(next_p) = layer.paths.get(end)
+                while let Some(&next_idx) = ordered_layer_indices.get(end)
+                    && let Some(next_p) = layer.paths.get(next_idx)
                     && next_p.role == run_role
                     && next_p.object_id == run_obj
                     && next_p.fan_percent == run_fan
+                    && (round3(next_p.effective_z_top_mm(layer.z_top_mm)) * 1000.0).round() as i64
+                        == run_z_key
                     && is_post_seam_reorderable(next_p)
                 {
                     end += 1;
                 }
-                let mut pending: Vec<usize> = (i..end).collect();
+                let mut pending: Vec<usize> =
+                    ordered_layer_indices.get(i..end).unwrap_or(&[]).to_vec();
                 while !pending.is_empty() {
                     let mut best_pos = 0usize;
                     let mut best_d = f64::INFINITY;
@@ -751,7 +779,7 @@ pub fn emit_gcode(plate: &SlicedPlate, config: &PrintConfig) -> Result<GcodeOutp
                 }
                 i = end;
             } else {
-                emit_single_layer_path(&mut layer_state, first_path, i)?;
+                emit_single_layer_path(&mut layer_state, first_path, first_idx)?;
                 i += 1;
             }
         }
@@ -1767,7 +1795,7 @@ fn emit_single_layer_path(
     let start_z = if is_non_planar {
         zs_mm.first().copied().unwrap_or(layer.z_top_mm)
     } else {
-        layer.z_top_mm
+        round3(path.effective_z_top_mm(layer.z_top_mm))
     };
     let landing_z = scarf_plan
         .as_ref()
@@ -5142,6 +5170,7 @@ mod tests {
                     fan_percent: None,
                     point_z_mm: Vec::new(),
                     point_heights_mm: Vec::new(),
+                    z_top_mm_override: None,
                 }],
                 fan_percent: 0,
                 estimated_time_s: 1.0,
@@ -5847,6 +5876,7 @@ mod tests {
                         fan_percent: None,
                         point_z_mm: Vec::new(),
                         point_heights_mm: Vec::new(),
+                        z_top_mm_override: None,
                     },
                     ExtrusionPath {
                         role: ExtrusionRole::Bridge,
@@ -5864,6 +5894,7 @@ mod tests {
                         fan_percent: Some(100),
                         point_z_mm: Vec::new(),
                         point_heights_mm: Vec::new(),
+                        z_top_mm_override: None,
                     },
                     ExtrusionPath {
                         role: ExtrusionRole::SparseInfill,
@@ -5881,6 +5912,7 @@ mod tests {
                         fan_percent: None,
                         point_z_mm: Vec::new(),
                         point_heights_mm: Vec::new(),
+                        z_top_mm_override: None,
                     },
                 ],
                 fan_percent: 40,
@@ -6765,6 +6797,7 @@ mod tests {
                     fan_percent: None,
                     point_z_mm: vec![0.20, 5.20, 5.20],
                     point_heights_mm: vec![0.20, 0.16, 0.16],
+                    z_top_mm_override: None,
                 }],
                 fan_percent: 0,
                 estimated_time_s: 1.0,
@@ -6857,6 +6890,7 @@ mod tests {
                         fan_percent: None,
                         point_z_mm: Vec::new(),
                         point_heights_mm: Vec::new(),
+                        z_top_mm_override: None,
                     }],
                     fan_percent: 0,
                     estimated_time_s: 1.0,
@@ -6884,6 +6918,7 @@ mod tests {
                             fan_percent: None,
                             point_z_mm: vec![3.0, 3.2],
                             point_heights_mm: vec![0.2, 0.2],
+                            z_top_mm_override: None,
                         },
                         ExtrusionPath {
                             role: ExtrusionRole::TopSurface,
@@ -6901,6 +6936,7 @@ mod tests {
                             fan_percent: None,
                             point_z_mm: vec![3.0, 3.2],
                             point_heights_mm: vec![0.2, 0.2],
+                            z_top_mm_override: None,
                         },
                     ],
                     fan_percent: 0,
@@ -7005,6 +7041,7 @@ G1 X51.000 Y60.000 Z4.500 E2.00000 F1800
                     fan_percent: None,
                     point_z_mm: vec![1.0, f64::NAN],
                     point_heights_mm: Vec::new(),
+                    z_top_mm_override: None,
                 }],
                 fan_percent: 0,
                 estimated_time_s: 1.0,
@@ -7223,5 +7260,62 @@ G1 X51.000 Y60.000 Z4.500 E2.00000 F1800
             rep.safety.z_regressions,
             rep.nozzle_cone_collisions,
         );
+    }
+
+    #[test]
+    fn fractional_top_z_support_interface_emits_monotonic_lowered_z_without_regressions() {
+        let mesh =
+            layercraft_mesh::build_sample_shape(layercraft_mesh::SampleShape::BridgeArch).unwrap();
+        let mut cfg = PrintConfig::default();
+        cfg.process.layer_height_mm = 0.20;
+        cfg.process.first_layer_height_mm = 0.20;
+        cfg.process.support.enabled = true;
+        cfg.process.support.style = layercraft_config::SupportStyle::Tree;
+        cfg.process.support.top_z_distance_mm = 0.24;
+        cfg.process.support.interface_layers = 2;
+
+        let plate = layercraft_slice::slice_single_mesh(&mesh, &cfg).unwrap();
+        let override_info = plate
+            .layers
+            .iter()
+            .find_map(|l| {
+                l.paths
+                    .iter()
+                    .find_map(|p| p.z_top_mm_override.map(|z_ov| (l.z_top_mm, z_ov)))
+            })
+            .expect("expected z_top_mm_override on BridgeArch fractional tree support");
+
+        let (layer_z, z_ov) = override_info;
+        assert!(z_ov < layer_z - 1e-3);
+
+        let out = emit_gcode(&plate, &cfg).unwrap();
+        let (rep, _segs) = evaluate_gcode(
+            &out.gcode,
+            cfg.filament.diameter_mm,
+            cfg.machine.bed_width_mm,
+            cfg.machine.bed_depth_mm,
+        )
+        .unwrap();
+        assert_eq!(rep.safety.non_finite_values, 0);
+        assert_eq!(rep.safety.z_regressions, 0);
+        assert_eq!(rep.non_planar_extrusion_segments, 0);
+
+        let expected_cmd = format!("G0 Z{z_ov:.3}");
+        let expected_layer_comment = format!(";Z:{layer_z:.3}");
+        let comment_pos = out
+            .gcode
+            .find(&expected_layer_comment)
+            .expect("layer comment");
+        let after_comment = &out.gcode[comment_pos..];
+        let z_ov_pos = after_comment
+            .find(&expected_cmd)
+            .expect("lowered Z move before part paths on override layer");
+        let layer_z_cmd = format!("G0 Z{layer_z:.3}");
+        if let Some(part_z_pos) = after_comment.find(&layer_z_cmd) {
+            assert!(
+                z_ov_pos < part_z_pos,
+                "expected lowered {expected_cmd} before normal {layer_z_cmd} on layer"
+            );
+        }
     }
 }
