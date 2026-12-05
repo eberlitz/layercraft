@@ -79,6 +79,7 @@ See [docs/mcp.md](docs/mcp.md) for `--connect` / `--standalone` flags and tool s
 ## Docs
 
 - [docs/architecture.md](docs/architecture.md) & [docs/layers.md](docs/layers.md) — workspace structure, `L0`–`L5` boundaries, and 2D kernel seam
+- [docs/non-planar.md](docs/non-planar.md) — conformal 3D top surfaces, geometry-aware Z-banding, animated examples & setting reference
 - [docs/mcp.md](docs/mcp.md) — MCP tools, Live Studio IPC, and command automation
 - [docs/oracle.md](docs/oracle.md) & [docs/ladder.md](docs/ladder.md) — analytic/black-box oracle (`6/6`) and 11-tier complexity ladder (`47/47`)
 - [docs/core-one-signoff.md](docs/core-one-signoff.md) — physical validation log on Prusa CORE One+ HF

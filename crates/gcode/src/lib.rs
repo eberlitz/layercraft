@@ -7522,6 +7522,8 @@ M84
     fn emit_gcode_with_slope_zhop_and_core_one_lifts_vertically_with_zero_travel_collisions() {
         let mut cfg = PrintConfig::default();
         cfg.machine.printer_model = Some("COREONE".to_owned());
+        cfg.machine.toolhead_clearance =
+            Some(layercraft_config::ToolheadClearanceConfig::prusa_core_one_nextruder());
         cfg.machine.start_gcode = None;
         cfg.machine.end_gcode = None;
         cfg.machine.retraction_length_mm = 0.8;
@@ -7734,6 +7736,10 @@ M84
         for printer_model in [Some("COREONE".to_string()), None] {
             let mut cfg = PrintConfig::default();
             cfg.machine.printer_model = printer_model.clone();
+            if printer_model.as_deref() == Some("COREONE") {
+                cfg.machine.toolhead_clearance =
+                    Some(layercraft_config::ToolheadClearanceConfig::prusa_core_one_nextruder());
+            }
             cfg.non_planar.enabled = true;
             cfg.non_planar.mode = layercraft_config::NonPlanarMode::ConformalTop;
             cfg.non_planar.conformal_layers = 2;

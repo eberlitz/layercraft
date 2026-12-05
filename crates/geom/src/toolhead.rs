@@ -296,6 +296,25 @@ impl ToolheadEnvelope {
             .reduce(f64::min)
     }
 
+    /// Return a copy of this envelope with a different flat orifice tip radius (mm),
+    /// preserving cone angle, tip clearance height, shroud slope, gantry ceiling, and zones.
+    #[must_use]
+    pub fn with_tip_radius(&self, tip_radius_mm: f64) -> Self {
+        let tip_r = if tip_radius_mm.is_finite() {
+            tip_radius_mm.max(0.0)
+        } else {
+            0.0
+        };
+        Self {
+            tip_radius_mm: tip_r,
+            cone_deg: self.cone_deg,
+            tip_clearance_mm: self.tip_clearance_mm,
+            shroud_deg: self.shroud_deg,
+            gantry_z_mm: self.gantry_z_mm,
+            zones: self.zones.clone(),
+        }
+    }
+
     /// Expand the envelope footprint outward in XY by `pad_xy_mm`.
     #[must_use]
     pub fn padded(&self, pad_xy_mm: f64) -> Self {

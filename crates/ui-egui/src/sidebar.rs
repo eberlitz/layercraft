@@ -5,7 +5,7 @@ use layercraft_config::{
     BrimType, ConfigDiffReport, ConfigSection, DraftShieldMode, GcodeFlavor, HeightRangeModifier,
     InfillPattern, IroningType, LayerZEvent, ModifierOverrides, ModifierRole, PrintConfig,
     PrintSequence, ProfileKind, SeamPosition, SupportStyle, SurfacePattern, ThumbnailSize,
-    WallGenerator, WallOrder, ZEventAction, ZHopType,
+    ToolheadClearanceConfig, ToolheadZoneConfig, WallGenerator, WallOrder, ZEventAction, ZHopType,
 };
 use layercraft_engine::{PrinterAuth, PrinterProtocol};
 use layercraft_mesh::{ModifierPrimitive, ModifierTransform};
@@ -4326,6 +4326,9 @@ fn sec_finish_arc(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) 
 }
 
 fn sec_finish_non_planar(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) {
+    let active_tc = app.active_scope_config().machine.toolhead_clearance.clone();
+    let has_machine_tc = active_tc.is_some();
+
     diff_row(
         app,
         ui,
@@ -4333,7 +4336,9 @@ fn sec_finish_non_planar(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePa
         "Enable conformal top",
         "non_planar.enabled",
         |ui, cfg| {
-            toggle_switch(ui, p, &mut cfg.non_planar.enabled);
+            toggle_switch(ui, p, &mut cfg.non_planar.enabled).on_hover_text(
+                "Print smooth curved top surfaces as continuous 3D sloped passes instead of planar staircase layers.",
+            );
         },
     );
     diff_row(
@@ -4343,9 +4348,42 @@ fn sec_finish_non_planar(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePa
         "Max slope",
         "non_planar.max_slope_deg",
         |ui, cfg| {
-            unit_drag(ui, &mut cfg.non_planar.max_slope_deg, 1.0..=60.0, 0.5, "°");
+            unit_drag(ui, &mut cfg.non_planar.max_slope_deg, 1.0..=60.0, 0.5, "°").on_hover_text(
+                "Steepest surface angle (from horizontal) printed non-planar; clamped to toolhead cone angle - 0.25°.",
+            );
         },
     );
+
+    if let Some(tc) = &active_tc {
+        let min_zone_z = tc
+            .zones
+            .iter()
+            .map(|z| z.z_min_mm)
+            .filter(|z| z.is_finite())
+            .reduce(f64::min);
+        let (low_label, low_mm) = match min_zone_z {
+            Some(z) => ("lowest zone", z),
+            None => ("tip", tc.tip_clearance_mm),
+        };
+        egui::Frame::NONE
+            .fill(p.bg_card)
+            .stroke(Stroke::new(1.0, p.border_subtle))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Using Printer 2.5D toolhead clearance ({:.0}° cone, {:.1} mm {low_label}, {:.1} mm gantry). Edit in Printer → Toolhead Clearance.",
+                        tc.cone_deg, low_mm, tc.gantry_z_mm
+                    ))
+                    .size(11.0)
+                    .color(p.text_muted),
+                );
+            });
+    }
+
+    let override_tip = "Overridden by active Printer's 2.5D Toolhead Clearance profile. Disable custom 2.5D clearance under Printer → Toolhead Clearance to use this fallback cone.";
+
     diff_row(
         app,
         ui,
@@ -4353,13 +4391,27 @@ fn sec_finish_non_planar(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePa
         "Nozzle clearance",
         "non_planar.nozzle_clearance_deg",
         |ui, cfg| {
-            unit_drag(
-                ui,
-                &mut cfg.non_planar.nozzle_clearance_deg,
-                1.0..=85.0,
-                0.5,
-                "°",
-            );
+            let resp = ui
+                .add_enabled_ui(!has_machine_tc, |ui| {
+                    let resp = unit_drag(
+                        ui,
+                        &mut cfg.non_planar.nozzle_clearance_deg,
+                        1.0..=85.0,
+                        0.5,
+                        "°",
+                    );
+                    if has_machine_tc {
+                        resp.on_disabled_hover_text(override_tip);
+                    } else {
+                        resp.on_hover_text(
+                            "Fallback nozzle cone angle (from horizontal) used to avoid collisions with nearby peaks when the Printer profile has no 2.5D toolhead envelope.",
+                        );
+                    }
+                })
+                .response;
+            if has_machine_tc {
+                resp.on_hover_text(override_tip);
+            }
         },
     );
     diff_row(
@@ -4369,13 +4421,27 @@ fn sec_finish_non_planar(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePa
         "Tip clearance",
         "non_planar.nozzle_tip_clearance_mm",
         |ui, cfg| {
-            unit_drag(
-                ui,
-                &mut cfg.non_planar.nozzle_tip_clearance_mm,
-                0.1..=50.0,
-                0.1,
-                "mm",
-            );
+            let resp = ui
+                .add_enabled_ui(!has_machine_tc, |ui| {
+                    let resp = unit_drag(
+                        ui,
+                        &mut cfg.non_planar.nozzle_tip_clearance_mm,
+                        0.1..=50.0,
+                        0.1,
+                        "mm",
+                    );
+                    if has_machine_tc {
+                        resp.on_disabled_hover_text(override_tip);
+                    } else {
+                        resp.on_hover_text(
+                            "Height of the fallback primary tip cone above the orifice before transitioning to the shallower shroud slope. Larger values allow taller Z-bands (fewer linked stripes) on gentle slopes.",
+                        );
+                    }
+                })
+                .response;
+            if has_machine_tc {
+                resp.on_hover_text(override_tip);
+            }
         },
     );
     diff_row(
@@ -4385,7 +4451,9 @@ fn sec_finish_non_planar(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePa
         "Conformal layers",
         "non_planar.conformal_layers",
         |ui, cfg| {
-            unit_drag(ui, &mut cfg.non_planar.conformal_layers, 1..=20, 0.25, "");
+            unit_drag(ui, &mut cfg.non_planar.conformal_layers, 1..=20, 0.25, "").on_hover_text(
+                "Number of stacked 3D conformal top passes (alternating -45°/+45°); also sets how deep planar bulk is trimmed underneath.",
+            );
         },
     );
     diff_row(
@@ -4395,13 +4463,10 @@ fn sec_finish_non_planar(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePa
         "Chord length",
         "non_planar.chord_length_mm",
         |ui, cfg| {
-            unit_drag(
-                ui,
-                &mut cfg.non_planar.chord_length_mm,
-                0.05..=10.0,
-                0.05,
-                "mm",
-            );
+            unit_drag(ui, &mut cfg.non_planar.chord_length_mm, 0.05..=10.0, 0.05, "mm")
+                .on_hover_text(
+                    "Maximum XY spacing between 3D Z-samples along conformal paths (smaller = smoother curves, more G-code segments).",
+                );
         },
     );
 }
@@ -4606,6 +4671,240 @@ fn draw_machine_tab(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette
     if bed_changed {
         app.rebuild_scene();
     }
+
+    ui.add_space(6.0);
+    inspector_section(
+        ui,
+        p,
+        "sec_printer_toolhead",
+        "Toolhead Clearance (Non-Planar)",
+        None,
+        false,
+        |ui| {
+            diff_row(
+                app,
+                ui,
+                p,
+                "2.5D toolhead envelope",
+                "machine.toolhead_clearance",
+                |ui, cfg| {
+                    let mut enabled = cfg.machine.toolhead_clearance.is_some();
+                    if toggle_switch(ui, p, &mut enabled)
+                        .on_hover_text(
+                            "Enable a printer-specific 2.5D toolhead geometry envelope (saved in Printer presets). When disabled, non-planar mode uses Finish → Nozzle clearance & Tip clearance.",
+                        )
+                        .changed()
+                    {
+                        cfg.machine.toolhead_clearance = if enabled {
+                            Some(ToolheadClearanceConfig {
+                                cone_deg: cfg.non_planar.nozzle_clearance_deg,
+                                tip_clearance_mm: cfg.non_planar.nozzle_tip_clearance_mm,
+                                ..ToolheadClearanceConfig::default()
+                            })
+                        } else {
+                            None
+                        };
+                    }
+                },
+            );
+
+            if app
+                .active_scope_config()
+                .machine
+                .toolhead_clearance
+                .is_some()
+            {
+                diff_row(
+                    app,
+                    ui,
+                    p,
+                    "Nozzle tip radius",
+                    "machine.toolhead_clearance.tip_radius_mm",
+                    |ui, cfg| {
+                        if let Some(tc) = cfg.machine.toolhead_clearance.as_mut() {
+                            unit_drag(ui, &mut tc.tip_radius_mm, 0.0..=5.0, 0.05, "mm")
+                                .on_hover_text(
+                                    "Flat orifice land radius around nozzle tip (mm) where min clearance is 0 mm.",
+                                );
+                        }
+                    },
+                );
+                diff_row(
+                    app,
+                    ui,
+                    p,
+                    "Nozzle cone angle",
+                    "machine.toolhead_clearance.cone_deg",
+                    |ui, cfg| {
+                        if let Some(tc) = cfg.machine.toolhead_clearance.as_mut() {
+                            unit_drag(ui, &mut tc.cone_deg, 5.0..=85.0, 0.5, "°").on_hover_text(
+                                "Primary nozzle tip cone angle from horizontal (degrees).",
+                            );
+                        }
+                    },
+                );
+                diff_row(
+                    app,
+                    ui,
+                    p,
+                    "Tip clearance",
+                    "machine.toolhead_clearance.tip_clearance_mm",
+                    |ui, cfg| {
+                        if let Some(tc) = cfg.machine.toolhead_clearance.as_mut() {
+                            unit_drag(ui, &mut tc.tip_clearance_mm, 0.2..=50.0, 0.1, "mm")
+                                .on_hover_text(
+                                    "Vertical tip cone clearance above nozzle orifice (mm).",
+                                );
+                        }
+                    },
+                );
+                diff_row(
+                    app,
+                    ui,
+                    p,
+                    "Gantry ceiling",
+                    "machine.toolhead_clearance.gantry_z_mm",
+                    |ui, cfg| {
+                        if let Some(tc) = cfg.machine.toolhead_clearance.as_mut() {
+                            unit_drag(ui, &mut tc.gantry_z_mm, 1.0..=200.0, 0.5, "mm")
+                                .on_hover_text(
+                                    "Global gantry/X-carriage Z clearance ceiling above nozzle tip (mm).",
+                                );
+                        }
+                    },
+                );
+
+                ui.add_space(4.0);
+                let zone_count = app
+                    .active_scope_config()
+                    .machine
+                    .toolhead_clearance
+                    .as_ref()
+                    .map_or(0, |tc| tc.zones.len());
+                let mut add_zone = false;
+                let mut remove_idx: Option<usize> = None;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Obstruction zones ({zone_count})"))
+                            .size(11.5)
+                            .color(p.text_secondary),
+                    )
+                    .on_hover_text(
+                        "Rectangular toolhead keepout zones (fan ducts, heater sock, probes) relative to nozzle tip (0, 0, 0).",
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_enabled_ui(!is_plate_scope, |ui| {
+                            if ui
+                                .button(RichText::new("+ Add zone").size(11.0))
+                                .on_hover_text("Add a 2.5D toolhead exclusion box")
+                                .clicked()
+                            {
+                                add_zone = true;
+                            }
+                        });
+                    });
+                });
+
+                ui.add_enabled_ui(!is_plate_scope, |ui| {
+                    if let Some(tc) = app.session.config.machine.toolhead_clearance.as_mut() {
+                        for (idx, zone) in tc.zones.iter_mut().enumerate() {
+                            egui::Frame::NONE
+                                .fill(p.bg_card)
+                                .stroke(Stroke::new(1.0, p.border_subtle))
+                                .corner_radius(CornerRadius::same(5))
+                                .inner_margin(Margin::symmetric(6, 4))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("#{}", idx + 1))
+                                                .size(11.0)
+                                                .color(p.text_muted),
+                                        );
+                                        ui.label(RichText::new("Z").size(11.0).color(p.text_muted));
+                                        ui.add(
+                                            egui::DragValue::new(&mut zone.z_min_mm)
+                                                .speed(0.1)
+                                                .range(0.0..=150.0)
+                                                .suffix(" mm"),
+                                        )
+                                        .on_hover_text("Minimum clearance Z above nozzle tip");
+                                        ui.label(
+                                            RichText::new("Ch").size(11.0).color(p.text_muted),
+                                        );
+                                        ui.add(
+                                            egui::DragValue::new(&mut zone.chamfer_mm)
+                                                .speed(0.1)
+                                                .range(0.0..=20.0)
+                                                .suffix(" mm"),
+                                        )
+                                        .on_hover_text("45° outer chamfer height on box rim");
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if small_icon_button(
+                                                    ui,
+                                                    p,
+                                                    Icon::Trash,
+                                                    "Remove zone",
+                                                )
+                                                .clicked()
+                                                {
+                                                    remove_idx = Some(idx);
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("X").size(11.0).color(p.text_muted));
+                                        ui.add(
+                                            egui::DragValue::new(&mut zone.min_dx_mm)
+                                                .speed(0.2)
+                                                .range(-100.0..=100.0),
+                                        );
+                                        ui.label(
+                                            RichText::new("..").size(11.0).color(p.text_muted),
+                                        );
+                                        ui.add(
+                                            egui::DragValue::new(&mut zone.max_dx_mm)
+                                                .speed(0.2)
+                                                .range(-100.0..=100.0),
+                                        );
+                                        ui.label(RichText::new("Y").size(11.0).color(p.text_muted));
+                                        ui.add(
+                                            egui::DragValue::new(&mut zone.min_dy_mm)
+                                                .speed(0.2)
+                                                .range(-100.0..=100.0),
+                                        );
+                                        ui.label(
+                                            RichText::new("..").size(11.0).color(p.text_muted),
+                                        );
+                                        ui.add(
+                                            egui::DragValue::new(&mut zone.max_dy_mm)
+                                                .speed(0.2)
+                                                .range(-100.0..=100.0),
+                                        );
+                                    });
+                                    if zone.max_dx_mm < zone.min_dx_mm {
+                                        zone.max_dx_mm = zone.min_dx_mm;
+                                    }
+                                    if zone.max_dy_mm < zone.min_dy_mm {
+                                        zone.max_dy_mm = zone.min_dy_mm;
+                                    }
+                                });
+                        }
+                        if let Some(idx) = remove_idx
+                            && idx < tc.zones.len()
+                        {
+                            tc.zones.remove(idx);
+                        }
+                        if add_zone {
+                            tc.zones.push(ToolheadZoneConfig::default());
+                        }
+                    }
+                });
+            }
+        },
+    );
 
     ui.add_space(6.0);
     inspector_section(

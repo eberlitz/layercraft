@@ -846,11 +846,28 @@ fn analyze_conformal_regions(
     let n_conf = np.conformal_layers as usize;
     let shell_thickness = (n_conf as f64) * nom_h;
     let lower_shell_depth_mm = ((n_conf.saturating_sub(1)) as f64) * nom_h;
-    let band_specs = partition_z_bands(
+    let solid_w = config.process.solid_infill_width_mm;
+    let pad_xy = 0.5 * SQRT_2 * step + 0.5 * solid_w + 0.05;
+    let env_padded = if toolhead_env.is_isotropic_cone() && toolhead_env.tip_radius_mm() <= 1e-6 {
+        toolhead_env.padded(pad_xy)
+    } else {
+        toolhead_env
+            .padded(pad_xy)
+            .with_tip_radius(toolhead_env.tip_radius_mm() + 0.05)
+    };
+    let band_specs = partition_z_bands_geometry_aware(
         qual_min_z,
         qual_max_z,
         &planar_z_eff,
+        &vertex_info,
+        vx_n,
+        vy_n,
+        origin_x,
+        origin_y,
+        step,
+        &env_padded,
         np.nozzle_tip_clearance_mm,
+        nom_h,
         shell_thickness,
         lower_shell_depth_mm,
         toolhead_env.min_overhang_z_mm(),
@@ -858,21 +875,6 @@ fn analyze_conformal_regions(
     if band_specs.is_empty() {
         return Ok(None);
     }
-
-    let solid_w = config.process.solid_infill_width_mm;
-    let pad_xy = 0.5 * SQRT_2 * step + 0.5 * solid_w + 0.05;
-    let env_padded = if toolhead_env.is_isotropic_cone() {
-        toolhead_env.padded(pad_xy)
-    } else {
-        let full = toolhead_env.padded(pad_xy);
-        ToolheadEnvelope::new(
-            toolhead_env.tip_radius_mm() + 0.05,
-            full.cone_deg(),
-            full.tip_clearance_mm(),
-            full.gantry_z_mm(),
-            full.zones().to_vec(),
-        )
-    };
     let simp_nm = mm_to_nm(0.03)?;
     let lower_min_area = (0.20 * np.min_region_area_mm2)
         .max(1.5)
@@ -1760,6 +1762,260 @@ fn partition_z_bands(
             cur_lo = snapped_hi;
         }
         start_idx = hi_idx + 1;
+    }
+
+    bands
+}
+
+/// Geometry-aware Z-band splitter that finds the fewest physically collision-free Z-bands
+/// under `env_padded`, avoiding unnecessary stripes when the real toolhead clears a taller span.
+#[allow(clippy::too_many_arguments)]
+fn partition_z_bands_geometry_aware(
+    z_min: f64,
+    z_max: f64,
+    planar_z_eff: &[f64],
+    vertex_info: &[Option<SurfaceVertexInfo>],
+    vx_n: usize,
+    vy_n: usize,
+    origin_x: f64,
+    origin_y: f64,
+    step: f64,
+    env_padded: &ToolheadEnvelope,
+    fallback_tip_clearance_mm: f64,
+    nom_h: f64,
+    shell_thickness_mm: f64,
+    lower_shell_depth_mm: f64,
+    min_overhang_z_mm: Option<f64>,
+) -> Vec<ZBandSpec> {
+    if planar_z_eff.is_empty() {
+        return Vec::new();
+    }
+
+    let safe_base_h = (fallback_tip_clearance_mm - shell_thickness_mm).max(0.60);
+    let safe_floor_h = if let Some(min_oh) = min_overhang_z_mm {
+        safe_base_h.min((min_oh - lower_shell_depth_mm - 0.10).max(0.60))
+    } else {
+        safe_base_h.min(2.0)
+    };
+
+    // Downsample onto a <= 64x64 coarse grid so band search stays sub-millisecond even on
+    // large high-relief terrain meshes in unoptimized debug builds.
+    let c_stride = vx_n.max(vy_n).div_ceil(64).max(1);
+    let c_step = step * (c_stride as f64);
+    let c_origin_x = origin_x + step;
+    let c_origin_y = origin_y + step;
+    let c_vx = vx_n.saturating_sub(2).div_ceil(c_stride).max(1);
+    let c_vy = vy_n.saturating_sub(2).div_ceil(c_stride).max(1);
+    let mut coarse_verts: Vec<(usize, usize, f64)> = Vec::new();
+    for cy in 0..c_vy {
+        let vy = 1 + cy * c_stride;
+        if vy >= vy_n.saturating_sub(1) {
+            continue;
+        }
+        for cx in 0..c_vx {
+            let vx = 1 + cx * c_stride;
+            if vx >= vx_n.saturating_sub(1) {
+                continue;
+            }
+            if let Some(Some(info)) = vertex_info.get(vy * vx_n + vx).copied()
+                && info.qualifying
+            {
+                coarse_verts.push((cx, cy, info.sample.z_mm));
+            }
+        }
+    }
+    if coarse_verts.is_empty() {
+        return partition_z_bands(
+            z_min,
+            z_max,
+            planar_z_eff,
+            fallback_tip_clearance_mm,
+            shell_thickness_mm,
+            lower_shell_depth_mm,
+            min_overhang_z_mm,
+        );
+    }
+    coarse_verts.sort_by(|a, b| a.2.total_cmp(&b.2));
+
+    // Preserve cone/shroud/gantry/zone clearances while clearing intra-band slopes cleanly.
+    let band_env = env_padded.with_tip_radius(0.0);
+    let mut scratch: Vec<(f64, usize, usize)> = Vec::new();
+
+    // Precompute sorted unique planar Z list for O(log L) ceiling lookup.
+    let mut sorted_planar = planar_z_eff.to_vec();
+    sorted_planar.sort_by(f64::total_cmp);
+    sorted_planar.dedup_by(|a, b| (*a - *b).abs() <= 1e-6);
+
+    let highest_untrimmed_planar = |z_surf: f64, z_hi: f64| -> f64 {
+        let cap = (z_surf - shell_thickness_mm + 0.02 - 1e-9).min(z_hi + 1e-4);
+        let pos = sorted_planar.partition_point(|&pz| pz <= cap);
+        if pos == 0 {
+            0.0
+        } else {
+            sorted_planar.get(pos - 1).copied().unwrap_or(0.0)
+        }
+    };
+
+    let mut band_ceiling_is_clear = |cur_lo: f64, z_hi: f64| -> bool {
+        if band_env.gantry_z_mm().is_finite() && (z_hi - cur_lo) > band_env.gantry_z_mm() - 0.05 {
+            return false;
+        }
+        let mut h_test = ObstacleHeightGrid::new(c_origin_x, c_origin_y, c_step, c_vx, c_vy);
+        for &(cx, cy, zu) in &coarse_verts {
+            let hb = highest_untrimmed_planar(zu, z_hi);
+            let obs_z = if zu <= z_hi + 1e-6 {
+                zu.max(hb + lower_shell_depth_mm)
+            } else {
+                hb + lower_shell_depth_mm
+            };
+            h_test.raise_cell(cx, cy, obs_z);
+        }
+        h_test.finalize_blocks();
+        let max_obs = h_test.max_z;
+        if !max_obs.is_finite() {
+            return true;
+        }
+        let gantry_floor = if band_env.gantry_z_mm().is_finite() {
+            max_obs - band_env.gantry_z_mm()
+        } else {
+            f64::NEG_INFINITY
+        };
+
+        for &(cx, cy, zv) in &coarse_verts {
+            if zv < cur_lo - 1e-6 {
+                continue;
+            }
+            if zv > z_hi + 1e-6 {
+                break;
+            }
+            if gantry_floor + 0.03 > zv {
+                return false;
+            }
+            let dz_up = max_obs - zv;
+            if dz_up <= 0.03 {
+                continue;
+            }
+            let reach = band_env.max_xy_reach_mm(dz_up);
+            if reach <= 0.0 {
+                continue;
+            }
+            let x_mm = c_origin_x + (cx as f64) * c_step;
+            let y_mm = c_origin_y + (cy as f64) * c_step;
+            let mut cur_env_z = gantry_floor;
+            h_test.update_z_env_at(
+                x_mm,
+                y_mm,
+                zv + 0.02,
+                reach,
+                &band_env,
+                &mut cur_env_z,
+                &mut scratch,
+            );
+            if cur_env_z + 0.03 > zv {
+                return false;
+            }
+        }
+        true
+    };
+
+    let last_idx = planar_z_eff.len() - 1;
+    let last_planar = planar_z_eff.get(last_idx).copied().unwrap_or(z_max);
+    let full_hi = last_planar.max(z_max);
+    let max_band_span_h = if env_padded.is_isotropic_cone() {
+        env_padded.tip_clearance_mm().max(0.8)
+    } else {
+        env_padded.gantry_z_mm().clamp(0.8, 4.0)
+    };
+
+    if (z_max - z_min) <= max_band_span_h + 1e-6 && band_ceiling_is_clear(z_min - 0.05, full_hi) {
+        return vec![ZBandSpec {
+            z_lo: z_min - 0.5,
+            z_hi: full_hi,
+            is_trailing_single: true,
+        }];
+    }
+
+    let mut bands = Vec::new();
+    let mut cur_lo = z_min - 0.05;
+    let mut start_idx = 0usize;
+
+    while cur_lo < z_max - 1e-4 && start_idx < planar_z_eff.len() {
+        while start_idx < planar_z_eff.len()
+            && planar_z_eff
+                .get(start_idx)
+                .copied()
+                .is_some_and(|pz| pz <= cur_lo + 1e-4)
+        {
+            start_idx += 1;
+        }
+        if start_idx >= planar_z_eff.len() {
+            break;
+        }
+
+        // Fast check: can the entire remaining conformal span fit in one final band?
+        if (z_max - cur_lo) <= max_band_span_h + 1e-6 && band_ceiling_is_clear(cur_lo, full_hi) {
+            bands.push(ZBandSpec {
+                z_lo: cur_lo,
+                z_hi: full_hi,
+                is_trailing_single: false,
+            });
+            break;
+        }
+
+        // Safe floor ceiling index (>= cur_lo + safe_floor_h when available, capped below last_idx).
+        let floor_target = cur_lo + safe_floor_h.max(nom_h);
+        let mut min_hi_idx = start_idx;
+        let mut span_cap_idx = start_idx;
+        for (idx, &pz) in planar_z_eff.iter().enumerate().skip(start_idx) {
+            if pz <= floor_target + 1e-6 {
+                min_hi_idx = idx;
+            }
+            if pz <= cur_lo + max_band_span_h + 1e-6 {
+                span_cap_idx = idx;
+            } else {
+                break;
+            }
+        }
+        let low_base = min_hi_idx.min(span_cap_idx);
+        let hi_cap = span_cap_idx.min(last_idx.saturating_sub(1)).max(low_base);
+
+        // Binary search [low_base .. hi_cap] for the tallest collision-free ceiling.
+        let mut lo = low_base;
+        let mut hi = hi_cap;
+        let mut best_idx = low_base;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let cand_z = planar_z_eff.get(mid).copied().unwrap_or(full_hi);
+            if band_ceiling_is_clear(cur_lo, cand_z) {
+                best_idx = mid;
+                if mid == usize::MAX {
+                    break;
+                }
+                lo = mid + 1;
+            } else if mid == 0 {
+                break;
+            } else {
+                hi = mid - 1;
+            }
+        }
+
+        let snapped_hi = planar_z_eff.get(best_idx).copied().unwrap_or(z_max);
+        let z_hi = if best_idx >= last_idx {
+            snapped_hi.max(z_max)
+        } else {
+            snapped_hi
+        };
+        if z_hi > cur_lo + 1e-4 {
+            bands.push(ZBandSpec {
+                z_lo: cur_lo,
+                z_hi,
+                is_trailing_single: false,
+            });
+            cur_lo = z_hi;
+        } else {
+            cur_lo = snapped_hi;
+        }
+        start_idx = best_idx + 1;
     }
 
     bands
@@ -3387,17 +3643,7 @@ fn build_non_planar_paths(
         (1.5 * width_mm).max(0.60)
     };
 
-    let intra_band_env = if toolhead_env.is_isotropic_cone() {
-        toolhead_env.clone()
-    } else {
-        ToolheadEnvelope::new(
-            0.0,
-            toolhead_env.cone_deg(),
-            toolhead_env.tip_clearance_mm(),
-            toolhead_env.gantry_z_mm(),
-            toolhead_env.zones().to_vec(),
-        )
-    };
+    let intra_band_env = toolhead_env.with_tip_radius(0.0);
 
     let point_is_envelope_clear = |x: f64, y: f64, vz_abs: f64| -> bool {
         if !planar_obstructions.is_clear_envelope(x, y, vz_abs, toolhead_env) {
@@ -4485,6 +4731,8 @@ mod tests {
 
         let mut cfg = PrintConfig::default();
         cfg.machine.printer_model = Some("COREONE".to_string());
+        cfg.machine.toolhead_clearance =
+            Some(layercraft_config::ToolheadClearanceConfig::prusa_core_one_nextruder());
         cfg.non_planar.enabled = true;
         cfg.non_planar.mode = NonPlanarMode::ConformalTop;
         cfg.non_planar.conformal_layers = 2;
@@ -4571,6 +4819,8 @@ mod tests {
         let mut cfg = PrintConfig::default();
         cfg.process.print_sequence = PrintSequence::ByLayer;
         cfg.machine.printer_model = Some("COREONE".to_string());
+        cfg.machine.toolhead_clearance =
+            Some(layercraft_config::ToolheadClearanceConfig::prusa_core_one_nextruder());
         cfg.non_planar.enabled = true;
         cfg.non_planar.mode = NonPlanarMode::ConformalTop;
         cfg.non_planar.conformal_layers = 2;
@@ -4684,6 +4934,8 @@ mod tests {
         let mesh = build_steep_corner_ramp_mesh();
         let mut cfg = PrintConfig::default();
         cfg.machine.printer_model = Some("COREONE".to_string());
+        cfg.machine.toolhead_clearance =
+            Some(layercraft_config::ToolheadClearanceConfig::prusa_core_one_nextruder());
         cfg.non_planar.enabled = true;
         cfg.non_planar.mode = NonPlanarMode::ConformalTop;
         cfg.non_planar.conformal_layers = 2;
@@ -4866,6 +5118,8 @@ mod tests {
         // 2. Multi-band (COREONE with non_planar enabled).
         let mut core_cfg = PrintConfig::default();
         core_cfg.machine.printer_model = Some("COREONE".to_string());
+        core_cfg.machine.toolhead_clearance =
+            Some(layercraft_config::ToolheadClearanceConfig::prusa_core_one_nextruder());
         core_cfg.non_planar.enabled = true;
         let core_plate = slice_single_mesh(&wave, &core_cfg).unwrap();
 
@@ -4884,17 +5138,6 @@ mod tests {
             } else {
                 in_band = false;
             }
-        }
-        for (bi, b) in bands.iter().enumerate() {
-            let zs: Vec<f64> = b
-                .iter()
-                .flat_map(|l| l.paths.iter())
-                .filter(|p| p.has_non_planar_z())
-                .flat_map(|p| p.point_z_mm.iter().copied())
-                .collect();
-            let lo = zs.iter().copied().fold(f64::INFINITY, f64::min);
-            let hi = zs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            eprintln!("DEBUG band[{bi}]: layers={}, z=[{lo:.3}, {hi:.3}]", b.len());
         }
         assert!(
             bands.len() >= 2,
@@ -4971,6 +5214,10 @@ mod tests {
         ] {
             let mut cfg = PrintConfig::default();
             cfg.machine.printer_model = printer.map(str::to_string);
+            if printer == Some("COREONE") {
+                cfg.machine.toolhead_clearance =
+                    Some(layercraft_config::ToolheadClearanceConfig::prusa_core_one_nextruder());
+            }
             cfg.non_planar.enabled = true;
             cfg.non_planar.conformal_layers = n_conf;
             let plate = slice_single_mesh(&wave, &cfg).unwrap();
@@ -5266,6 +5513,8 @@ mod tests {
         let mesh = build_wavy_ramp_mesh(x0, y0, w, d, 2.15);
         let mut cfg = PrintConfig::default();
         cfg.machine.printer_model = Some("COREONE".to_string());
+        cfg.machine.toolhead_clearance =
+            Some(layercraft_config::ToolheadClearanceConfig::prusa_core_one_nextruder());
         cfg.non_planar.enabled = true;
         let plate = slice_single_mesh(&mesh, &cfg).unwrap();
 
@@ -5375,9 +5624,11 @@ mod tests {
         let y0 = 112.5_f64;
         let w = 50.0_f64;
         let d = 25.0_f64;
-        let mesh = build_wavy_ramp_mesh(x0, y0, w, d, 2.80);
+        let mesh = build_wavy_ramp_mesh(x0, y0, w, d, 3.60);
         let mut cfg = PrintConfig::default();
         cfg.machine.printer_model = Some("COREONE".to_string());
+        cfg.machine.toolhead_clearance =
+            Some(layercraft_config::ToolheadClearanceConfig::prusa_core_one_nextruder());
         cfg.non_planar.enabled = true;
         cfg.non_planar.conformal_layers = 1;
         let plate = slice_single_mesh(&mesh, &cfg).unwrap();
@@ -5397,6 +5648,100 @@ mod tests {
         assert!(
             holes.is_empty(),
             "expected 0 fine-grid (>=0.015 mm^2) seam pinholes at cl=1 on multi-band wavy ramp, got {holes:?}"
+        );
+    }
+
+    #[test]
+    fn geometry_aware_z_bands_minimize_stripes_for_clear_toolheads() {
+        let wave = build_sample_shape(SampleShape::WaveCrestTile).unwrap();
+
+        let count_bands = |layers: &[SlicedLayer]| -> usize {
+            let mut bands = 0usize;
+            let mut in_band = false;
+            for l in layers {
+                let is_np = l.paths.iter().any(|p| p.has_non_planar_z());
+                if is_np && !in_band {
+                    bands += 1;
+                    in_band = true;
+                } else if !is_np {
+                    in_band = false;
+                }
+            }
+            bands
+        };
+
+        // 1. CORE One+ 2.5D envelope on WaveCrestTile (2.4 mm span) fits in 2 bands (down from 3).
+        let mut core_cfg = PrintConfig::default();
+        core_cfg.machine.toolhead_clearance =
+            Some(layercraft_config::ToolheadClearanceConfig::prusa_core_one_nextruder());
+        core_cfg.non_planar.enabled = true;
+        let core_plate = slice_single_mesh(&wave, &core_cfg).unwrap();
+        assert_eq!(
+            count_bands(&core_plate.layers),
+            2,
+            "CORE One+ 2.5D envelope should partition WaveCrestTile into 2 minimal bands"
+        );
+
+        // 2. Open toolhead clearance (tip_clearance >= 3.0 mm, no low overhang zones) -> 1 band.
+        let mut open_cfg = PrintConfig::default();
+        open_cfg.machine.toolhead_clearance = Some(layercraft_config::ToolheadClearanceConfig {
+            tip_radius_mm: 0.4,
+            cone_deg: 57.0,
+            tip_clearance_mm: 3.0,
+            gantry_z_mm: 20.0,
+            zones: Vec::new(),
+        });
+        open_cfg.non_planar.enabled = true;
+        let open_plate = slice_single_mesh(&wave, &open_cfg).unwrap();
+        assert_eq!(
+            count_bands(&open_plate.layers),
+            1,
+            "Open 3.0 mm 57-deg clearance should keep WaveCrestTile in 1 seamless band"
+        );
+
+        let non_planar_len = |layers: &[SlicedLayer]| -> f64 {
+            layers
+                .iter()
+                .flat_map(|l| l.paths.iter())
+                .filter(|p| p.has_non_planar_z())
+                .map(|p| {
+                    p.points
+                        .windows(2)
+                        .filter_map(|w| Some(w.first()?.distance_mm(*w.get(1)?)))
+                        .sum::<f64>()
+                })
+                .sum()
+        };
+        let core_len = non_planar_len(&core_plate.layers);
+        let open_len = non_planar_len(&open_plate.layers);
+        assert!(
+            open_len >= core_len * 0.90,
+            "Open 3.0 mm 57-deg clearance should cover full WaveCrestTile without center cutout: open_len={open_len:.1}, core_len={core_len:.1}"
+        );
+
+        // 3. Gentle 1.5 mm ramp under CORE One+ fits in 1 single band (only 2-layer passes).
+        let gentle_mesh = build_wavy_ramp_mesh(100.0, 112.5, 50.0, 25.0, 1.50);
+        let gentle_plate = slice_single_mesh(&gentle_mesh, &core_cfg).unwrap();
+        assert_eq!(
+            count_bands(&gentle_plate.layers),
+            1,
+            "Gentle 1.5 mm wavy ramp should clear CORE One+ in 1 single band"
+        );
+
+        // 4. Generic isotropic cone: increasing tip clearance reduces bands on a 3.6 mm gentle ramp.
+        let tall_gentle = build_wavy_ramp_mesh(100.0, 112.5, 60.0, 30.0, 3.60);
+        let mut tight_cone = PrintConfig::default();
+        tight_cone.non_planar.enabled = true;
+        tight_cone.non_planar.nozzle_clearance_deg = 16.0;
+        tight_cone.non_planar.nozzle_tip_clearance_mm = 1.4;
+        let tight_bands =
+            count_bands(&slice_single_mesh(&tall_gentle, &tight_cone).unwrap().layers);
+        let mut tall_cone = tight_cone.clone();
+        tall_cone.non_planar.nozzle_tip_clearance_mm = 5.0;
+        let tall_bands = count_bands(&slice_single_mesh(&tall_gentle, &tall_cone).unwrap().layers);
+        assert!(
+            tight_bands >= 3 && tall_bands < tight_bands,
+            "raising generic nozzle_tip_clearance_mm should reduce bands cleanly: tight={tight_bands}, tall={tall_bands}"
         );
     }
 }

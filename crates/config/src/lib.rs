@@ -2334,19 +2334,11 @@ impl PrintConfig {
 
     /// Resolve the active 2.5D toolhead clearance envelope for this print configuration.
     ///
-    /// Uses explicit `machine.toolhead_clearance` when present, falls back to the calibrated
-    /// Prusa CORE One+ Nextruder envelope when `machine.printer_model` is `"COREONE"`, and
+    /// Uses `machine.toolhead_clearance` from the active machine profile when present, and
     /// otherwise constructs an isotropic two-slope cone from `non_planar` parameters.
     pub fn effective_toolhead_envelope(&self) -> layercraft_geom::ToolheadEnvelope {
         if let Some(tc) = &self.machine.toolhead_clearance {
             tc.to_envelope()
-        } else if self
-            .machine
-            .printer_model
-            .as_deref()
-            .is_some_and(|m| m.trim().eq_ignore_ascii_case("COREONE"))
-        {
-            layercraft_geom::ToolheadEnvelope::prusa_core_one_nextruder()
         } else {
             layercraft_geom::ToolheadEnvelope::from_cone(
                 self.non_planar.nozzle_clearance_deg,
@@ -2849,8 +2841,15 @@ mod tests {
             )
         );
 
-        // COREONE printer_model resolves to calibrated Nextruder envelope even without explicit config.
+        // `printer_model` alone does NOT hardcode a toolhead envelope; without
+        // `machine.toolhead_clearance`, it still uses the configurable generic cone.
         cfg.machine.printer_model = Some("COREONE".to_owned());
+        let cone_with_model = cfg.effective_toolhead_envelope();
+        assert!(cone_with_model.is_isotropic_cone());
+        assert_eq!(cone_with_model, cone_env);
+
+        // Explicit `machine.toolhead_clearance` (populated by CORE One+ profiles) selects the 2.5D envelope.
+        cfg.machine.toolhead_clearance = Some(ToolheadClearanceConfig::prusa_core_one_nextruder());
         let core_env = cfg.effective_toolhead_envelope();
         assert!(!core_env.is_isotropic_cone());
         assert_eq!(
