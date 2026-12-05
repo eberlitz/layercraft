@@ -971,6 +971,16 @@ fn analyze_conformal_regions(
         let mut band_cand_min_z = f64::INFINITY;
         let mut band_cand_max_z = f64::NEG_INFINITY;
 
+        let highest_untrimmed_planar = |z_surf: f64| -> f64 {
+            let cutoff = z_surf - shell_thickness + 0.02;
+            let mut best = 0.0_f64;
+            for &pz in &planar_z_eff {
+                if pz <= spec.z_hi + 1e-4 && pz < cutoff && pz > best {
+                    best = pz;
+                }
+            }
+            best
+        };
         for vy in 1..(vy_n - 1) {
             for vx in 1..(vx_n - 1) {
                 let idx = vy * vx_n + vx;
@@ -989,15 +999,13 @@ fn analyze_conformal_regions(
                             band_cand_min_z = band_cand_min_z.min(info.sample.z_mm);
                             band_cand_max_z = band_cand_max_z.max(info.sample.z_mm);
                         } else {
-                            let shelf_floor =
-                                (info.sample.z_mm - shell_thickness).clamp(0.0, spec.z_hi);
+                            let shelf_floor = highest_untrimmed_planar(info.sample.z_mm);
                             h_obs.raise_cell(vx, vy, shelf_floor);
                         }
                     } else if info.sample.z_mm > spec.z_hi + max_d_k {
-                        // Uphill future-band conformal surface: planar bulk above
-                        // `z_surf - shell_thickness` is trimmed away by `trim_planar_layers_for_conformal`.
-                        let trimmed_bulk =
-                            (info.sample.z_mm - shell_thickness).clamp(0.0, spec.z_hi);
+                        // Uphill future-band conformal surface: planar bulk at or above
+                        // `z_surf - shell_thickness + 0.02` is trimmed away by `trim_planar_layers_for_conformal`.
+                        let trimmed_bulk = highest_untrimmed_planar(info.sample.z_mm);
                         h_obs.raise_cell(vx, vy, trimmed_bulk);
                     }
                 } else {
@@ -1152,10 +1160,11 @@ fn analyze_conformal_regions(
         }
 
         // Build planar slice footprint union for this band's Z window.
+        let fp_min_z = band_cand_min_z.min(spec.z_lo - 0.25);
         let mut slice_polys = Vec::new();
         for l in planar_layers {
             let z_eff = l.z_top_mm - z_shift_mm;
-            if z_eff >= band_cand_min_z - 0.25 && z_eff <= band_cand_max_z + max_d_k + 0.25 {
+            if z_eff >= fp_min_z - 0.25 && z_eff <= band_cand_max_z + max_d_k + 0.25 {
                 slice_polys.extend(l.slice_regions.iter().cloned());
             }
         }
@@ -1194,7 +1203,9 @@ fn analyze_conformal_regions(
             {
                 spec.z_lo + d_k - seam_overlap_z
             } else {
-                spec.z_lo - seam_overlap_z
+                // Reclaim uncovered pockets just below the seam so Band b-1 obstructions
+                // never leave an uncovered moat between bands.
+                (spec.z_lo + d_k - 0.25).max(spec.z_lo - 0.25)
             }
         };
         let compute_phi_for_pass = |pass_k: usize, d_k: f64| -> Vec<f64> {
@@ -2427,17 +2438,19 @@ struct PlanarObstructionGrid {
     nx: usize,
     ny: usize,
     max_z: f64,
-    points: Vec<(f64, f64, f64)>,
+    points: Vec<(f64, f64, f64, bool)>,
     cells: Vec<Vec<usize>>,
 }
 
 impl PlanarObstructionGrid {
     fn is_clear_envelope(&self, vx: f64, vy: f64, vz: f64, env: &ToolheadEnvelope) -> bool {
         const EPS: f64 = 0.02;
+        const CONFORMAL_SEAM_EPS: f64 = 0.05;
         if self.points.is_empty() || self.max_z <= vz + EPS {
             return true;
         }
         let padded_env = env.padded(0.03);
+        let seam_r = env.tip_radius_mm() + 0.15;
         let max_dz = (self.max_z - vz).max(0.0);
         let (gx0, gx1, gy0, gy1) =
             if padded_env.gantry_z_mm().is_finite() && max_dz > padded_env.gantry_z_mm() + EPS {
@@ -2461,14 +2474,19 @@ impl PlanarObstructionGrid {
                     continue;
                 };
                 for &p_idx in cell {
-                    let Some(&(px, py, pz)) = self.points.get(p_idx) else {
+                    let Some(&(px, py, pz, is_prior_conf)) = self.points.get(p_idx) else {
                         continue;
                     };
                     let dz = pz - vz;
                     if dz <= EPS {
                         continue;
                     }
-                    if padded_env.min_dz_at(px - vx, py - vy) < dz {
+                    let dx = px - vx;
+                    let dy = py - vy;
+                    if is_prior_conf && dz <= CONFORMAL_SEAM_EPS && dx.hypot(dy) <= seam_r {
+                        continue;
+                    }
+                    if padded_env.min_dz_at(dx, dy) < dz {
                         return false;
                     }
                 }
@@ -2501,7 +2519,7 @@ fn collect_planar_obstructions(
     let mut max_y = f64::NEG_INFINITY;
     let mut max_z = f64::NEG_INFINITY;
 
-    let mut push_layer_points = |layer: &SlicedLayer, check_z_window: bool| {
+    let mut push_layer_points = |layer: &SlicedLayer, check_z_window: bool, is_prior_conf: bool| {
         if check_z_window && (layer.z_top_mm <= min_relevant_z || layer.z_top_mm > max_relevant_z) {
             return;
         }
@@ -2553,17 +2571,17 @@ fn collect_planar_obstructions(
                     max_x = max_x.max(px);
                     max_y = max_y.max(py);
                     max_z = max_z.max(pz);
-                    points.push((px, py, pz));
+                    points.push((px, py, pz, is_prior_conf));
                 }
             }
         }
     };
 
     for layer in planar_layers {
-        push_layer_points(layer, true);
+        push_layer_points(layer, true, false);
     }
     for layer in prior_conformal_layers {
-        push_layer_points(layer, false);
+        push_layer_points(layer, false, true);
     }
     for &(px, py, pz_eff) in sibling_points {
         let pz = pz_eff + z_shift_mm;
@@ -2573,7 +2591,7 @@ fn collect_planar_obstructions(
             max_x = max_x.max(px);
             max_y = max_y.max(py);
             max_z = max_z.max(pz);
-            points.push((px, py, pz));
+            points.push((px, py, pz, false));
         }
     }
 
@@ -2596,10 +2614,10 @@ fn collect_planar_obstructions(
     let nx = ((span_x / cell_size).ceil() as usize).clamp(1, 128);
     let ny = ((span_y / cell_size).ceil() as usize).clamp(1, 128);
     let mut cells: Vec<Vec<usize>> = vec![Vec::new(); nx.saturating_mul(ny)];
-    let mut dedup_points: Vec<(f64, f64, f64)> = Vec::with_capacity(points.len().min(32_768));
+    let mut dedup_points: Vec<(f64, f64, f64, bool)> = Vec::with_capacity(points.len().min(32_768));
     // Keep only the tallest obstruction Z for coincident XY samples across stacked planar layers
     // without shifting XY coordinates (<= 0.02 mm tolerance).
-    for (px, py, pz) in points {
+    for (px, py, pz, is_prior_conf) in points {
         let gx = (((px - min_x) / cell_size).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
         let gy = (((py - min_y) / cell_size).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
         let Some(cell) = cells.get_mut(gy * nx + gx) else {
@@ -2613,6 +2631,9 @@ fn collect_planar_obstructions(
             {
                 if pz > existing.2 {
                     existing.2 = pz;
+                    existing.3 = is_prior_conf;
+                } else if (pz - existing.2).abs() <= 1e-6 && !is_prior_conf {
+                    existing.3 = false;
                 }
                 merged = true;
                 break;
@@ -2620,7 +2641,7 @@ fn collect_planar_obstructions(
         }
         if !merged {
             let new_idx = dedup_points.len();
-            dedup_points.push((px, py, pz));
+            dedup_points.push((px, py, pz, is_prior_conf));
             cell.push(new_idx);
         }
     }
@@ -3197,6 +3218,125 @@ fn build_transverse_widths(
     }
 }
 
+/// Check toolhead envelope clearance against the intra-band conformal surface, optionally
+/// including non-conformal cells, without treating uphill future-band conformal cells
+/// (`z > z_surf_cap` and `slope <= max_slope_deg`) as untrimmed vertical cliffs.
+#[allow(clippy::too_many_arguments)]
+fn is_intra_band_surface_clear(
+    sampler: &TopSurfaceHeightfield,
+    x_mm: f64,
+    y_mm: f64,
+    vz_eff: f64,
+    z_cap_mm: f64,
+    z_offset_eff_mm: f64,
+    max_slope_deg: f64,
+    min_band_z_mm: f64,
+    env: &ToolheadEnvelope,
+    check_steep_non_conformal: bool,
+) -> bool {
+    const EPS: f64 = 0.02;
+    if !x_mm.is_finite()
+        || !y_mm.is_finite()
+        || !vz_eff.is_finite()
+        || !z_cap_mm.is_finite()
+        || !z_offset_eff_mm.is_finite()
+    {
+        return false;
+    }
+    let (nx, ny) = sampler.grid_dims();
+    let Some(aabb) = sampler.aabb() else {
+        return true;
+    };
+    if nx == 0 || ny == 0 || z_cap_mm <= vz_eff + EPS {
+        return true;
+    }
+    let cell_size = sampler.cell_size_mm().max(0.1);
+    let half_cell = 0.5 * cell_size;
+    let cell_margin = (0.07 * cell_size).clamp(0.02, 0.06);
+    let padded_env = env.padded(cell_margin);
+    let max_dz = (z_cap_mm - vz_eff).max(0.0);
+    let (gx0, gx1, gy0, gy1) = if env.gantry_z_mm().is_finite() && max_dz > env.gantry_z_mm() + EPS
+    {
+        (0, nx - 1, 0, ny - 1)
+    } else {
+        let max_r = env.max_xy_reach_mm(max_dz) + half_cell;
+        let gx0 = (((x_mm - max_r - aabb.min.x) / cell_size - 0.5).floor() as isize)
+            .clamp(0, (nx - 1) as isize) as usize;
+        let gx1 = (((x_mm + max_r - aabb.min.x) / cell_size - 0.5).ceil() as isize)
+            .clamp(0, (nx - 1) as isize) as usize;
+        let gy0 = (((y_mm - max_r - aabb.min.y) / cell_size - 0.5).floor() as isize)
+            .clamp(0, (ny - 1) as isize) as usize;
+        let gy1 = (((y_mm + max_r - aabb.min.y) / cell_size - 0.5).ceil() as isize)
+            .clamp(0, (ny - 1) as isize) as usize;
+        (gx0, gx1, gy0, gy1)
+    };
+    let z_surf_cap = z_cap_mm - z_offset_eff_mm.min(0.0);
+    for gy in gy0..=gy1 {
+        let cy = aabb.min.y + ((gy as f64) + 0.5) * cell_size;
+        let dy = cy - y_mm;
+        for gx in gx0..=gx1 {
+            let cx = aabb.min.x + ((gx as f64) + 0.5) * cell_size;
+            let Some(s) = sampler.sample_at(cx, cy) else {
+                continue;
+            };
+            let is_non_conformal = s.slope_deg > max_slope_deg || s.z_mm < min_band_z_mm;
+            if s.z_mm > z_surf_cap || is_non_conformal {
+                if s.z_mm > z_surf_cap && s.slope_deg <= max_slope_deg {
+                    // Qualifying uphill future-band conformal surface: its remaining planar bulk
+                    // is already validated by `Z_env` and `PlanarObstructionGrid`.
+                    continue;
+                }
+                if !check_steep_non_conformal {
+                    continue;
+                }
+                let obs_z = if s.z_mm > z_surf_cap {
+                    z_cap_mm
+                } else {
+                    s.z_mm.min(z_cap_mm)
+                };
+                let dz = obs_z - vz_eff;
+                if dz > EPS {
+                    let dx = cx - x_mm;
+                    if padded_env.min_dz_over_box(
+                        dx - half_cell,
+                        dx + half_cell,
+                        dy - half_cell,
+                        dy + half_cell,
+                    ) < dz
+                    {
+                        return false;
+                    }
+                }
+                continue;
+            }
+            let obs_z = (s.z_mm + z_offset_eff_mm).min(z_cap_mm);
+            let dz = obs_z - vz_eff;
+            if dz <= EPS {
+                continue;
+            }
+            let dx = cx - x_mm;
+            let d_xy = dx.hypot(dy);
+            if d_xy <= 0.25 {
+                continue;
+            }
+            let min_dz = if d_xy <= 1.0 {
+                env.min_dz_at(dx, dy)
+            } else {
+                padded_env.min_dz_over_box(
+                    dx - half_cell,
+                    dx + half_cell,
+                    dy - half_cell,
+                    dy + half_cell,
+                )
+            };
+            if min_dz < dz {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_non_planar_paths(
     sampler: &TopSurfaceHeightfield,
@@ -3261,10 +3401,11 @@ fn build_non_planar_paths(
         if let Some(env_ceil) = analysis.local_z_env_bilinear(band, x, y)
             && vz_eff >= env_ceil + 0.03
         {
-            // Non-conformal / above-band / sibling obstacles are strictly cleared by Z_env
+            // Non-conformal / future-band / sibling obstacles are already cleared by Z_env
             // (using the full padded envelope); check intra-band surface clearance up to
-            // max_region_z without the flat tip_radius self-intersecting sloped beads.
-            return sampler.is_envelope_clear_in_band_conformal(
+            // max_region_z without hallucinating vertical walls at future-band conformal cells.
+            return is_intra_band_surface_clear(
+                sampler,
                 x,
                 y,
                 vz_eff,
@@ -3273,9 +3414,11 @@ fn build_non_planar_paths(
                 safe_max_slope_deg,
                 min_band_z_mm,
                 &intra_band_env,
+                false,
             );
         }
-        sampler.is_envelope_clear_in_band_conformal(
+        is_intra_band_surface_clear(
+            sampler,
             x,
             y,
             vz_eff,
@@ -3284,6 +3427,7 @@ fn build_non_planar_paths(
             safe_max_slope_deg,
             min_band_z_mm,
             toolhead_env,
+            true,
         )
     };
 
@@ -4785,25 +4929,19 @@ mod tests {
         );
     }
 
-    #[test]
-    fn multi_band_wavy_ramp_has_zero_seam_pinholes_and_full_lower_pass_backing() {
+    fn build_wavy_ramp_mesh(x0: f64, y0: f64, w: f64, d: f64, z_span: f64) -> TriangleMesh {
         use layercraft_geom::{Point3, Triangle, TriangleMesh};
 
-        // 50 x 25 mm wavy sloped ramp (Z = 0.55..3.04 mm, max slope ~25 deg) similar to Kobra_3.
         let nx = 100usize;
         let ny = 50usize;
-        let x0 = 100.0_f64;
-        let y0 = 112.5_f64;
-        let w = 50.0_f64;
-        let d = 25.0_f64;
         let height_at = |x: f64, y: f64| -> f64 {
             let edge_t = ((x - x0) / w).clamp(0.0, 1.0);
             let sym_x = (2.0 * (edge_t - 0.5)).abs();
-            let base = 0.55 + 2.15 * (1.0 - sym_x.powi(2));
+            let base = 0.55 + z_span * (1.0 - sym_x.powi(2));
             let wave = 0.34
                 * (std::f64::consts::TAU * (x - x0) / 16.0).cos()
                 * (std::f64::consts::PI * (y - y0) / d).sin();
-            (base + wave).clamp(0.52, 3.04)
+            (base + wave).clamp(0.52, 0.55 + z_span + 0.34)
         };
 
         let mut tris = Vec::new();
@@ -4905,8 +5043,150 @@ mod tests {
             tris.push(Triangle::new(p(nx, iy, 0.0), p(nx, iy + 1, 0.0), tr1));
             tris.push(Triangle::new(p(nx, iy, 0.0), tr1, tr0));
         }
+        TriangleMesh::new(tris).unwrap()
+    }
 
-        let mesh = TriangleMesh::new(tris).unwrap();
+    fn rasterize_conformal_layers(
+        layers: &[&SlicedLayer],
+        bounds: (f64, f64, f64, f64),
+        cs: f64,
+        bead_r: f64,
+    ) -> (usize, usize, Vec<bool>) {
+        let (x0, y0, w, d) = bounds;
+        let gx_n = ((w / cs).floor() as usize).max(1);
+        let gy_n = ((d / cs).floor() as usize).max(1);
+        let mut grid = vec![false; gx_n * gy_n];
+        let r2 = bead_r * bead_r;
+        for l in layers {
+            for path in l.paths.iter().filter(|p| p.has_non_planar_z()) {
+                let n = path.points.len();
+                let edges = if path.closed { n } else { n.saturating_sub(1) };
+                for i in 0..edges {
+                    let (ax, ay) = path.points[i].to_mm();
+                    let (bx, by) = path.points[(i + 1) % n].to_mm();
+                    let dist = (bx - ax).hypot(by - ay);
+                    let steps = ((dist / (0.5 * cs)).ceil() as usize).max(1);
+                    for s in 0..=steps {
+                        let t = (s as f64) / (steps as f64);
+                        let px = ax + t * (bx - ax);
+                        let py = ay + t * (by - ay);
+                        let ix0 = (((px - bead_r - x0) / cs).floor() as isize)
+                            .clamp(0, (gx_n - 1) as isize)
+                            as usize;
+                        let ix1 = (((px + bead_r - x0) / cs).ceil() as isize)
+                            .clamp(0, (gx_n - 1) as isize)
+                            as usize;
+                        let iy0 = (((py - bead_r - y0) / cs).floor() as isize)
+                            .clamp(0, (gy_n - 1) as isize)
+                            as usize;
+                        let iy1 = (((py + bead_r - y0) / cs).ceil() as isize)
+                            .clamp(0, (gy_n - 1) as isize)
+                            as usize;
+                        for iy in iy0..=iy1 {
+                            let cy = y0 + ((iy as f64) + 0.5) * cs;
+                            for ix in ix0..=ix1 {
+                                let cx = x0 + ((ix as f64) + 0.5) * cs;
+                                if (cx - px).powi(2) + (cy - py).powi(2) <= r2 {
+                                    grid[iy * gx_n + ix] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (gx_n, gy_n, grid)
+    }
+
+    fn count_interior_pinholes(
+        layers: &[&SlicedLayer],
+        bounds: (f64, f64, f64, f64),
+        cs: f64,
+        bead_r: f64,
+        margin: f64,
+        min_area_mm2: f64,
+    ) -> Vec<(f64, f64, f64)> {
+        use std::collections::VecDeque;
+
+        let (x0, y0, w, d) = bounds;
+        let (gx_n, gy_n, cov) = rasterize_conformal_layers(layers, bounds, cs, bead_r);
+        let mut vis = vec![false; gx_n * gy_n];
+        let mut holes = Vec::new();
+        let cell_area = cs * cs;
+        for iy in 0..gy_n {
+            let cy = y0 + ((iy as f64) + 0.5) * cs;
+            if cy < y0 + margin || cy > y0 + d - margin {
+                continue;
+            }
+            for ix in 0..gx_n {
+                let cx = x0 + ((ix as f64) + 0.5) * cs;
+                if cx < x0 + margin || cx > x0 + w - margin {
+                    continue;
+                }
+                let idx = iy * gx_n + ix;
+                if cov[idx] || vis[idx] {
+                    continue;
+                }
+                let mut q = VecDeque::new();
+                q.push_back((ix, iy));
+                vis[idx] = true;
+                let mut count = 0usize;
+                let mut sum_x = 0.0_f64;
+                let mut sum_y = 0.0_f64;
+                let mut touches_margin = false;
+                while let Some((qx, qy)) = q.pop_front() {
+                    let px = x0 + ((qx as f64) + 0.5) * cs;
+                    let py = y0 + ((qy as f64) + 0.5) * cs;
+                    if px < x0 + margin + cs
+                        || px > x0 + w - margin - cs
+                        || py < y0 + margin + cs
+                        || py > y0 + d - margin - cs
+                    {
+                        touches_margin = true;
+                    }
+                    count += 1;
+                    sum_x += px;
+                    sum_y += py;
+                    for (dx, dy) in [(1_isize, 0_isize), (-1, 0), (0, 1), (0, -1)] {
+                        let nx = qx as isize + dx;
+                        let ny = qy as isize + dy;
+                        if nx >= 0 && nx < gx_n as isize && ny >= 0 && ny < gy_n as isize {
+                            let nux = nx as usize;
+                            let nuy = ny as usize;
+                            let n_px = x0 + ((nux as f64) + 0.5) * cs;
+                            let n_py = y0 + ((nuy as f64) + 0.5) * cs;
+                            if n_px < x0 + margin
+                                || n_px > x0 + w - margin
+                                || n_py < y0 + margin
+                                || n_py > y0 + d - margin
+                            {
+                                continue;
+                            }
+                            let nidx = nuy * gx_n + nux;
+                            if !cov[nidx] && !vis[nidx] {
+                                vis[nidx] = true;
+                                q.push_back((nux, nuy));
+                            }
+                        }
+                    }
+                }
+                let area = (count as f64) * cell_area;
+                if !touches_margin && area >= min_area_mm2 {
+                    holes.push((area, sum_x / (count as f64), sum_y / (count as f64)));
+                }
+            }
+        }
+        holes
+    }
+
+    #[test]
+    fn multi_band_wavy_ramp_has_zero_seam_pinholes_and_full_lower_pass_backing() {
+        // 50 x 25 mm wavy sloped ramp (Z = 0.55..3.04 mm, max slope ~25 deg) similar to Kobra_3.
+        let x0 = 100.0_f64;
+        let y0 = 112.5_f64;
+        let w = 50.0_f64;
+        let d = 25.0_f64;
+        let mesh = build_wavy_ramp_mesh(x0, y0, w, d, 2.15);
         let mut cfg = PrintConfig::default();
         cfg.machine.printer_model = Some("COREONE".to_string());
         cfg.non_planar.enabled = true;
@@ -4951,54 +5231,8 @@ mod tests {
             lower_layers.len()
         );
 
-        let rasterize =
-            |layers: &[&SlicedLayer], cs: f64, bead_r: f64| -> (usize, usize, Vec<bool>) {
-                let gx_n = ((w / cs).floor() as usize).max(1);
-                let gy_n = ((d / cs).floor() as usize).max(1);
-                let mut grid = vec![false; gx_n * gy_n];
-                let r2 = bead_r * bead_r;
-                for l in layers {
-                    for path in l.paths.iter().filter(|p| p.has_non_planar_z()) {
-                        let n = path.points.len();
-                        let edges = if path.closed { n } else { n.saturating_sub(1) };
-                        for i in 0..edges {
-                            let (ax, ay) = path.points[i].to_mm();
-                            let (bx, by) = path.points[(i + 1) % n].to_mm();
-                            let dist = (bx - ax).hypot(by - ay);
-                            let steps = ((dist / (0.5 * cs)).ceil() as usize).max(1);
-                            for s in 0..=steps {
-                                let t = (s as f64) / (steps as f64);
-                                let px = ax + t * (bx - ax);
-                                let py = ay + t * (by - ay);
-                                let ix0 = (((px - bead_r - x0) / cs).floor() as isize)
-                                    .clamp(0, (gx_n - 1) as isize)
-                                    as usize;
-                                let ix1 = (((px + bead_r - x0) / cs).ceil() as isize)
-                                    .clamp(0, (gx_n - 1) as isize)
-                                    as usize;
-                                let iy0 = (((py - bead_r - y0) / cs).floor() as isize)
-                                    .clamp(0, (gy_n - 1) as isize)
-                                    as usize;
-                                let iy1 = (((py + bead_r - y0) / cs).ceil() as isize)
-                                    .clamp(0, (gy_n - 1) as isize)
-                                    as usize;
-                                for iy in iy0..=iy1 {
-                                    let cy = y0 + ((iy as f64) + 0.5) * cs;
-                                    for ix in ix0..=ix1 {
-                                        let cx = x0 + ((ix as f64) + 0.5) * cs;
-                                        if (cx - px).powi(2) + (cy - py).powi(2) <= r2 {
-                                            grid[iy * gx_n + ix] = true;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                (gx_n, gy_n, grid)
-            };
-
-        let (gx_n, gy_n, top_cov) = rasterize(&top_layers, 0.15, 0.22);
+        let (gx_n, gy_n, top_cov) =
+            rasterize_conformal_layers(&top_layers, (x0, y0, w, d), 0.15, 0.22);
         let mut uncovered_pinholes = 0usize;
         for iy in 0..gy_n {
             let cy = y0 + ((iy as f64) + 0.5) * 0.15;
@@ -5020,8 +5254,16 @@ mod tests {
             "expected 0 uncovered interior cells on multi-band wavy ramp, got {uncovered_pinholes}"
         );
 
-        let (lx_n, ly_n, k1_cov) = rasterize(&top_layers, 0.50, 0.30);
-        let (_, _, k0_cov) = rasterize(&lower_layers, 0.50, 0.30);
+        let fine_top_holes =
+            count_interior_pinholes(&top_layers, (x0, y0, w, d), 0.08, 0.19, 0.60, 0.015);
+        assert!(
+            fine_top_holes.is_empty(),
+            "expected 0 fine-grid (>=0.015 mm^2) top-pass pinholes on cl=2 wavy ramp, got {fine_top_holes:?}"
+        );
+
+        let (lx_n, ly_n, k1_cov) =
+            rasterize_conformal_layers(&top_layers, (x0, y0, w, d), 0.50, 0.30);
+        let (_, _, k0_cov) = rasterize_conformal_layers(&lower_layers, (x0, y0, w, d), 0.50, 0.30);
         let mut k1_count = 0usize;
         let mut both_count = 0usize;
         for iy in 0..ly_n {
@@ -5047,6 +5289,37 @@ mod tests {
             backing_ratio >= 0.98,
             "expected >= 98% lower-pass k=0 backing under top pass k=1, got {:.2}% ({both_count}/{k1_count})",
             backing_ratio * 100.0
+        );
+    }
+
+    #[test]
+    fn multi_band_wavy_ramp_cl1_fine_grid_has_zero_seam_pinholes() {
+        let x0 = 100.0_f64;
+        let y0 = 112.5_f64;
+        let w = 50.0_f64;
+        let d = 25.0_f64;
+        let mesh = build_wavy_ramp_mesh(x0, y0, w, d, 2.80);
+        let mut cfg = PrintConfig::default();
+        cfg.machine.printer_model = Some("COREONE".to_string());
+        cfg.non_planar.enabled = true;
+        cfg.non_planar.conformal_layers = 1;
+        let plate = slice_single_mesh(&mesh, &cfg).unwrap();
+
+        let np_layers: Vec<&SlicedLayer> = plate
+            .layers
+            .iter()
+            .filter(|l| l.paths.iter().any(|p| p.has_non_planar_z()))
+            .collect();
+        assert!(
+            np_layers.len() >= 3,
+            "expected >= 3 multi-band conformal layers at cl=1 on wavy COREONE ramp, got {}",
+            np_layers.len()
+        );
+
+        let holes = count_interior_pinholes(&np_layers, (x0, y0, w, d), 0.08, 0.19, 0.60, 0.015);
+        assert!(
+            holes.is_empty(),
+            "expected 0 fine-grid (>=0.015 mm^2) seam pinholes at cl=1 on multi-band wavy ramp, got {holes:?}"
         );
     }
 }
