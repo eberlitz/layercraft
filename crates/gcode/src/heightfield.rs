@@ -290,7 +290,7 @@ impl PrintedHeightfield {
                         let dx = cell.x - nx;
                         let dy = cell.y - ny;
                         let d_xy = dx.hypot(dy);
-                        let max_adj_slope = env.cone_deg().min(30.5).to_radians().tan();
+                        let max_adj_slope = env.cone_deg().min(30.75).to_radians().tan();
                         let max_adj_dz = (d_xy * max_adj_slope).clamp(0.22, 0.45);
                         if d_xy <= local_skip_r && cell.max_z <= nz + max_adj_dz {
                             continue;

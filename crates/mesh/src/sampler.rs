@@ -351,7 +351,20 @@ impl TopSurfaceHeightfield {
                         dy_signed + half_cell,
                     )
                 } else {
-                    padded_env.min_dz_at(dx_signed, dy_signed)
+                    let d_xy = dx_signed.hypot(dy_signed);
+                    if d_xy <= 0.25 {
+                        continue;
+                    }
+                    if d_xy <= 1.0 {
+                        env.min_dz_at(dx_signed, dy_signed)
+                    } else {
+                        padded_env.min_dz_over_box(
+                            dx_signed - half_cell,
+                            dx_signed + half_cell,
+                            dy_signed - half_cell,
+                            dy_signed + half_cell,
+                        )
+                    }
                 };
                 if min_dz < dz {
                     return false;
