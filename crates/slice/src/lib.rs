@@ -2193,9 +2193,50 @@ fn slice_raw_layers_internal(
             } else {
                 intersection(&prep.internal_solid, &prev_final_sparse_region)?
             };
+            let infill_here = per_layer_infill_areas
+                .get(idx)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+
+            let filtered_raw_ib = if raw_ib.is_empty() {
+                Vec::new()
+            } else {
+                let miter_join = JoinType::Miter { limit: 2.0 };
+                let min_bridge_r = (1.6 * solid_w).clamp(0.65, 0.90);
+                let wide_core = offset(&raw_ib, mm_to_nm(-min_bridge_r)?, miter_join)?;
+                let wide_ib = if wide_core.is_empty() {
+                    Vec::new()
+                } else {
+                    let reopened = offset(&wide_core, mm_to_nm(min_bridge_r + 0.25)?, miter_join)?;
+                    intersection(&raw_ib, &reopened)?
+                };
+                let frontier_ib = if prep.sparse_region.is_empty() {
+                    Vec::new()
+                } else {
+                    let halo_join = JoinType::Round {
+                        arc_tolerance_nm: mm_to_nm(0.04)?,
+                    };
+                    let sparse_halo = offset(
+                        &prep.sparse_region,
+                        mm_to_nm(min_bridge_r * 2.2)?,
+                        halo_join,
+                    )?;
+                    let mut f_ib = intersection(&raw_ib, &sparse_halo)?;
+                    f_ib.retain(|ex| ex.area_mm2() >= 0.8);
+                    f_ib
+                };
+                match (wide_ib.is_empty(), frontier_ib.is_empty()) {
+                    (true, true) => Vec::new(),
+                    (false, true) => wide_ib,
+                    (true, false) => frontier_ib,
+                    (false, false) => {
+                        union(&[wide_ib.as_slice(), frontier_ib.as_slice()].concat())?
+                    }
+                }
+            };
 
             let mut extended_ib_mask: Vec<ExPolygon> = Vec::new();
-            if raw_ib.is_empty() {
+            if filtered_raw_ib.is_empty() {
                 if !prep.internal_solid.is_empty() {
                     paths.extend(generate_rectilinear_hatch(
                         &prep.internal_solid,
@@ -2211,20 +2252,28 @@ fn slice_raw_layers_internal(
                     )?);
                 }
             } else {
-                let anchor_mm = 2.0 * solid_w;
+                let sparse_pitch =
+                    (sparse_w / layer_out.dominant_infill_density.max(0.05)).clamp(1.5, 8.0);
+                let anchor_mm = 1.5 * solid_w;
                 let expanded_ib = offset(
-                    &raw_ib,
+                    &filtered_raw_ib,
                     mm_to_nm(anchor_mm)?,
                     JoinType::Miter { limit: 2.0 },
                 )?;
-                let mut anchored_ib = intersection(&prep.internal_solid, &expanded_ib)?;
-                let infill_here = per_layer_infill_areas
-                    .get(idx)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
+                let close_join = JoinType::Round {
+                    arc_tolerance_nm: mm_to_nm(0.04)?,
+                };
+                let close_r = (1.15 * sparse_pitch).clamp(2.2, 4.0);
+                let close_pos_nm = mm_to_nm(close_r)?;
+                let close_neg_nm = mm_to_nm(-close_r)?;
+                let smoothed_expanded_ib = offset(&expanded_ib, close_pos_nm, close_join)
+                    .ok()
+                    .filter(|d| !d.is_empty())
+                    .and_then(|d| offset(&d, close_neg_nm, close_join).ok())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(expanded_ib);
+                let mut anchored_ib = intersection(&prep.internal_solid, &smoothed_expanded_ib)?;
 
-                let sparse_pitch =
-                    (sparse_w / layer_out.dominant_infill_density.max(0.05)).clamp(1.5, 8.0);
                 // Promote tiny trapped sparse pockets inside bridge rings so small roofs close solidly.
                 let mut small_holes: Vec<ExPolygon> = Vec::new();
                 for ex in &anchored_ib {
@@ -6845,12 +6894,12 @@ fn point_in_region(region: &[ExPolygon], p: Point2) -> bool {
     region.iter().any(|ex| ex.contains_point(p))
 }
 
-struct HatchSeg {
-    row: i64,
-    u0: f64,
-    u1: f64,
+pub(crate) struct HatchSeg {
+    pub(crate) row: i64,
+    pub(crate) u0: f64,
+    pub(crate) u1: f64,
     u_mid: f64,
-    v_mid: f64,
+    pub(crate) v_mid: f64,
     pa: Point2,
     pb: Point2,
 }
@@ -7199,16 +7248,16 @@ fn scanline_intersect_ring(
     }
 }
 
-struct HatchSegmentsGrid {
-    cos_a: f64,
-    sin_a: f64,
-    k_start: i64,
-    count: usize,
-    segs: Vec<HatchSeg>,
+pub(crate) struct HatchSegmentsGrid {
+    pub(crate) cos_a: f64,
+    pub(crate) sin_a: f64,
+    pub(crate) k_start: i64,
+    pub(crate) count: usize,
+    pub(crate) segs: Vec<HatchSeg>,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn extract_rectilinear_hatch_segments(
+pub(crate) fn extract_rectilinear_hatch_segments(
     region: &[ExPolygon],
     angle_rad: f64,
     spacing_mm: f64,
@@ -7383,6 +7432,7 @@ impl SparseSegGrid {
         sin_a: f64,
         u_lo: f64,
         u_hi: f64,
+        grazing_tol: f64,
     ) -> Vec<f64> {
         let mut hits = Vec::new();
         if u_hi <= u_lo + 1e-6 || self.segs.is_empty() {
@@ -7427,7 +7477,7 @@ impl SparseSegGrid {
                     let t = ((vk - va) / dv).clamp(0.0, 1.0);
                     ua + t * (ub - ua)
                 }
-            } else if da.abs() <= 0.18 || db.abs() <= 0.18 {
+            } else if da.abs() <= grazing_tol || db.abs() <= grazing_tol {
                 if da.abs() <= db.abs() { ua } else { ub }
             } else {
                 continue;
@@ -7441,7 +7491,7 @@ impl SparseSegGrid {
     }
 }
 
-fn build_scanline_row_hits(
+pub(crate) fn build_scanline_row_hits(
     region: &[ExPolygon],
     cos_a: f64,
     sin_a: f64,
@@ -7631,6 +7681,11 @@ fn generate_anchored_internal_bridges(
     let prev_solid_mask = MaskClipIndex::from_regions(prev_solid_support);
     let sparse_grid = SparseSegGrid::from_paths(prev_sparse_paths);
     let snap_tol = 0.50 * solid_w;
+    let grazing_tol = if matches!(infill_pattern, InfillPattern::Gyroid | InfillPattern::Cubic) {
+        0.32
+    } else {
+        0.18
+    };
     let max_ext = (2.5 * sparse_pitch_mm).clamp(4.0, 14.0);
     let min_seg_mm = (0.2 * solid_w).min(0.08);
     let half_w = 0.5 * solid_w;
@@ -7748,8 +7803,14 @@ fn generate_anchored_internal_bridges(
                         best_u = Some(best_u.map_or(anchor_u, |b| b.max(anchor_u)));
                     }
                 }
-                let sp_hits = sparse_grid
-                    .scanline_hits_in_u_range(seg.v_mid, cos_a, sin_a, search_lo, seg.u0);
+                let sp_hits = sparse_grid.scanline_hits_in_u_range(
+                    seg.v_mid,
+                    cos_a,
+                    sin_a,
+                    search_lo,
+                    seg.u0,
+                    grazing_tol,
+                );
                 if let Some(&nearest_sp) = sp_hits.last() {
                     let anchor_u = (nearest_sp - 0.5 * sparse_w).max(c_lo);
                     best_u = Some(best_u.map_or(anchor_u, |b| b.max(anchor_u)));
@@ -7771,8 +7832,14 @@ fn generate_anchored_internal_bridges(
                         best_u = Some(best_u.map_or(anchor_u, |b| b.min(anchor_u)));
                     }
                 }
-                let sp_hits = sparse_grid
-                    .scanline_hits_in_u_range(seg.v_mid, cos_a, sin_a, seg.u1, search_hi);
+                let sp_hits = sparse_grid.scanline_hits_in_u_range(
+                    seg.v_mid,
+                    cos_a,
+                    sin_a,
+                    seg.u1,
+                    search_hi,
+                    grazing_tol,
+                );
                 if let Some(&nearest_sp) = sp_hits.first() {
                     let anchor_u = (nearest_sp + 0.5 * sparse_w).min(c_hi);
                     best_u = Some(best_u.map_or(anchor_u, |b| b.min(anchor_u)));
@@ -7807,7 +7874,8 @@ fn generate_anchored_internal_bridges(
             }
         }
 
-        let mut merged_segs: Vec<HatchSeg> = Vec::new();
+        let mut merged_per_row: std::collections::BTreeMap<i64, Vec<(f64, f64, f64)>> =
+            std::collections::BTreeMap::new();
         for (row, mut ivs) in per_row {
             ivs.sort_by(|a, b| a.1.total_cmp(&b.1));
             let mut merged: Vec<(f64, f64, f64)> = Vec::new();
@@ -7820,7 +7888,234 @@ fn generate_anchored_internal_bridges(
                     merged.push((vk, u0, u1));
                 }
             }
-            for (vk, u0, u1) in merged {
+            if !merged.is_empty() {
+                merged_per_row.insert(row, merged);
+            }
+        }
+
+        let row_keys: Vec<i64> = merged_per_row.keys().copied().collect();
+        for _pass in 0..2 {
+            let prev_snapshot = merged_per_row.clone();
+            for &row in &row_keys {
+                let row_off = (row - k_start).max(0) as usize;
+                let row_infill = infill_row_hits
+                    .get(row_off)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let row_solid = solid_row_hits
+                    .get(row_off)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let Some(row_ivs) = merged_per_row.get_mut(&row) else {
+                    continue;
+                };
+                for (vk, u0_ref, u1_ref) in row_ivs.iter_mut() {
+                    let u0 = *u0_ref;
+                    let u1 = *u1_ref;
+                    let vk_val = *vk;
+                    let (c_lo, c_hi) = containing_chord_in_row(row_infill, 0.5 * (u0 + u1), u0, u1);
+
+                    let mut prev_u0_min: Option<f64> = None;
+                    let mut prev_u1_max: Option<f64> = None;
+                    for d_row in [1_i64, 2] {
+                        if let Some(nbs) = prev_snapshot.get(&(row - d_row)) {
+                            for &(_, nb_u0, nb_u1) in nbs {
+                                if nb_u1 >= u0 - 0.5 && nb_u0 <= u1 + 0.5 {
+                                    prev_u0_min = Some(prev_u0_min.map_or(nb_u0, |b| b.min(nb_u0)));
+                                    prev_u1_max = Some(prev_u1_max.map_or(nb_u1, |b| b.max(nb_u1)));
+                                }
+                            }
+                        }
+                    }
+
+                    let mut next_u0_min: Option<f64> = None;
+                    let mut next_u1_max: Option<f64> = None;
+                    for d_row in [1_i64, 2] {
+                        if let Some(nbs) = prev_snapshot.get(&(row + d_row)) {
+                            for &(_, nb_u0, nb_u1) in nbs {
+                                if nb_u1 >= u0 - 0.5 && nb_u0 <= u1 + 0.5 {
+                                    next_u0_min = Some(next_u0_min.map_or(nb_u0, |b| b.min(nb_u0)));
+                                    next_u1_max = Some(next_u1_max.map_or(nb_u1, |b| b.max(nb_u1)));
+                                }
+                            }
+                        }
+                    }
+
+                    // High-end notch fill between longer adjacent bridge rows.
+                    if let (Some(p_hi), Some(n_hi)) = (prev_u1_max, next_u1_max) {
+                        let target_hi = p_hi.min(n_hi).min(c_hi);
+                        if target_hi > u1 + 0.6 * solid_w {
+                            let min_anchor = (target_hi - 0.35).max(u1);
+                            let search_hi = (target_hi + sparse_pitch_mm).min(c_hi);
+                            let mut snapped_hi: Option<f64> = None;
+                            for &[s0, s1] in row_solid.as_chunks::<2>().0 {
+                                if s1 >= min_anchor && s0 <= search_hi {
+                                    let cand = if s0 <= min_anchor {
+                                        target_hi.min(s1)
+                                    } else {
+                                        (s0 + solid_w).min(s1)
+                                    }
+                                    .clamp(u1, c_hi);
+                                    if cand >= min_anchor {
+                                        snapped_hi = Some(snapped_hi.map_or(cand, |b| b.min(cand)));
+                                    }
+                                }
+                            }
+                            let sp_hits = sparse_grid.scanline_hits_in_u_range(
+                                vk_val,
+                                cos_a,
+                                sin_a,
+                                min_anchor,
+                                search_hi,
+                                grazing_tol,
+                            );
+                            if let Some(&nearest_sp) = sp_hits.first() {
+                                let cand = (nearest_sp + 0.5 * sparse_w).min(c_hi);
+                                if cand >= min_anchor {
+                                    snapped_hi = Some(snapped_hi.map_or(cand, |b| b.min(cand)));
+                                }
+                            }
+                            if snapped_hi.is_none() && c_hi - target_hi <= 0.6 {
+                                snapped_hi = Some(c_hi);
+                            }
+                            if snapped_hi.is_none()
+                                && let Ok(t_pt) = Point2::from_mm(
+                                    target_hi * cos_a - vk_val * sin_a,
+                                    target_hi * sin_a + vk_val * cos_a,
+                                )
+                            {
+                                let (tx, ty) = t_pt.to_mm();
+                                if prev_solid_mask.contains_point(t_pt)
+                                    || sparse_grid.min_dist_to_pt(tx, ty) <= snap_tol
+                                {
+                                    snapped_hi = Some(target_hi);
+                                }
+                            }
+                            if let Some(shi) = snapped_hi
+                                && shi > *u1_ref + 0.05
+                                && shi <= c_hi + 1e-6
+                            {
+                                let shi_clamped = shi.min(c_hi);
+                                let v0 = vk_val - half_w;
+                                let v1 = vk_val + half_w;
+                                let corners = [
+                                    (*u1_ref, v0),
+                                    (shi_clamped, v0),
+                                    (shi_clamped, v1),
+                                    (*u1_ref, v1),
+                                ];
+                                let mut pts = Vec::with_capacity(4);
+                                for (uu, vv) in corners {
+                                    pts.push(Point2::from_mm(
+                                        uu * cos_a - vv * sin_a,
+                                        uu * sin_a + vv * cos_a,
+                                    )?);
+                                }
+                                let mut strip_poly = Polygon::new(pts);
+                                strip_poly.ensure_ccw();
+                                poly_extended_strips.push(ExPolygon::new(strip_poly, Vec::new()));
+                                *u1_ref = shi_clamped;
+                            }
+                        }
+                    }
+
+                    // Low-end notch fill between longer adjacent bridge rows.
+                    if let (Some(p_lo), Some(n_lo)) = (prev_u0_min, next_u0_min) {
+                        let cur_u0 = *u0_ref;
+                        let target_lo = p_lo.max(n_lo).max(c_lo);
+                        if target_lo < cur_u0 - 0.6 * solid_w {
+                            let max_anchor = (target_lo + 0.35).min(cur_u0);
+                            let search_lo = (target_lo - sparse_pitch_mm).max(c_lo);
+                            let mut snapped_lo: Option<f64> = None;
+                            for &[s0, s1] in row_solid.as_chunks::<2>().0 {
+                                if s0 <= max_anchor && s1 >= search_lo {
+                                    let cand = if s1 >= max_anchor {
+                                        target_lo.max(s0)
+                                    } else {
+                                        (s1 - solid_w).max(s0)
+                                    }
+                                    .clamp(c_lo, cur_u0);
+                                    if cand <= max_anchor {
+                                        snapped_lo = Some(snapped_lo.map_or(cand, |b| b.max(cand)));
+                                    }
+                                }
+                            }
+                            let sp_hits = sparse_grid.scanline_hits_in_u_range(
+                                vk_val,
+                                cos_a,
+                                sin_a,
+                                search_lo,
+                                max_anchor,
+                                grazing_tol,
+                            );
+                            if let Some(&nearest_sp) = sp_hits.last() {
+                                let cand = (nearest_sp - 0.5 * sparse_w).max(c_lo);
+                                if cand <= max_anchor {
+                                    snapped_lo = Some(snapped_lo.map_or(cand, |b| b.max(cand)));
+                                }
+                            }
+                            if snapped_lo.is_none() && target_lo - c_lo <= 0.6 {
+                                snapped_lo = Some(c_lo);
+                            }
+                            if snapped_lo.is_none()
+                                && let Ok(t_pt) = Point2::from_mm(
+                                    target_lo * cos_a - vk_val * sin_a,
+                                    target_lo * sin_a + vk_val * cos_a,
+                                )
+                            {
+                                let (tx, ty) = t_pt.to_mm();
+                                if prev_solid_mask.contains_point(t_pt)
+                                    || sparse_grid.min_dist_to_pt(tx, ty) <= snap_tol
+                                {
+                                    snapped_lo = Some(target_lo);
+                                }
+                            }
+                            if let Some(slo) = snapped_lo
+                                && slo < cur_u0 - 0.05
+                                && slo >= c_lo - 1e-6
+                            {
+                                let slo_clamped = slo.max(c_lo);
+                                let v0 = vk_val - half_w;
+                                let v1 = vk_val + half_w;
+                                let corners = [
+                                    (slo_clamped, v0),
+                                    (cur_u0, v0),
+                                    (cur_u0, v1),
+                                    (slo_clamped, v1),
+                                ];
+                                let mut pts = Vec::with_capacity(4);
+                                for (uu, vv) in corners {
+                                    pts.push(Point2::from_mm(
+                                        uu * cos_a - vv * sin_a,
+                                        uu * sin_a + vv * cos_a,
+                                    )?);
+                                }
+                                let mut strip_poly = Polygon::new(pts);
+                                strip_poly.ensure_ccw();
+                                poly_extended_strips.push(ExPolygon::new(strip_poly, Vec::new()));
+                                *u0_ref = slo_clamped;
+                            }
+                        }
+                    }
+                }
+
+                row_ivs.sort_by(|a, b| a.1.total_cmp(&b.1));
+                let taken = std::mem::take(row_ivs);
+                for (vk, u0, u1) in taken {
+                    if let Some(last) = row_ivs.last_mut()
+                        && u0 <= last.2 + 0.25 * solid_w
+                    {
+                        last.2 = last.2.max(u1);
+                    } else {
+                        row_ivs.push((vk, u0, u1));
+                    }
+                }
+            }
+        }
+
+        let mut merged_segs: Vec<HatchSeg> = Vec::new();
+        for (row, ivs) in merged_per_row {
+            for (vk, u0, u1) in ivs {
                 let ax = u0 * cos_a - vk * sin_a;
                 let ay = u0 * sin_a + vk * cos_a;
                 let bx = u1 * cos_a - vk * sin_a;
@@ -7892,9 +8187,25 @@ fn generate_anchored_internal_bridges(
         ));
     }
 
-    all_paths.retain(|p| non_planar::polyline_length_mm(&p.points, p.closed) >= 1.0);
+    all_paths.retain(|p| {
+        let tot_len = non_planar::polyline_length_mm(&p.points, p.closed);
+        if tot_len < 1.0 {
+            return false;
+        }
+        if tot_len < 2.5 {
+            let max_seg = p
+                .points
+                .windows(2)
+                .filter_map(|w| Some(w.first()?.distance_mm(*w.get(1)?)))
+                .fold(0.0_f64, f64::max);
+            if max_seg < 0.85 {
+                return false;
+            }
+        }
+        true
+    });
 
-    let extended_mask = if extension_strips.is_empty() {
+    let raw_extended_mask = if extension_strips.is_empty() {
         anchored_ib.to_vec()
     } else {
         let strip_u = union(&extension_strips)?;
@@ -7905,6 +8216,30 @@ fn generate_anchored_internal_bridges(
             let clipped = intersection(&raw_mask, infill_here)?;
             union(&[anchored_ib, clipped.as_slice()].concat())?
         }
+    };
+    let extended_mask = if raw_extended_mask.is_empty() {
+        raw_extended_mask
+    } else {
+        let crack_join = JoinType::Round {
+            arc_tolerance_nm: mm_to_nm(0.03)?,
+        };
+        let crack_pos_nm = mm_to_nm(0.22)?;
+        let crack_neg_nm = mm_to_nm(-0.22)?;
+        let closed = offset(&raw_extended_mask, crack_pos_nm, crack_join)
+            .ok()
+            .filter(|d| !d.is_empty())
+            .and_then(|dilated| offset(&dilated, crack_neg_nm, crack_join).ok())
+            .filter(|s| !s.is_empty())
+            .and_then(|s| {
+                if infill_here.is_empty() {
+                    Ok(s)
+                } else {
+                    intersection(&s, infill_here)
+                }
+                .ok()
+            })
+            .filter(|s| !s.is_empty());
+        closed.unwrap_or(raw_extended_mask)
     };
 
     Ok((all_paths, extended_mask))
@@ -10381,6 +10716,41 @@ mod tests {
             frac >= 0.95,
             "expected >= 95% anchored InternalBridge endpoints on L25..35, got {anchored_ends}/{total_ends} ({:.1}%)",
             frac * 100.0
+        );
+
+        let mut max_ib_paths = 0usize;
+        let mut detached_micro_crumbs = 0usize;
+        for layer in plate
+            .layers
+            .iter()
+            .take(plate.layers.len().min(36))
+            .skip(27)
+        {
+            let ib_paths: Vec<&ExtrusionPath> = layer
+                .paths
+                .iter()
+                .filter(|p| p.role == ExtrusionRole::InternalBridge)
+                .collect();
+            max_ib_paths = max_ib_paths.max(ib_paths.len());
+            for p in ib_paths {
+                let tot_len = non_planar::polyline_length_mm(&p.points, p.closed);
+                let max_seg = p
+                    .points
+                    .windows(2)
+                    .map(|w| w[0].distance_mm(w[1]))
+                    .fold(0.0_f64, f64::max);
+                if tot_len < 2.5 && max_seg < 0.85 {
+                    detached_micro_crumbs += 1;
+                }
+            }
+        }
+        assert!(
+            max_ib_paths <= 32,
+            "expected bounded InternalBridge fragmentation on L27..35 (<= 32 paths/layer), got {max_ib_paths}"
+        );
+        assert_eq!(
+            detached_micro_crumbs, 0,
+            "expected 0 detached InternalBridge micro-crumbs on L27..35, got {detached_micro_crumbs}"
         );
     }
 
