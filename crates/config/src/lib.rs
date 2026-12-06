@@ -346,6 +346,11 @@ pub struct MachineConfig {
     pub layer_change_gcode: Option<String>,
     /// Emit object boundary & definition markers (`EXCLUDE_OBJECT_*` / `M486`) when slicing objects.
     pub label_objects: bool,
+    /// Fixed per-print startup & teardown overhead in seconds (heating, homing, heat soak,
+    /// mesh bed leveling, purge line, end park) added to total estimated print time.
+    pub startup_overhead_s: f64,
+    /// Calibration multiplier applied to motion/extrusion time (`1.0` = unscaled kinematics).
+    pub time_estimate_scale: f64,
 }
 
 impl Default for MachineConfig {
@@ -376,6 +381,8 @@ impl Default for MachineConfig {
             end_gcode: None,
             layer_change_gcode: None,
             label_objects: true,
+            startup_overhead_s: 0.0,
+            time_estimate_scale: 1.0,
         }
     }
 }
@@ -1470,6 +1477,22 @@ impl PrintConfig {
             "machine.min_travel_for_retract_mm",
             self.machine.min_travel_for_retract_mm,
         )?;
+        if !self.machine.startup_overhead_s.is_finite()
+            || !(0.0..=7200.0).contains(&self.machine.startup_overhead_s)
+        {
+            return Err(ConfigError::Invalid {
+                field: "machine.startup_overhead_s",
+                reason: "must be finite and within 0.0..=7200.0",
+            });
+        }
+        if !self.machine.time_estimate_scale.is_finite()
+            || !(0.25..=4.0).contains(&self.machine.time_estimate_scale)
+        {
+            return Err(ConfigError::Invalid {
+                field: "machine.time_estimate_scale",
+                reason: "must be finite and within 0.25..=4.0",
+            });
+        }
         if self.machine.thumbnails.len() > 4 {
             return Err(ConfigError::Invalid {
                 field: "machine.thumbnails",
@@ -2931,6 +2954,30 @@ mod tests {
             mutate(&mut tc);
             bad.machine.toolhead_clearance = Some(tc);
             assert!(bad.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn machine_time_calibration_defaults_serde_and_bounds() {
+        let rt_empty: MachineConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(rt_empty.startup_overhead_s, 0.0);
+        assert_eq!(rt_empty.time_estimate_scale, 1.0);
+
+        let mut ok = PrintConfig::default();
+        assert!(ok.validate().is_ok());
+        ok.machine.startup_overhead_s = 500.0;
+        ok.machine.time_estimate_scale = 1.15;
+        assert!(ok.validate().is_ok());
+
+        for bad_overhead in [-1.0, 7200.1, f64::NAN, f64::INFINITY] {
+            let mut cfg = PrintConfig::default();
+            cfg.machine.startup_overhead_s = bad_overhead;
+            assert!(cfg.validate().is_err());
+        }
+        for bad_scale in [0.0, 0.24, 4.01, -1.0, f64::NAN] {
+            let mut cfg = PrintConfig::default();
+            cfg.machine.time_estimate_scale = bad_scale;
+            assert!(cfg.validate().is_err());
         }
     }
 }

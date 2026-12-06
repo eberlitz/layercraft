@@ -260,20 +260,24 @@ pub fn icon_button(
 
 /// Sleek pill toggle switch (`32×18` px).
 pub fn toggle_switch(ui: &mut Ui, p: &ThemePalette, on: &mut bool) -> Response {
+    let enabled = ui.is_enabled();
     let (rect, mut resp) = ui.allocate_exact_size(vec2(32.0, 18.0), Sense::click());
-    if resp.clicked() {
+    if enabled && resp.clicked() {
         *on = !*on;
         resp.mark_changed();
     }
     if ui.is_rect_visible(rect) {
         let how_on = ui.ctx().animate_bool_responsive(resp.id, *on);
         let radius = rect.height() * 0.5;
-        let track_fill = if *on { p.accent } else { p.bg_input };
-        let track_stroke = if *on {
-            Stroke::new(1.0, p.accent)
-        } else {
-            Stroke::new(1.0, p.border_strong)
-        };
+        let mut track_fill = if *on { p.accent } else { p.bg_input };
+        let mut track_stroke_col = if *on { p.accent } else { p.border_strong };
+        let mut knob_col = if *on { p.accent_text } else { p.text_secondary };
+        if !enabled {
+            track_fill = track_fill.gamma_multiply(0.45);
+            track_stroke_col = track_stroke_col.gamma_multiply(0.45);
+            knob_col = knob_col.gamma_multiply(0.45);
+        }
+        let track_stroke = Stroke::new(1.0, track_stroke_col);
         ui.painter().rect(
             rect,
             CornerRadius::same(radius.round() as u8),
@@ -284,7 +288,6 @@ pub fn toggle_switch(ui: &mut Ui, p: &ThemePalette, on: &mut bool) -> Response {
         let x0 = rect.left() + radius;
         let x1 = rect.right() - radius;
         let cx = emath::lerp(x0..=x1, how_on);
-        let knob_col = if *on { p.accent_text } else { p.text_secondary };
         ui.painter()
             .circle_filled(pos2(cx, rect.center().y), radius - 3.0, knob_col);
     }
@@ -317,14 +320,25 @@ pub fn setting_row_diff_scoped(
     label: &str,
     hint: Option<&str>,
     is_plate_override: bool,
+    disabled_reason: Option<&str>,
     control: impl FnOnce(&mut Ui),
 ) -> bool {
-    setting_row_diff_with_shadow(ui, p, label, hint, is_plate_override, None, control)
-        == DiffRowAction::Reset
+    setting_row_diff_with_shadow(
+        ui,
+        p,
+        label,
+        hint,
+        is_plate_override,
+        None,
+        disabled_reason,
+        control,
+    ) == DiffRowAction::Reset
 }
 
 /// Key/control row that also surfaces an inline clickable `Plate` pill when a Project-scope
-/// setting is shadowed by an active-plate override.
+/// setting is shadowed by an active-plate override, and disables inactive controls with an
+/// explanatory hover tooltip when `disabled_reason` is `Some(...)`.
+#[allow(clippy::too_many_arguments)]
 pub fn setting_row_diff_with_shadow(
     ui: &mut Ui,
     p: &ThemePalette,
@@ -332,6 +346,7 @@ pub fn setting_row_diff_with_shadow(
     hint: Option<&str>,
     is_plate_override: bool,
     plate_shadow_value: Option<&str>,
+    disabled_reason: Option<&str>,
     control: impl FnOnce(&mut Ui),
 ) -> DiffRowAction {
     let mut action = DiffRowAction::None;
@@ -342,6 +357,13 @@ pub fn setting_row_diff_with_shadow(
     };
     ui.horizontal(|ui| {
         ui.set_min_height(24.0);
+        let label_color = if disabled_reason.is_some() {
+            p.text_muted
+        } else if hint.is_some() {
+            highlight
+        } else {
+            p.text_secondary
+        };
         if let Some(hint) = hint {
             let (dot_rect, dot_resp) = ui.allocate_exact_size(vec2(8.0, 14.0), Sense::hover());
             if ui.is_rect_visible(dot_rect) {
@@ -354,9 +376,12 @@ pub fn setting_row_diff_with_shadow(
                 format!("Modified from preset ({hint})")
             };
             dot_resp.on_hover_text(hover);
-            ui.label(RichText::new(label).color(highlight));
-        } else {
-            ui.label(RichText::new(label).color(p.text_secondary));
+        }
+        let label_resp = ui.add(
+            egui::Label::new(RichText::new(label).color(label_color)).sense(Sense::hover()),
+        );
+        if let Some(reason) = disabled_reason {
+            label_resp.on_hover_text(reason);
         }
         if !is_plate_override && let Some(plate_val) = plate_shadow_value {
             let tip = format!(
@@ -393,7 +418,17 @@ pub fn setting_row_diff_with_shadow(
                     action = DiffRowAction::Reset;
                 }
             }
-            control(ui);
+            if let Some(reason) = disabled_reason {
+                let inner = ui.add_enabled_ui(false, |ui| {
+                    control(ui);
+                });
+                let tip_id = ui.scope_id().with(("disabled_tip", label));
+                ui.interact(inner.response.rect, tip_id, Sense::hover())
+                    .on_hover_text(reason);
+                inner.response.on_disabled_hover_text(reason);
+            } else {
+                control(ui);
+            }
         });
     });
     action

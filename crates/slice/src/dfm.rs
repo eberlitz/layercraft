@@ -907,6 +907,18 @@ pub fn analyze_printability(
     let total_filament_mass_g =
         total_filament_volume_mm3 * 1e-3 * config.filament.density_g_cm3.max(0.0);
 
+    let time_scale = if config.machine.time_estimate_scale.is_finite() {
+        config.machine.time_estimate_scale.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    let startup_overhead_s = if sliced.is_some() && config.machine.startup_overhead_s.is_finite() {
+        config.machine.startup_overhead_s.max(0.0)
+    } else {
+        0.0
+    };
+    total_estimated_time_s = total_estimated_time_s * time_scale + startup_overhead_s;
+
     let by_feature = role_totals
         .into_iter()
         .map(|(role, (len, vol, time_s))| {
@@ -920,7 +932,7 @@ pub fn analyze_printability(
                 length_mm: len,
                 volume_mm3: vol,
                 volume_percent: pct,
-                estimated_time_s: time_s,
+                estimated_time_s: time_s * time_scale,
             }
         })
         .collect();
@@ -1758,5 +1770,30 @@ mod tests {
                 .iter()
                 .any(|w| w.category == IssueCategory::Overhang)
         );
+    }
+
+    #[test]
+    fn dfm_report_applies_machine_startup_overhead_and_time_scale() {
+        let mut tris = Vec::new();
+        add_box(&mut tris, 0.0, 20.0, 0.0, 20.0, 0.0, 4.0);
+        let mesh = prepare_for_plate(&TriangleMesh::new(tris).unwrap(), 250.0, 250.0).unwrap();
+        let base_cfg = PrintConfig::default();
+        let sliced = crate::slice_single_mesh(&mesh, &base_cfg).unwrap();
+        let base_rep = analyze_printability(&mesh, Some(&sliced), &base_cfg);
+        assert!(base_rep.total_estimated_time_s > 0.0);
+
+        let mut cal_cfg = base_cfg.clone();
+        cal_cfg.machine.startup_overhead_s = 500.0;
+        cal_cfg.machine.time_estimate_scale = 1.25;
+        let cal_rep = analyze_printability(&mesh, Some(&sliced), &cal_cfg);
+        assert!(
+            (cal_rep.total_estimated_time_s - (base_rep.total_estimated_time_s * 1.25 + 500.0))
+                .abs()
+                < 1e-4
+        );
+        for (bf, cf) in base_rep.by_feature.iter().zip(cal_rep.by_feature.iter()) {
+            assert_eq!(bf.role, cf.role);
+            assert!((cf.estimated_time_s - bf.estimated_time_s * 1.25).abs() < 1e-4);
+        }
     }
 }

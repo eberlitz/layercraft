@@ -90,6 +90,8 @@ pub struct PrintStatistics {
     #[serde(default)]
     pub first_layer_time_s: f64,
     #[serde(default)]
+    pub startup_overhead_s: f64,
+    #[serde(default)]
     pub objects_info_json: Option<String>,
 }
 
@@ -228,6 +230,16 @@ pub fn emit_gcode(plate: &SlicedPlate, config: &PrintConfig) -> Result<GcodeOutp
     let mut out = String::with_capacity(64 * 1024);
     let fil_area = filament_area_mm2(config.filament.diameter_mm);
     let bounds = compute_print_bounds(plate, config);
+    let startup_overhead_s = if config.machine.startup_overhead_s.is_finite() {
+        config.machine.startup_overhead_s.max(0.0)
+    } else {
+        0.0
+    };
+    let time_scale = if config.machine.time_estimate_scale.is_finite() {
+        config.machine.time_estimate_scale.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
     let total_est_time_s: f64 = plate
         .layers
         .iter()
@@ -294,10 +306,13 @@ pub fn emit_gcode(plate: &SlicedPlate, config: &PrintConfig) -> Result<GcodeOutp
     }
 
     if config.machine.emit_progress_m73 {
-        let total_min = (total_est_time_s.max(0.0) / 60.0).ceil() as u64;
+        let initial_motion_s = total_est_time_s.max(0.0) * time_scale;
+        let total_min = ((initial_motion_s + startup_overhead_s) / 60.0).ceil() as u64;
         writeln!(out, "M73 P0 R{total_min}").map_err(|_| GcodeError::FormatError)?;
         if config.machine.flavor == GcodeFlavor::MarlinBuddy {
-            let silent_min = (estimate_silent_time_s(total_est_time_s) / 60.0).ceil() as u64;
+            let silent_min = ((estimate_silent_time_s(initial_motion_s) + startup_overhead_s)
+                / 60.0)
+                .ceil() as u64;
             writeln!(out, "M73 Q0 S{silent_min}").map_err(|_| GcodeError::FormatError)?;
         }
     }
@@ -497,7 +512,7 @@ pub fn emit_gcode(plate: &SlicedPlate, config: &PrintConfig) -> Result<GcodeOutp
             } else {
                 ((layer_seq_idx * 99) / total_layers.max(1)).min(99) as u8
             };
-            let rem_s = (total_est_time_s - elapsed_est_s).max(0.0);
+            let rem_s = (total_est_time_s - elapsed_est_s).max(0.0) * time_scale;
             let rem_min = (rem_s / 60.0).ceil() as u64;
             writeln!(out, "M73 P{pct} R{rem_min}").map_err(|_| GcodeError::FormatError)?;
             if config.machine.flavor == GcodeFlavor::MarlinBuddy {
@@ -931,10 +946,16 @@ pub fn emit_gcode(plate: &SlicedPlate, config: &PrintConfig) -> Result<GcodeOutp
         writeln!(out, "M84").map_err(|_| GcodeError::FormatError)?;
     }
 
+    for fs in feature_stats.values_mut() {
+        fs.estimated_time_s *= time_scale;
+    }
     let total_vol = total_e_mm * fil_area;
     let total_weight = total_vol * 0.001 * config.filament.density_g_cm3;
-    let silent_time_s = estimate_silent_time_s(total_time_s);
-    let first_layer_silent_time_s = estimate_silent_time_s(first_layer_time_s);
+    let calibrated_motion_time_s = total_time_s * time_scale;
+    let calibrated_total_time_s = calibrated_motion_time_s + startup_overhead_s;
+    let calibrated_first_layer_time_s = first_layer_time_s * time_scale;
+    let silent_time_s = estimate_silent_time_s(calibrated_motion_time_s) + startup_overhead_s;
+    let first_layer_silent_time_s = estimate_silent_time_s(calibrated_first_layer_time_s);
     let objects_info_json = format_objects_info_json(&plate.objects);
 
     if let Some(ref json) = objects_info_json {
@@ -950,7 +971,7 @@ pub fn emit_gcode(plate: &SlicedPlate, config: &PrintConfig) -> Result<GcodeOutp
     writeln!(
         out,
         "; estimated printing time (normal mode) = {}",
-        format_duration_hms(total_time_s)
+        format_duration_hms(calibrated_total_time_s)
     )
     .map_err(|_| GcodeError::FormatError)?;
     writeln!(
@@ -962,7 +983,7 @@ pub fn emit_gcode(plate: &SlicedPlate, config: &PrintConfig) -> Result<GcodeOutp
     writeln!(
         out,
         "; estimated first layer printing time (normal mode) = {}",
-        format_duration_hms(first_layer_time_s)
+        format_duration_hms(calibrated_first_layer_time_s)
     )
     .map_err(|_| GcodeError::FormatError)?;
     writeln!(
@@ -1040,9 +1061,10 @@ pub fn emit_gcode(plate: &SlicedPlate, config: &PrintConfig) -> Result<GcodeOutp
             filament_volume_mm3: total_vol,
             filament_weight_g: total_weight,
             travel_distance_mm: total_travel_mm,
-            estimated_time_s: total_time_s,
+            estimated_time_s: calibrated_total_time_s,
             features: feature_stats,
-            first_layer_time_s,
+            first_layer_time_s: calibrated_first_layer_time_s,
+            startup_overhead_s,
             objects_info_json,
         },
     })
@@ -7942,5 +7964,85 @@ M84
         assert!(rep.safety.is_clean(), "safety={:?}", rep.safety);
         assert_eq!(rep.nozzle_cone_collisions, 0);
         assert_eq!(rep.travel_toolhead_collisions, 0);
+    }
+
+    #[test]
+    fn startup_overhead_and_time_scale_calibrate_stats_and_m73() {
+        let cube = make_box(20.0, 20.0, 4.0);
+        let mut base_cfg = PrintConfig::default();
+        base_cfg.machine.flavor = GcodeFlavor::MarlinBuddy;
+        base_cfg.machine.emit_progress_m73 = true;
+        let plate = slice_single_mesh(&cube, &base_cfg).unwrap();
+
+        let base_out = emit_gcode(&plate, &base_cfg).unwrap();
+        assert_eq!(base_out.stats.startup_overhead_s, 0.0);
+
+        let mut oh_cfg = base_cfg.clone();
+        oh_cfg.machine.startup_overhead_s = 500.0;
+        let oh_out = emit_gcode(&plate, &oh_cfg).unwrap();
+        assert!((oh_out.stats.startup_overhead_s - 500.0).abs() < 1e-9);
+        assert!(
+            ((oh_out.stats.estimated_time_s - base_out.stats.estimated_time_s) - 500.0).abs()
+                < 1e-6,
+            "overhead should add exact 500s: base={} oh={}",
+            base_out.stats.estimated_time_s,
+            oh_out.stats.estimated_time_s
+        );
+        assert!(
+            (oh_out.stats.first_layer_time_s - base_out.stats.first_layer_time_s).abs() < 1e-6,
+            "first_layer_time_s must exclude startup overhead"
+        );
+        let parse_m73_r = |gcode: &str| -> Vec<u64> {
+            gcode
+                .lines()
+                .filter_map(|l| {
+                    let t = l.trim();
+                    if t.starts_with("M73 P") {
+                        t.split_whitespace()
+                            .find_map(|tok| tok.strip_prefix('R'))
+                            .and_then(|v| v.parse::<u64>().ok())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        let base_m73 = parse_m73_r(&base_out.gcode);
+        let oh_m73 = parse_m73_r(&oh_out.gcode);
+        assert!(
+            oh_m73[0] >= base_m73[0] + 8,
+            "base={base_m73:?} oh={oh_m73:?}"
+        );
+        // Layer 0+ M73 remaining minutes only track motion time, not startup overhead.
+        assert_eq!(&oh_m73[1..], &base_m73[1..]);
+
+        // Silent-mode footer should include unscaled 500s overhead too.
+        let silent_base_s = estimate_silent_time_s(base_out.stats.estimated_time_s);
+        let expected_silent_oh = format_duration_hms(silent_base_s + 500.0);
+        assert!(
+            oh_out.gcode.contains(&format!(
+                "; estimated printing time (silent mode) = {expected_silent_oh}"
+            )),
+            "expected silent footer {expected_silent_oh}"
+        );
+
+        // Scaling factor 1.25 multiplies motion, first-layer, and feature times without scaling overhead.
+        let mut sc_cfg = oh_cfg.clone();
+        sc_cfg.machine.time_estimate_scale = 1.25;
+        let sc_out = emit_gcode(&plate, &sc_cfg).unwrap();
+        let expected_total = base_out.stats.estimated_time_s * 1.25 + 500.0;
+        assert!(
+            (sc_out.stats.estimated_time_s - expected_total).abs() < 1e-4,
+            "got {} expected {expected_total}",
+            sc_out.stats.estimated_time_s
+        );
+        assert!(
+            (sc_out.stats.first_layer_time_s - base_out.stats.first_layer_time_s * 1.25).abs()
+                < 1e-4
+        );
+        for (name, base_feat) in &base_out.stats.features {
+            let sc_feat = sc_out.stats.features.get(name).unwrap();
+            assert!((sc_feat.estimated_time_s - base_feat.estimated_time_s * 1.25).abs() < 1e-4);
+        }
     }
 }

@@ -1622,6 +1622,20 @@ fn apply_machine_settings(
         ctx.mark_applied(k);
     }
 
+    if let Some((k, v)) = ctx.get_primary(s, &["startup_overhead_s", "print_startup_overhead_s"])
+        && !is_nil_value(v)
+    {
+        cfg.machine.startup_overhead_s = parse_f64_val(k, v)?;
+        ctx.mark_applied(k);
+    }
+
+    if let Some((k, v)) = ctx.get_primary(s, &["time_estimate_scale", "print_time_scale"])
+        && !is_nil_value(v)
+    {
+        cfg.machine.time_estimate_scale = parse_f64_val(k, v)?;
+        ctx.mark_applied(k);
+    }
+
     Ok(())
 }
 
@@ -3429,6 +3443,16 @@ fn populate_machine_profile_settings(
     {
         settings.insert("toolhead_clearance".to_owned(), val);
     }
+    insert_str(
+        settings,
+        "startup_overhead_s",
+        fmt_profile_f64(m.startup_overhead_s),
+    );
+    insert_str(
+        settings,
+        "time_estimate_scale",
+        fmt_profile_f64(m.time_estimate_scale),
+    );
 }
 
 fn populate_filament_profile_settings(
@@ -4527,6 +4551,7 @@ fn builtin_preset_documents() -> Vec<ProfileDocument> {
                 "travel_speed": "250",
                 "remaining_times": "1",
                 "label_objects": "1",
+                "startup_overhead_s": "500",
                 "thumbnails": ["16x16/QOI", "313x173/QOI", "480x240/QOI", "380x285/PNG"],
                 "machine_start_gcode": concat!(
                     "M17\n",
@@ -4621,6 +4646,7 @@ fn builtin_preset_documents() -> Vec<ProfileDocument> {
                 "travel_speed": "300",
                 "remaining_times": "1",
                 "label_objects": "1",
+                "startup_overhead_s": "500",
                 "thumbnails": ["16x16/QOI", "313x173/QOI", "480x240/QOI", "380x285/PNG"],
                 "machine_start_gcode": concat!(
                     "M17\n",
@@ -6767,5 +6793,46 @@ mod tests {
                 res.config.machine.toolhead_clearance
             );
         }
+    }
+
+    #[test]
+    fn core_one_presets_and_user_profiles_roundtrip_time_calibration() {
+        let lib = ProfileLibrary::with_builtin_presets();
+        for machine in [
+            "LayerCraft CORE One+ HF 0.4mm",
+            "LayerCraft CORE One+ HF 0.2mm",
+        ] {
+            let res = lib
+                .build_print_config(&PrintConfig::default(), Some(machine), None, None)
+                .unwrap();
+            assert!((res.config.machine.startup_overhead_s - 500.0).abs() < 1e-6);
+            assert!((res.config.machine.time_estimate_scale - 1.0).abs() < 1e-6);
+        }
+
+        for generic in [
+            "LayerCraft Generic Klipper 250mm",
+            "LayerCraft Generic Marlin 220mm",
+        ] {
+            let res = lib
+                .build_print_config(&PrintConfig::default(), Some(generic), None, None)
+                .unwrap();
+            assert_eq!(res.config.machine.startup_overhead_s, 0.0);
+            assert_eq!(res.config.machine.time_estimate_scale, 1.0);
+        }
+
+        let mut custom_cfg = PrintConfig::default();
+        custom_cfg.machine.startup_overhead_s = 360.0;
+        custom_cfg.machine.time_estimate_scale = 1.12;
+        let doc =
+            profile_document_from_config(ProfileKind::Machine, "CustomCalRT", &custom_cfg).unwrap();
+        let mut rt_lib = ProfileLibrary::new();
+        rt_lib.add_document(doc);
+        let rt = rt_lib
+            .build_print_config(&PrintConfig::default(), Some("CustomCalRT"), None, None)
+            .unwrap();
+        assert!(rt.warnings.is_empty(), "{:?}", rt.warnings);
+        assert!(rt.unmapped_keys.is_empty(), "{:?}", rt.unmapped_keys);
+        assert!((rt.config.machine.startup_overhead_s - 360.0).abs() < 1e-6);
+        assert!((rt.config.machine.time_estimate_scale - 1.12).abs() < 1e-6);
     }
 }

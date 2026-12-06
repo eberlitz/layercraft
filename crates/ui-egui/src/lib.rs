@@ -6139,4 +6139,203 @@ mod tests {
         app.sync_after_external_command("plates.patch_overrides");
         assert_eq!(app.settings_scope, SettingsScope::ActivePlate);
     }
+
+    #[test]
+    fn context_aware_disabled_reasons_cover_precedence_and_all_tabs_render() {
+        use layercraft_config::{
+            DraftShieldMode, IroningType, SupportStyle, ToolheadClearanceConfig, WallGenerator,
+            ZHopType,
+        };
+        use sidebar::setting_disabled_reason;
+
+        let mut cfg = PrintConfig::default();
+
+        // Adaptive layer height off -> sub-fields disabled; on -> enabled.
+        cfg.process.adaptive_layer_height.enabled = false;
+        assert!(
+            setting_disabled_reason(&cfg, "process.adaptive_layer_height.quality", false).is_some()
+        );
+        cfg.process.adaptive_layer_height.enabled = true;
+        assert!(
+            setting_disabled_reason(&cfg, "process.adaptive_layer_height.quality", false).is_none()
+        );
+
+        // Wall loops <= 1 -> one wall on top unused; 0 walls -> overlap unused.
+        cfg.process.wall_loops = 1;
+        assert!(setting_disabled_reason(&cfg, "process.only_one_wall_top", false).is_some());
+        assert!(
+            setting_disabled_reason(&cfg, "process.infill_wall_overlap_ratio", false).is_none()
+        );
+        cfg.process.wall_loops = 0;
+        assert!(
+            setting_disabled_reason(&cfg, "process.infill_wall_overlap_ratio", false).is_some()
+        );
+        cfg.process.wall_loops = 2;
+        assert!(setting_disabled_reason(&cfg, "process.only_one_wall_top", false).is_none());
+
+        // Arachne vs Classic gap fill.
+        cfg.process.wall_generator = WallGenerator::Arachne;
+        cfg.process.gap_fill_enabled = true;
+        assert!(
+            setting_disabled_reason(&cfg, "process.gap_fill_enabled", false)
+                .unwrap()
+                .contains("Arachne")
+        );
+        assert!(setting_disabled_reason(&cfg, "process.gap_fill_speed_mm_s", false).is_some());
+        cfg.process.wall_generator = WallGenerator::Classic;
+        assert!(setting_disabled_reason(&cfg, "process.gap_fill_enabled", false).is_none());
+        assert!(setting_disabled_reason(&cfg, "process.gap_fill_speed_mm_s", false).is_none());
+        cfg.process.gap_fill_enabled = false;
+        assert!(setting_disabled_reason(&cfg, "process.gap_fill_speed_mm_s", false).is_some());
+
+        // Sparse infill pattern at 0% and 100%.
+        cfg.process.sparse_infill_density = 0.0;
+        assert!(setting_disabled_reason(&cfg, "process.sparse_infill_pattern", false).is_some());
+        cfg.process.sparse_infill_density = 1.0;
+        assert!(setting_disabled_reason(&cfg, "process.sparse_infill_pattern", false).is_some());
+        cfg.process.sparse_infill_density = 0.15;
+        assert!(setting_disabled_reason(&cfg, "process.sparse_infill_pattern", false).is_none());
+
+        // Raft bypasses Brim; Full-height Draft shield overrides Skirt height.
+        cfg.process.raft_layers = 2;
+        assert!(setting_disabled_reason(&cfg, "process.brim_type", false).is_some());
+        assert!(setting_disabled_reason(&cfg, "process.brim_width_mm", false).is_some());
+        cfg.process.raft_layers = 0;
+        assert!(setting_disabled_reason(&cfg, "process.brim_type", false).is_none());
+        cfg.process.draft_shield = DraftShieldMode::Enabled;
+        assert!(setting_disabled_reason(&cfg, "process.skirt_height_layers", false).is_some());
+        cfg.process.draft_shield = DraftShieldMode::Limited;
+        assert!(setting_disabled_reason(&cfg, "process.skirt_height_layers", false).is_none());
+
+        // Bridges, Overhangs, Fan max = 0, Slowdown layer time = 0.
+        cfg.process.detect_bridges = false;
+        assert!(setting_disabled_reason(&cfg, "process.bridge_speed_mm_s", false).is_some());
+        assert!(setting_disabled_reason(&cfg, "filament.bridge_fan_percent", false).is_some());
+        cfg.process.detect_overhangs = false;
+        assert!(setting_disabled_reason(&cfg, "process.overhang_threshold_deg", false).is_some());
+        assert!(setting_disabled_reason(&cfg, "process.overhang_4_4_speed_mm_s", false).is_some());
+        cfg.filament.fan_max_percent = 0;
+        assert!(
+            setting_disabled_reason(&cfg, "filament.disable_fan_first_layers", false).is_some()
+        );
+        cfg.filament.slow_down_layer_time_s = 0.0;
+        assert!(
+            setting_disabled_reason(&cfg, "filament.slow_down_min_speed_mm_s", false).is_some()
+        );
+
+        // Supports off vs SupportEnforcer vs Tree style.
+        cfg.process.support.enabled = false;
+        cfg.process.support.style = SupportStyle::Grid;
+        assert!(setting_disabled_reason(&cfg, "process.support.style", false).is_some());
+        assert!(setting_disabled_reason(&cfg, "process.support.style", true).is_none());
+        assert!(
+            setting_disabled_reason(&cfg, "process.support.base_pattern_spacing_mm", true)
+                .is_none()
+        );
+        cfg.process.support.style = SupportStyle::Tree;
+        assert!(
+            setting_disabled_reason(&cfg, "process.support.base_pattern_spacing_mm", true)
+                .unwrap()
+                .contains("Tree")
+        );
+
+        // Finish: Ironing, Scarf, Arcs, Non-Planar + 2.5D Toolhead Clearance precedence.
+        cfg.process.ironing.mode = IroningType::Off;
+        assert!(setting_disabled_reason(&cfg, "process.ironing.flow_ratio", false).is_some());
+        cfg.process.scarf_seam.enabled = false;
+        assert!(setting_disabled_reason(&cfg, "process.scarf_seam.length_mm", false).is_some());
+        cfg.process.arc_fitting = false;
+        assert!(setting_disabled_reason(&cfg, "process.arc_tolerance_mm", false).is_some());
+
+        cfg.machine.toolhead_clearance = Some(ToolheadClearanceConfig::prusa_core_one_nextruder());
+        cfg.non_planar.enabled = true;
+        assert!(
+            setting_disabled_reason(&cfg, "non_planar.nozzle_clearance_deg", false)
+                .unwrap()
+                .contains("2.5D")
+        );
+        assert!(setting_disabled_reason(&cfg, "non_planar.max_slope_deg", false).is_none());
+        cfg.non_planar.enabled = false;
+        assert!(setting_disabled_reason(&cfg, "non_planar.max_slope_deg", false).is_some());
+
+        // Filament overrides shadow machine retraction/wipe/z-hop, plus zero retraction / combing off.
+        cfg.filament.retraction_length_mm = Some(0.5);
+        assert!(setting_disabled_reason(&cfg, "machine.retraction_length_mm", false).is_some());
+        cfg.filament.retraction_length_mm = None;
+        cfg.machine.retraction_length_mm = 0.0;
+        assert!(setting_disabled_reason(&cfg, "machine.wipe_on_retract", false).is_some());
+        assert!(setting_disabled_reason(&cfg, "process.reduce_infill_retraction", false).is_some());
+        cfg.machine.retraction_length_mm = 0.7;
+        cfg.machine.wipe_on_retract = false;
+        assert!(setting_disabled_reason(&cfg, "machine.wipe_distance_mm", false).is_some());
+        cfg.filament.z_hop_mm = Some(0.4);
+        assert!(setting_disabled_reason(&cfg, "machine.z_hop_mm", false).is_some());
+        cfg.filament.z_hop_mm = None;
+        cfg.machine.z_hop_mm = 0.0;
+        assert!(setting_disabled_reason(&cfg, "machine.z_hop_type", false).is_some());
+        cfg.filament.z_hop_type = Some(ZHopType::Slope);
+        assert!(
+            setting_disabled_reason(&cfg, "machine.z_hop_type", false)
+                .unwrap()
+                .contains("Filament")
+        );
+        cfg.process.avoid_crossing_perimeters = false;
+        assert!(
+            setting_disabled_reason(
+                &cfg,
+                "process.avoid_crossing_perimeters_max_detour_mm",
+                false
+            )
+            .is_some()
+        );
+
+        // Headless UI render across every tab + Preview HUD with calibrated CORE One+ HF 0.4mm.
+        let mut app = LayerCraftApp::new(Some(SampleShape::Cube20));
+        execute(
+            &mut app.session,
+            "profile.apply",
+            serde_json::json!({
+                "machine": "LayerCraft CORE One+ HF 0.4mm",
+                "filament": "LayerCraft PETG (0.4mm HF Nozzle)",
+                "process": "LayerCraft 0.20mm Balanced (0.4mm HF)",
+                "reset_to_defaults": true
+            }),
+        )
+        .unwrap();
+        app.sync_after_external_command("profile.apply");
+        assert!((app.session.config.machine.startup_overhead_s - 500.0).abs() < 1e-6);
+        app.run_slice();
+        let stats = &app.session.last_gcode.as_ref().unwrap().stats;
+        assert!((stats.startup_overhead_s - 500.0).abs() < 1e-6);
+        // Hardware sign-off Cube 20mm PETG HF is ~22m 53s; calibrated estimate is ~22m-24m.
+        assert!(
+            (1100.0..=1700.0).contains(&stats.estimated_time_s),
+            "expected calibrated CORE One+ Cube20 estimate near 22m 53s, got {:.1}s ({})",
+            stats.estimated_time_s,
+            LayerCraftApp::format_estimated_time(stats.estimated_time_s)
+        );
+
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        app.view_mode = ViewMode::Preview;
+        app.show_legend_hud = true;
+        for tab in [
+            SidebarTab::Quality,
+            SidebarTab::Strength,
+            SidebarTab::Speed,
+            SidebarTab::Support,
+            SidebarTab::Finish,
+            SidebarTab::Machine,
+        ] {
+            app.sidebar_tab = tab;
+            let mut out = ctx.run_ui(raw_input.clone(), |ui| app.render_ui(ui));
+            out.textures_delta.clear();
+        }
+    }
 }

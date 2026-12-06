@@ -209,6 +209,8 @@ fn human_label_for_path(path: &str) -> String {
         "machine.start_gcode" => return "Start G-code".to_owned(),
         "machine.end_gcode" => return "End G-code".to_owned(),
         "machine.layer_change_gcode" => return "Layer change G-code".to_owned(),
+        "machine.startup_overhead_s" => return "Startup overhead".to_owned(),
+        "machine.time_estimate_scale" => return "Time estimate scale".to_owned(),
         "machine.toolhead_clearance" => return "Toolhead clearance".to_owned(),
         "machine.toolhead_clearance.tip_radius_mm" => return "Nozzle tip radius".to_owned(),
         "machine.toolhead_clearance.cone_deg" => return "Nozzle cone angle".to_owned(),

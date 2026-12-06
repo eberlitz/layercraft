@@ -2559,6 +2559,208 @@ fn render_settings_cards_for(
     rendered
 }
 
+pub(crate) fn setting_disabled_reason(
+    cfg: &PrintConfig,
+    path: &str,
+    has_support_enforcer: bool,
+) -> Option<&'static str> {
+    match path {
+        "process.adaptive_layer_height.min_layer_height_mm"
+        | "process.adaptive_layer_height.max_layer_height_mm"
+        | "process.adaptive_layer_height.quality"
+        | "process.adaptive_layer_height.smooth_radius_mm"
+        | "process.adaptive_layer_height.max_step_ratio"
+            if !cfg.process.adaptive_layer_height.enabled =>
+        {
+            Some(
+                "Disabled because Adaptive layer height is off. Enable Adaptive layer height above to configure.",
+            )
+        }
+        "process.only_one_wall_top" if cfg.process.wall_loops <= 1 => {
+            Some("Unused when Wall loops is 0 or 1 (top surface already has at most one wall).")
+        }
+        "process.gap_fill_enabled"
+        | "process.gap_fill_speed_mm_s"
+        | "process.gap_fill_min_width_mm"
+            if cfg.process.wall_generator == WallGenerator::Arachne =>
+        {
+            Some(
+                "Unused under Arachne wall generator (Arachne fills narrow gaps automatically with variable-width walls). Switch Wall generator to Classic to use Gap fill.",
+            )
+        }
+        "process.gap_fill_speed_mm_s" | "process.gap_fill_min_width_mm"
+            if !cfg.process.gap_fill_enabled =>
+        {
+            Some("Disabled because Gap fill is off. Enable Gap fill above to configure.")
+        }
+        "process.sparse_infill_pattern" if cfg.process.sparse_infill_density <= 0.0 => {
+            Some("Unused when Infill density is 0%.")
+        }
+        "process.sparse_infill_pattern" if cfg.process.sparse_infill_density >= 0.999 => {
+            Some("Unused at 100% Infill density (printed as solid infill).")
+        }
+        "process.infill_wall_overlap_ratio" if cfg.process.wall_loops == 0 => {
+            Some("Unused when Wall loops is 0 (no perimeter walls to overlap).")
+        }
+        "process.brim_type"
+        | "process.brim_width_mm"
+        | "process.brim_ear_diameter_mm"
+        | "process.brim_ear_max_angle_deg"
+        | "process.brim_object_gap_mm"
+            if cfg.process.raft_layers > 0 =>
+        {
+            Some("Bypassed while Raft layers > 0. Set Raft layers to 0 to use a Brim.")
+        }
+        "process.skirt_height_layers" if cfg.process.draft_shield == DraftShieldMode::Enabled => {
+            Some(
+                "Overridden by Full-height Draft shield (skirt extends to the full height of the part).",
+            )
+        }
+        "process.small_perimeter_speed_mm_s" if cfg.process.small_perimeter_threshold_mm <= 0.0 => {
+            Some("Disabled because Small perimeter radius is 0 mm.")
+        }
+        "process.bridge_speed_mm_s"
+        | "process.bridge_flow_ratio"
+        | "filament.bridge_fan_percent"
+            if !cfg.process.detect_bridges =>
+        {
+            Some(
+                "Disabled because Detect bridges is off. Enable Detect bridges above to configure.",
+            )
+        }
+        "process.overhang_threshold_deg"
+        | "process.overhang_speed_mm_s"
+        | "process.overhang_1_4_speed_mm_s"
+        | "process.overhang_2_4_speed_mm_s"
+        | "process.overhang_4_4_speed_mm_s"
+            if !cfg.process.detect_overhangs =>
+        {
+            Some(
+                "Disabled because Detect overhangs is off. Enable Detect overhangs above to configure.",
+            )
+        }
+        "filament.disable_fan_first_layers" if cfg.filament.fan_max_percent == 0 => {
+            Some("Unused when Fan max is 0% (part cooling fan is always off).")
+        }
+        "filament.slow_down_min_speed_mm_s" if cfg.filament.slow_down_layer_time_s <= 0.0 => Some(
+            "Unused when Slowdown layer time is 0 s. Increase Slowdown layer time above to enable cooling slowdown.",
+        ),
+        "process.outer_wall_max_speed_step_mm_s" if !cfg.process.outer_wall_speed_smoothing => {
+            Some(
+                "Disabled because Smooth wall transitions is off. Enable Smooth wall transitions above to configure.",
+            )
+        }
+        "process.support.style"
+        | "process.support.on_build_plate_only"
+        | "process.support.threshold_angle_deg"
+        | "process.support.top_z_distance_mm"
+        | "process.support.xy_distance_mm"
+        | "process.support.base_pattern_spacing_mm"
+        | "process.support.interface_layers"
+        | "process.support.tree.max_branch_angle_deg"
+        | "process.support.tree.tip_diameter_mm"
+        | "process.support.tree.branch_diameter_mm"
+        | "process.support.tree.max_trunk_diameter_mm"
+        | "process.support.tree.branch_distance_mm"
+        | "process.support.tree.branch_wall_loops"
+        | "process.support.tree.trunk_base_flare_mm"
+            if !cfg.process.support.enabled && !has_support_enforcer =>
+        {
+            Some(
+                "Disabled because Supports are off (and no Support Enforcer modifier is on this plate). Enable Supports above to configure.",
+            )
+        }
+        "process.support.base_pattern_spacing_mm"
+            if cfg.process.support.style == SupportStyle::Tree =>
+        {
+            Some(
+                "Unused under Tree (Organic) supports — configure Branch distance in the Tree Supports card below.",
+            )
+        }
+        "process.ironing.flow_ratio"
+        | "process.ironing.line_spacing_mm"
+        | "process.ironing.inset_mm"
+        | "process.ironing.speed_mm_s"
+            if cfg.process.ironing.mode == IroningType::Off =>
+        {
+            Some(
+                "Disabled because Ironing mode is Off. Select Topmost surface or All top surfaces above to configure.",
+            )
+        }
+        "process.scarf_seam.length_mm"
+        | "process.scarf_seam.steps"
+        | "process.scarf_seam.start_height_ratio"
+        | "process.scarf_seam.flow_ratio"
+            if !cfg.process.scarf_seam.enabled =>
+        {
+            Some("Disabled because Scarf seams are off. Enable Scarf seams above to configure.")
+        }
+        "process.arc_tolerance_mm" if !cfg.process.arc_fitting => {
+            Some("Disabled because G2/G3 arc fitting is off. Enable G2/G3 arcs above to configure.")
+        }
+        "non_planar.nozzle_clearance_deg" | "non_planar.nozzle_tip_clearance_mm"
+            if cfg.machine.toolhead_clearance.is_some() =>
+        {
+            Some(
+                "Overridden by active Printer's 2.5D Toolhead Clearance profile. Disable custom 2.5D clearance under Printer → Toolhead Clearance to use this fallback cone.",
+            )
+        }
+        "non_planar.max_slope_deg"
+        | "non_planar.nozzle_clearance_deg"
+        | "non_planar.nozzle_tip_clearance_mm"
+        | "non_planar.conformal_layers"
+        | "non_planar.chord_length_mm"
+        | "non_planar.speed_mm_s"
+            if !cfg.non_planar.enabled =>
+        {
+            Some(
+                "Disabled because Non-planar conformal top is off. Enable conformal top above to configure.",
+            )
+        }
+        "machine.retraction_length_mm" if cfg.filament.retraction_length_mm.is_some() => Some(
+            "Overridden by active Filament → Retraction override. Disable or edit the filament override above.",
+        ),
+        "machine.wipe_distance_mm" if cfg.filament.wipe_distance_mm.is_some() => Some(
+            "Overridden by active Filament → Wipe override. Disable or edit the filament override above.",
+        ),
+        "machine.wipe_on_retract"
+        | "machine.wipe_distance_mm"
+        | "process.reduce_infill_retraction"
+        | "process.reduce_infill_retraction_max_distance_mm"
+            if cfg.machine.retraction_length_mm <= 0.0 =>
+        {
+            Some("Unused when Retract length is 0 mm.")
+        }
+        "machine.wipe_distance_mm" if !cfg.machine.wipe_on_retract => Some(
+            "Disabled because Wipe on retract is off. Enable Wipe on retract above to configure.",
+        ),
+        "machine.z_hop_mm" if cfg.filament.z_hop_mm.is_some() => Some(
+            "Overridden by active Filament → Z-hop override. Disable or edit the filament override above.",
+        ),
+        "machine.z_hop_type" if cfg.filament.z_hop_type.is_some() => Some(
+            "Overridden by active Filament → Z-hop type override. Disable or edit the filament override above.",
+        ),
+        "machine.z_hop_type" if cfg.machine.z_hop_mm <= 0.0 => {
+            Some("Unused when Z-hop is 0 mm. Increase Z-hop above to choose a lift profile.")
+        }
+        "process.reduce_infill_retraction_max_distance_mm"
+            if !cfg.process.reduce_infill_retraction =>
+        {
+            Some(
+                "Disabled because Reduce infill retractions is off. Enable Reduce infill retractions above to configure.",
+            )
+        }
+        "process.avoid_crossing_perimeters_max_detour_mm"
+            if !cfg.process.avoid_crossing_perimeters =>
+        {
+            Some(
+                "Disabled because Avoid crossing walls is off. Enable Avoid crossing walls above to configure.",
+            )
+        }
+        _ => None,
+    }
+}
+
 fn diff_row(
     app: &mut LayerCraftApp,
     ui: &mut egui::Ui,
@@ -2569,26 +2771,35 @@ fn diff_row(
 ) {
     let is_plate_scope = app.settings_scope == SettingsScope::ActivePlate;
     let is_machine_path = path.starts_with("machine.");
+    let has_support_enforcer = app
+        .session
+        .modifiers
+        .iter()
+        .any(|m| m.role == ModifierRole::SupportEnforcer);
     let hint = app.diff_hint_for(path).map(str::to_owned);
     if is_plate_scope {
+        let disabled_reason = if is_machine_path {
+            Some("Project-wide machine setting (switch to Project scope to edit)")
+        } else {
+            setting_disabled_reason(app.active_scope_config(), path, has_support_enforcer)
+        };
         let mut working_cfg = app.active_scope_config().clone();
         let before_cfg = working_cfg.clone();
-        if is_machine_path {
-            setting_row(ui, p, label, |ui| {
-                ui.add_enabled_ui(false, |ui| {
-                    control(ui, &mut working_cfg);
-                })
-                .response
-                .on_hover_text("Project-wide machine setting (switch to Project scope to edit)");
-            });
-        } else if setting_row_diff_scoped(ui, p, label, hint.as_deref(), true, |ui| {
-            control(ui, &mut working_cfg);
+        let row_hint = if is_machine_path {
+            None
+        } else {
+            hint.as_deref()
+        };
+        if setting_row_diff_scoped(ui, p, label, row_hint, true, disabled_reason, |ui| {
+            control(ui, &mut working_cfg)
         }) {
             app.revert_setting(path);
-        } else if working_cfg != before_cfg {
+        } else if !is_machine_path && working_cfg != before_cfg {
             app.apply_plate_config_diff(&before_cfg, &working_cfg);
         }
     } else {
+        let disabled_reason =
+            setting_disabled_reason(app.active_scope_config(), path, has_support_enforcer);
         let plate_shadow = app.plate_override_value_for(path);
         let before_cfg = plate_shadow.as_ref().map(|_| app.session.config.clone());
         match setting_row_diff_with_shadow(
@@ -2598,6 +2809,7 @@ fn diff_row(
             hint.as_deref(),
             false,
             plate_shadow.as_deref(),
+            disabled_reason,
             |ui| {
                 control(ui, &mut app.session.config);
             },
@@ -3469,18 +3681,16 @@ fn sec_strength_bed_adhesion(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &The
                 );
             },
         );
-        if app.active_scope_config().process.draft_shield != DraftShieldMode::Enabled {
-            diff_row(
-                app,
-                ui,
-                p,
-                "Skirt height",
-                "process.skirt_height_layers",
-                |ui, cfg| {
-                    unit_drag(ui, &mut cfg.process.skirt_height_layers, 1..=500, 0.25, "L");
-                },
-            );
-        }
+        diff_row(
+            app,
+            ui,
+            p,
+            "Skirt height",
+            "process.skirt_height_layers",
+            |ui, cfg| {
+                unit_drag(ui, &mut cfg.process.skirt_height_layers, 1..=500, 0.25, "L");
+            },
+        );
     }
 
     diff_row(
@@ -4327,7 +4537,6 @@ fn sec_finish_arc(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) 
 
 fn sec_finish_non_planar(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette) {
     let active_tc = app.active_scope_config().machine.toolhead_clearance.clone();
-    let has_machine_tc = active_tc.is_some();
 
     diff_row(
         app,
@@ -4382,8 +4591,6 @@ fn sec_finish_non_planar(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePa
             });
     }
 
-    let override_tip = "Overridden by active Printer's 2.5D Toolhead Clearance profile. Disable custom 2.5D clearance under Printer → Toolhead Clearance to use this fallback cone.";
-
     diff_row(
         app,
         ui,
@@ -4391,27 +4598,16 @@ fn sec_finish_non_planar(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePa
         "Nozzle clearance",
         "non_planar.nozzle_clearance_deg",
         |ui, cfg| {
-            let resp = ui
-                .add_enabled_ui(!has_machine_tc, |ui| {
-                    let resp = unit_drag(
-                        ui,
-                        &mut cfg.non_planar.nozzle_clearance_deg,
-                        1.0..=85.0,
-                        0.5,
-                        "°",
-                    );
-                    if has_machine_tc {
-                        resp.on_disabled_hover_text(override_tip);
-                    } else {
-                        resp.on_hover_text(
-                            "Fallback nozzle cone angle (from horizontal) used to avoid collisions with nearby peaks when the Printer profile has no 2.5D toolhead envelope.",
-                        );
-                    }
-                })
-                .response;
-            if has_machine_tc {
-                resp.on_hover_text(override_tip);
-            }
+            unit_drag(
+                ui,
+                &mut cfg.non_planar.nozzle_clearance_deg,
+                1.0..=85.0,
+                0.5,
+                "°",
+            )
+            .on_hover_text(
+                "Fallback nozzle cone angle (from horizontal) used to avoid collisions with nearby peaks when the Printer profile has no 2.5D toolhead envelope.",
+            );
         },
     );
     diff_row(
@@ -4421,27 +4617,16 @@ fn sec_finish_non_planar(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePa
         "Tip clearance",
         "non_planar.nozzle_tip_clearance_mm",
         |ui, cfg| {
-            let resp = ui
-                .add_enabled_ui(!has_machine_tc, |ui| {
-                    let resp = unit_drag(
-                        ui,
-                        &mut cfg.non_planar.nozzle_tip_clearance_mm,
-                        0.1..=50.0,
-                        0.1,
-                        "mm",
-                    );
-                    if has_machine_tc {
-                        resp.on_disabled_hover_text(override_tip);
-                    } else {
-                        resp.on_hover_text(
-                            "Height of the fallback primary tip cone above the orifice before transitioning to the shallower shroud slope. Larger values allow taller Z-bands (fewer linked stripes) on gentle slopes.",
-                        );
-                    }
-                })
-                .response;
-            if has_machine_tc {
-                resp.on_hover_text(override_tip);
-            }
+            unit_drag(
+                ui,
+                &mut cfg.non_planar.nozzle_tip_clearance_mm,
+                0.1..=50.0,
+                0.1,
+                "mm",
+            )
+            .on_hover_text(
+                "Height of the fallback primary tip cone above the orifice before transitioning to the shallower shroud slope. Larger values allow taller Z-bands (fewer linked stripes) on gentle slopes.",
+            );
         },
     );
     diff_row(
@@ -4676,6 +4861,44 @@ fn draw_machine_tab(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePalette
                             cfg.machine.thumbnails.clear();
                         }
                     }
+                },
+            );
+            diff_row(
+                app,
+                ui,
+                p,
+                "Startup overhead",
+                "machine.startup_overhead_s",
+                |ui, cfg| {
+                    unit_drag(
+                        ui,
+                        &mut cfg.machine.startup_overhead_s,
+                        0.0..=3600.0,
+                        5.0,
+                        "s",
+                    )
+                    .on_hover_text(
+                        "Fixed startup & teardown overhead (heating, homing, soak, mesh bed leveling, purge) added to estimated total time and pre-print M73.",
+                    );
+                },
+            );
+            diff_row(
+                app,
+                ui,
+                p,
+                "Time estimate scale",
+                "machine.time_estimate_scale",
+                |ui, cfg| {
+                    unit_drag(
+                        ui,
+                        &mut cfg.machine.time_estimate_scale,
+                        0.25..=4.0,
+                        0.01,
+                        "×",
+                    )
+                    .on_hover_text(
+                        "Calibration multiplier applied to motion/extrusion time (1.0 = unscaled kinematics).",
+                    );
                 },
             );
         },

@@ -661,6 +661,9 @@ fn build_printer_ini(output: &GcodeOutput, config: &PrintConfig) -> String {
         "filament used [cm3]={:.2}",
         output.stats.filament_volume_mm3 * 0.001
     );
+    let motion_s = (output.stats.estimated_time_s - output.stats.startup_overhead_s).max(0.0);
+    let silent_total_s =
+        crate::estimate_silent_time_s(motion_s) + output.stats.startup_overhead_s.max(0.0);
     let _ = writeln!(
         s,
         "estimated printing time (normal mode)={}",
@@ -669,7 +672,7 @@ fn build_printer_ini(output: &GcodeOutput, config: &PrintConfig) -> String {
     let _ = writeln!(
         s,
         "estimated printing time (silent mode)={}",
-        crate::format_duration_hms(crate::estimate_silent_time_s(output.stats.estimated_time_s))
+        crate::format_duration_hms(silent_total_s)
     );
     let bw = crate::format_compact_f64(config.machine.bed_width_mm);
     let bd = crate::format_compact_f64(config.machine.bed_depth_mm);
@@ -701,6 +704,9 @@ fn build_print_ini(output: &GcodeOutput, config: &PrintConfig) -> String {
         "total filament used [g]={:.2}",
         output.stats.filament_weight_g
     );
+    let motion_s = (output.stats.estimated_time_s - output.stats.startup_overhead_s).max(0.0);
+    let silent_total_s =
+        crate::estimate_silent_time_s(motion_s) + output.stats.startup_overhead_s.max(0.0);
     let _ = writeln!(
         s,
         "estimated printing time (normal mode)={}",
@@ -714,7 +720,7 @@ fn build_print_ini(output: &GcodeOutput, config: &PrintConfig) -> String {
     let _ = writeln!(
         s,
         "estimated printing time (silent mode)={}",
-        crate::format_duration_hms(crate::estimate_silent_time_s(output.stats.estimated_time_s))
+        crate::format_duration_hms(silent_total_s)
     );
     let _ = writeln!(
         s,

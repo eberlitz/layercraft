@@ -465,7 +465,23 @@ fn draw_preview_summary_hud(
                     .num_columns(2)
                     .spacing([14.0, 4.0])
                     .show(ui, |ui| {
-                        metric_cell(ui, p, "Time", &time_str);
+                        let time_resp = metric_cell(ui, p, "Time", &time_str);
+                        if stats.startup_overhead_s > 0.5 {
+                            let motion_s =
+                                (stats.estimated_time_s - stats.startup_overhead_s).max(0.0);
+                            let tip = format!(
+                                "Printing: {} + Startup / MBL overhead: {}",
+                                LayerCraftApp::format_estimated_time(motion_s),
+                                LayerCraftApp::format_estimated_time(stats.startup_overhead_s),
+                            );
+                            ui.interact(
+                                time_resp.rect,
+                                ui.scope_id().with("hud_time_overhead_tip"),
+                                Sense::hover(),
+                            )
+                            .on_hover_text(&tip);
+                            time_resp.on_hover_text(tip);
+                        }
                         metric_cell(
                             ui,
                             p,
@@ -740,7 +756,7 @@ fn draw_preview_summary_hud(
         });
 }
 
-fn metric_cell(ui: &mut Ui, p: &ThemePalette, label: &str, value: &str) {
+fn metric_cell(ui: &mut Ui, p: &ThemePalette, label: &str, value: &str) -> egui::Response {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         ui.label(RichText::new(label).size(10.0).color(p.text_muted));
@@ -753,7 +769,8 @@ fn metric_cell(ui: &mut Ui, p: &ThemePalette, label: &str, value: &str) {
             )
             .extend(),
         );
-    });
+    })
+    .response
 }
 
 fn scrubber_step_button(
