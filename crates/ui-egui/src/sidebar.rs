@@ -4469,6 +4469,19 @@ fn sec_finish_non_planar(app: &mut LayerCraftApp, ui: &mut egui::Ui, p: &ThemePa
                 );
         },
     );
+    diff_row(
+        app,
+        ui,
+        p,
+        "Conformal speed",
+        "non_planar.speed_mm_s",
+        |ui, cfg| {
+            unit_drag(ui, &mut cfg.non_planar.speed_mm_s, 5.0..=200.0, 1.0, "mm/s")
+                .on_hover_text(
+                    "Maximum speed for non-planar 3D top passes (clamped to Top surface speed). Lower foundation passes run at 80% for clean bridging over planar steps.",
+                );
+        },
+    );
 }
 
 fn filament_opt_drag_row(

@@ -1365,6 +1365,10 @@ impl NonPlanarMode {
     }
 }
 
+fn default_non_planar_speed_mm_s() -> f64 {
+    50.0
+}
+
 /// Non-planar conformal top surface parameters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -1376,6 +1380,8 @@ pub struct NonPlanarConfig {
     pub nozzle_tip_clearance_mm: f64,
     pub conformal_layers: u32,
     pub chord_length_mm: f64,
+    #[serde(default = "default_non_planar_speed_mm_s")]
+    pub speed_mm_s: f64,
     pub min_region_area_mm2: f64,
 }
 
@@ -1389,6 +1395,7 @@ impl Default for NonPlanarConfig {
             nozzle_tip_clearance_mm: 2.5,
             conformal_layers: 2,
             chord_length_mm: 0.6,
+            speed_mm_s: default_non_planar_speed_mm_s(),
             min_region_area_mm2: 8.0,
         }
     }
@@ -2308,6 +2315,7 @@ impl PrintConfig {
                 50.0,
             ),
             ("non_planar.chord_length_mm", np.chord_length_mm, 0.05, 10.0),
+            ("non_planar.speed_mm_s", np.speed_mm_s, 1.0, 300.0),
             (
                 "non_planar.min_region_area_mm2",
                 np.min_region_area_mm2,
@@ -2805,6 +2813,7 @@ mod tests {
         assert!((def.non_planar.nozzle_tip_clearance_mm - 2.5).abs() < 1e-9);
         assert_eq!(def.non_planar.conformal_layers, 2);
         assert!((def.non_planar.chord_length_mm - 0.6).abs() < 1e-9);
+        assert!((def.non_planar.speed_mm_s - 50.0).abs() < 1e-9);
         assert!((def.non_planar.min_region_area_mm2 - 8.0).abs() < 1e-9);
         assert!(def.validate().is_ok());
 
@@ -2818,6 +2827,8 @@ mod tests {
             |np: &mut NonPlanarConfig| np.conformal_layers = 0,
             |np: &mut NonPlanarConfig| np.conformal_layers = 21,
             |np: &mut NonPlanarConfig| np.chord_length_mm = 0.01,
+            |np: &mut NonPlanarConfig| np.speed_mm_s = 0.5,
+            |np: &mut NonPlanarConfig| np.speed_mm_s = 350.0,
             |np: &mut NonPlanarConfig| np.min_region_area_mm2 = 0.0,
         ] {
             let mut bad = PrintConfig::default();

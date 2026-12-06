@@ -247,6 +247,7 @@ fn human_label_for_path(path: &str) -> String {
         "non_planar.nozzle_tip_clearance_mm" => return "Nozzle tip clearance".to_owned(),
         "non_planar.conformal_layers" => return "Conformal top layers".to_owned(),
         "non_planar.chord_length_mm" => return "Non-planar chord length".to_owned(),
+        "non_planar.speed_mm_s" => return "Conformal top speed".to_owned(),
         "non_planar.min_region_area_mm2" => return "Min non-planar area".to_owned(),
         _ => {}
     }

@@ -3,8 +3,8 @@
 use std::f64::consts::{FRAC_PI_4, SQRT_2};
 
 use layercraft_clip::{
-    JoinType, clip_polylines, clip_polylines_difference, intersection, offset, simplify, union,
-    union_polygons,
+    JoinType, clip_polylines, clip_polylines_difference, difference, intersection, offset,
+    simplify, union, union_polygons,
 };
 use layercraft_config::{NonPlanarMode, PrintConfig};
 use layercraft_geom::{ExPolygon, Point2, Polygon, ToolheadEnvelope, TriangleMesh, mm_to_nm};
@@ -14,6 +14,14 @@ use crate::{
     ExtrusionPath, ExtrusionRole, SliceError, SlicedLayer, apply_flow_and_cooling,
     generate_rectilinear_hatch, stadium_spacing_mm,
 };
+
+fn planar_trim_tolerance_mm(n_conf: usize, nom_h: f64) -> f64 {
+    if n_conf <= 1 {
+        0.02
+    } else {
+        (0.40 * nom_h).clamp(0.02, 0.09)
+    }
+}
 
 /// One Z-banded set of conformal non-planar top layers anchored after a planar ceiling.
 pub(crate) struct ConformalBand {
@@ -39,6 +47,7 @@ struct ZBandSpec {
 
 struct AnalyzedBand {
     z_band_hi_eff: f64,
+    prev_band_hi_eff: Option<f64>,
     is_last_band: bool,
     /// Top-pass conformal regions `Omega_{P-1}`.
     regions: Vec<ExPolygon>,
@@ -1009,10 +1018,14 @@ fn analyze_conformal_regions(
     let mut footprint_cache: Option<Vec<ExPolygon>> = None;
     let mut prior_conformal_top: Vec<Option<f64>> = vec![None; total];
     let mut prior_pass_covered: Vec<Vec<bool>> = vec![vec![false; total]; n_conf];
+    let mut prior_band_pass_regions: Vec<Vec<ExPolygon>> = vec![Vec::new(); n_conf];
+    let mut prev_band_hi_eff: Option<f64> = None;
     let mut global_min_region_z = f64::INFINITY;
     let mut analyzed_bands = Vec::with_capacity(band_specs.len());
     let mut all_regions = Vec::new();
     let mut block_scratch: Vec<(f64, usize, usize)> = Vec::new();
+
+    let trim_tol = planar_trim_tolerance_mm(n_conf, nom_h);
 
     for (band_idx, spec) in band_specs.iter().enumerate() {
         let is_last_band = band_idx + 1 == band_specs.len();
@@ -1042,7 +1055,7 @@ fn analyze_conformal_regions(
         let mut band_cand_max_z = f64::NEG_INFINITY;
 
         let highest_untrimmed_planar = |z_surf: f64| -> f64 {
-            let cutoff = z_surf - shell_thickness + 0.02;
+            let cutoff = z_surf - shell_thickness + trim_tol;
             let mut best = 0.0_f64;
             for &pz in &planar_z_eff {
                 if pz <= spec.z_hi + 1e-4 && pz < cutoff && pz > best {
@@ -1526,8 +1539,50 @@ fn analyze_conformal_regions(
                 *slot = regs_k;
             }
         }
+        if band_idx > 0 {
+            let subtract_join = JoinType::Round {
+                arc_tolerance_nm: mm_to_nm(0.02)?,
+            };
+            let weld_margin_mm = if n_conf <= 1 { 0.12 } else { 0.08 };
+            for k in 0..n_conf {
+                let Some(prior_k) = prior_band_pass_regions.get(k) else {
+                    continue;
+                };
+                if prior_k.is_empty() {
+                    continue;
+                }
+                let Some(cur_k) = pass_regions.get(k) else {
+                    continue;
+                };
+                if cur_k.is_empty() {
+                    continue;
+                }
+                let shrunk_prior = offset(prior_k, mm_to_nm(-weld_margin_mm)?, subtract_join)?;
+                if !shrunk_prior.is_empty() {
+                    let diffed = difference(cur_k, &shrunk_prior)?;
+                    let filtered: Vec<ExPolygon> = diffed
+                        .into_iter()
+                        .filter(|ex| ex.area_mm2() >= band_min_area)
+                        .collect();
+                    if let Some(slot) = pass_regions.get_mut(k) {
+                        *slot = filtered;
+                    }
+                }
+            }
+        }
         if pass_regions.iter().all(Vec::is_empty) {
             continue;
+        }
+        for (k, regs_k) in pass_regions.iter().enumerate() {
+            if !regs_k.is_empty()
+                && let Some(slot) = prior_band_pass_regions.get_mut(k)
+            {
+                if slot.is_empty() {
+                    *slot = regs_k.clone();
+                } else {
+                    *slot = union(&[slot.as_slice(), regs_k.as_slice()].concat())?;
+                }
+            }
         }
 
         let band_regions = pass_regions.get(top_k).cloned().unwrap_or_default();
@@ -1633,6 +1688,7 @@ fn analyze_conformal_regions(
         all_regions.extend(band_regions.iter().cloned());
         analyzed_bands.push(AnalyzedBand {
             z_band_hi_eff: spec.z_hi,
+            prev_band_hi_eff,
             is_last_band,
             regions: band_regions,
             pass_regions,
@@ -1642,6 +1698,7 @@ fn analyze_conformal_regions(
             sibling_points,
             z_env,
         });
+        prev_band_hi_eff = Some(spec.z_hi);
     }
 
     if analyzed_bands.is_empty() || !global_min_region_z.is_finite() {
@@ -1846,8 +1903,10 @@ fn partition_z_bands_geometry_aware(
     sorted_planar.sort_by(f64::total_cmp);
     sorted_planar.dedup_by(|a, b| (*a - *b).abs() <= 1e-6);
 
+    let n_conf_est = (shell_thickness_mm / nom_h.max(1e-6)).round().max(1.0) as usize;
+    let trim_tol = planar_trim_tolerance_mm(n_conf_est, nom_h);
     let highest_untrimmed_planar = |z_surf: f64, z_hi: f64| -> f64 {
-        let cap = (z_surf - shell_thickness_mm + 0.02 - 1e-9).min(z_hi + 1e-4);
+        let cap = (z_surf - shell_thickness_mm + trim_tol - 1e-9).min(z_hi + 1e-4);
         let pos = sorted_planar.partition_point(|&pz| pz <= cap);
         if pos == 0 {
             0.0
@@ -2392,7 +2451,11 @@ fn trim_planar_layers_for_conformal(
 ) -> Result<(), SliceError> {
     let shell_thickness =
         (config.non_planar.conformal_layers as f64) * config.process.layer_height_mm;
-    let z_cutoff_min = (analysis.min_region_z - shell_thickness + 0.02)
+    let trim_tol = planar_trim_tolerance_mm(
+        config.non_planar.conformal_layers as usize,
+        config.process.layer_height_mm,
+    );
+    let z_cutoff_min = (analysis.min_region_z - shell_thickness + trim_tol)
         .max(config.process.first_layer_height_mm + 0.02);
 
     // Trim planar bulk ONLY inside smooth Omega_{P-1} inset by -0.05 mm for clean seam overlap.
@@ -2443,7 +2506,7 @@ fn trim_planar_layers_for_conformal(
                     if let Some(flag) = has_active_cell.get_mut(idx) {
                         *flag = true;
                     }
-                    let val = z_eff - (z_shell_bot + 0.02);
+                    let val = z_eff - (z_shell_bot + trim_tol);
                     if let Some(slot) = trim_field.get_mut(idx) {
                         *slot = slot.max(val);
                     }
@@ -2545,6 +2608,7 @@ fn trim_planar_layers_for_conformal(
         let had_paths = !layer.paths.is_empty();
         let old_paths = std::mem::take(&mut layer.paths);
         let mut new_paths = Vec::with_capacity(old_paths.len());
+        let mut first_infill_idx: Option<usize> = None;
         for path in old_paths {
             let same_obj = match (object_id, path.object_id) {
                 (Some(expected), Some(actual)) => expected == actual,
@@ -2555,7 +2619,80 @@ fn trim_planar_layers_for_conformal(
                 new_paths.push(path);
                 continue;
             }
-            new_paths.extend(trim_path_against_mask(path, &prev_trim_mask)?);
+            let is_infill_role = matches!(
+                path.role,
+                ExtrusionRole::InternalSolidInfill | ExtrusionRole::InternalBridge
+            );
+            let trimmed = trim_path_against_mask(path, &prev_trim_mask)?;
+            if is_infill_role && !trimmed.is_empty() && first_infill_idx.is_none() {
+                first_infill_idx = Some(new_paths.len());
+            }
+            new_paths.extend(trimmed);
+        }
+        // Emit 1 smooth anchor contour along trimmed cut boundaries so exposed solid infill ends
+        // never curl up unsupported over sparse infill pockets.
+        if let Some(insert_at) = first_infill_idx
+            && !layer.slice_regions.is_empty()
+        {
+            let solid_w = config.process.solid_infill_width_mm;
+            let anchor_join = JoinType::Round {
+                arc_tolerance_nm: mm_to_nm(0.03)?,
+            };
+            if let Ok(remaining) = difference(&layer.slice_regions, &prev_trim_mask)
+                && !remaining.is_empty()
+                && let Ok(cut_walls) = offset(&remaining, mm_to_nm(-0.5 * solid_w)?, anchor_join)
+                && !cut_walls.is_empty()
+                && let Ok(cut_zone) = offset(&prev_trim_mask, mm_to_nm(1.5 * solid_w)?, anchor_join)
+                && !cut_zone.is_empty()
+            {
+                let anchor_speed = config.process.effective_solid_infill_speed_mm_s().min(60.0);
+                let mut anchors = Vec::new();
+                for ex in &cut_walls {
+                    for frag in clip_polylines(std::slice::from_ref(&ex.outer.points), &cut_zone)? {
+                        if polyline_length_mm(&frag, false) >= 2.0 {
+                            anchors.push(ExtrusionPath {
+                                role: ExtrusionRole::InternalSolidInfill,
+                                width_mm: solid_w,
+                                point_widths_mm: Vec::new(),
+                                height_mm: layer.height_mm,
+                                speed_mm_s: anchor_speed,
+                                flow_ratio: 1.0,
+                                points: frag,
+                                closed: false,
+                                object_id,
+                                fan_percent: None,
+                                point_z_mm: Vec::new(),
+                                point_heights_mm: Vec::new(),
+                                z_top_mm_override: None,
+                            });
+                        }
+                    }
+                    for hole in &ex.holes {
+                        for frag in clip_polylines(std::slice::from_ref(&hole.points), &cut_zone)? {
+                            if polyline_length_mm(&frag, false) >= 2.0 {
+                                anchors.push(ExtrusionPath {
+                                    role: ExtrusionRole::InternalSolidInfill,
+                                    width_mm: solid_w,
+                                    point_widths_mm: Vec::new(),
+                                    height_mm: layer.height_mm,
+                                    speed_mm_s: anchor_speed,
+                                    flow_ratio: 1.0,
+                                    points: frag,
+                                    closed: false,
+                                    object_id,
+                                    fan_percent: None,
+                                    point_z_mm: Vec::new(),
+                                    point_heights_mm: Vec::new(),
+                                    z_top_mm_override: None,
+                                });
+                            }
+                        }
+                    }
+                }
+                if !anchors.is_empty() {
+                    new_paths.splice(insert_at..insert_at, anchors);
+                }
+            }
         }
         layer.paths = new_paths;
         if had_paths
@@ -2656,7 +2793,7 @@ fn trim_path_against_mask(
             | ExtrusionRole::InternalBridge
             | ExtrusionRole::TopSurface
     ) {
-        (2.0 * path.width_mm).max(0.80)
+        (5.0 * path.width_mm).max(2.20)
     } else {
         (0.5 * path.width_mm).max(0.20)
     };
@@ -3085,6 +3222,81 @@ fn clip_closed_ring_to_band(
     Ok(clipped.into_iter().map(|pts| (pts, false)).collect())
 }
 
+fn order_conformal_hatch_serpentine(
+    mut frags: Vec<(i64, f64, Vec<Point2>)>,
+    solid_w: f64,
+) -> Vec<Vec<Point2>> {
+    if frags.len() <= 1 {
+        return frags.into_iter().map(|(_, _, pts)| pts).collect();
+    }
+    frags.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    let max_link = 2.4 * solid_w;
+    let n = frags.len();
+    let mut used = vec![false; n];
+    let mut ordered = Vec::with_capacity(n);
+
+    for start_idx in 0..n {
+        if used.get(start_idx).copied().unwrap_or(true) {
+            continue;
+        }
+        if let Some(slot) = used.get_mut(start_idx) {
+            *slot = true;
+        }
+        let Some((mut cur_row, _, mut cur_pts)) = frags.get(start_idx).cloned() else {
+            continue;
+        };
+        let mut last_pt = match cur_pts.last() {
+            Some(&pt) => pt,
+            None => continue,
+        };
+        ordered.push(std::mem::take(&mut cur_pts));
+
+        loop {
+            let mut best_cand: Option<(usize, i64, bool, f64)> = None;
+            for (cand_idx, (c_row, _, c_pts)) in frags.iter().enumerate() {
+                if used.get(cand_idx).copied().unwrap_or(true) {
+                    continue;
+                }
+                let row_delta = *c_row - cur_row;
+                if row_delta < 0 {
+                    continue;
+                }
+                if row_delta > 1 {
+                    break;
+                }
+                let (Some(&p_first), Some(&p_last)) = (c_pts.first(), c_pts.last()) else {
+                    continue;
+                };
+                for (rev, entry_pt) in [(false, p_first), (true, p_last)] {
+                    let d = last_pt.distance_mm(entry_pt);
+                    if d <= max_link && best_cand.is_none_or(|(_, _, _, bd)| d < bd) {
+                        best_cand = Some((cand_idx, *c_row, rev, d));
+                    }
+                }
+            }
+            let Some((chosen, chosen_row, rev, _)) = best_cand else {
+                break;
+            };
+            if let Some(slot) = used.get_mut(chosen) {
+                *slot = true;
+            }
+            cur_row = chosen_row;
+            if let Some((_, _, next_pts)) = frags.get(chosen) {
+                let emitted: Vec<Point2> = if rev {
+                    next_pts.iter().rev().copied().collect()
+                } else {
+                    next_pts.clone()
+                };
+                if let Some(&new_last) = emitted.last() {
+                    last_pt = new_last;
+                    ordered.push(emitted);
+                }
+            }
+        }
+    }
+    ordered
+}
+
 #[allow(clippy::too_many_arguments)]
 fn generate_conformal_layers_for_band(
     sampler: &TopSurfaceHeightfield,
@@ -3102,12 +3314,21 @@ fn generate_conformal_layers_for_band(
     let h_nom = config.process.layer_height_mm;
     let solid_w = config.process.solid_infill_width_mm;
     let solid_spacing = stadium_spacing_mm(solid_w, h_nom);
-    let top_speed = config.process.effective_top_surface_speed_mm_s();
+    let top_speed = config
+        .non_planar
+        .speed_mm_s
+        .min(config.process.effective_top_surface_speed_mm_s())
+        .max(5.0);
     let chord_mm = config.non_planar.chord_length_mm.max(0.05);
 
     let mut out = Vec::with_capacity(n_conf);
     for k in 0..n_conf {
         let rev_k = n_conf - 1 - k;
+        let pass_speed = if k + 1 == n_conf {
+            top_speed
+        } else {
+            (top_speed * 0.80).max(15.0)
+        };
         let d_k = (rev_k as f64) * h_nom;
         let z_offset_eff = -d_k;
         let z_offset = z_offset_eff + z_shift_mm;
@@ -3154,7 +3375,7 @@ fn generate_conformal_layers_for_band(
                             z_cap_surf_eff,
                             h_nom,
                             solid_w,
-                            top_speed,
+                            pass_speed,
                             object_id,
                             true,
                         )?);
@@ -3177,7 +3398,7 @@ fn generate_conformal_layers_for_band(
 
             let cos_a = global_pass.hatch_angle_rad.cos();
             let sin_a = global_pass.hatch_angle_rad.sin();
-            let mut clipped_hatch: Vec<(f64, f64, Vec<Point2>)> = Vec::new();
+            let mut clipped_hatch: Vec<(i64, f64, Vec<Point2>)> = Vec::new();
             for hp in &global_pass.hatch {
                 for frag in clip_polylines(std::slice::from_ref(&hp.points), regions_k)? {
                     if frag.len() < 2 {
@@ -3191,11 +3412,12 @@ fn generate_conformal_layers_for_band(
                         sum_u += px * cos_a + py * sin_a;
                         sum_v += -px * sin_a + py * cos_a;
                     }
-                    clipped_hatch.push((sum_v * inv_n, sum_u * inv_n, frag));
+                    let row_key = ((sum_v * inv_n) / solid_spacing).round() as i64;
+                    clipped_hatch.push((row_key, sum_u * inv_n, frag));
                 }
             }
-            clipped_hatch.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-            for (_, _, frag) in clipped_hatch {
+            let ordered_runs = order_conformal_hatch_serpentine(clipped_hatch, solid_w);
+            for frag in ordered_runs {
                 layer_paths.extend(build_non_planar_paths(
                     sampler,
                     analysis,
@@ -3214,7 +3436,7 @@ fn generate_conformal_layers_for_band(
                     z_cap_surf_eff,
                     h_nom,
                     solid_w,
-                    top_speed,
+                    pass_speed,
                     object_id,
                     true,
                 )?);
@@ -3277,7 +3499,7 @@ fn generate_conformal_layers_for_band(
                             z_cap_surf_eff,
                             h_nom,
                             solid_w,
-                            top_speed,
+                            pass_speed,
                             object_id,
                             false,
                         )?);
@@ -3311,7 +3533,7 @@ fn generate_conformal_layers_for_band(
                             z_cap_surf_eff,
                             h_nom,
                             solid_w,
-                            top_speed,
+                            pass_speed,
                             object_id,
                             false,
                         )?);
@@ -3334,7 +3556,7 @@ fn generate_conformal_layers_for_band(
                                 z_cap_surf_eff,
                                 h_nom,
                                 solid_w,
-                                top_speed,
+                                pass_speed,
                                 object_id,
                                 false,
                             )?);
@@ -3362,7 +3584,7 @@ fn generate_conformal_layers_for_band(
                     ExtrusionRole::TopSurface,
                     solid_w,
                     h_nom,
-                    top_speed,
+                    pass_speed,
                     1.0,
                 )?;
                 for hp in hatched {
@@ -3384,7 +3606,7 @@ fn generate_conformal_layers_for_band(
                         z_cap_surf_eff,
                         h_nom,
                         solid_w,
-                        top_speed,
+                        pass_speed,
                         object_id,
                         false,
                     )?);
@@ -3690,7 +3912,10 @@ fn build_non_planar_paths(
             return None;
         }
         let eff_z = sample.z_mm.min(z_cap_surf_eff_mm);
-        let vz = eff_z + z_offset_mm;
+        let mut vz = eff_z + z_offset_mm;
+        if let Some(prev_hi) = band.prev_band_hi_eff {
+            vz = vz.max(prev_hi + z_offset_mm - 0.005);
+        }
         if !point_is_envelope_clear(xmm, ymm, vz) {
             return None;
         }
@@ -3912,7 +4137,7 @@ fn build_non_planar_paths(
     Ok(out)
 }
 
-fn polyline_length_mm(pts: &[Point2], closed: bool) -> f64 {
+pub(crate) fn polyline_length_mm(pts: &[Point2], closed: bool) -> f64 {
     let n = pts.len();
     if n < 2 {
         return 0.0;
@@ -5743,5 +5968,116 @@ mod tests {
             tight_bands >= 3 && tall_bands < tight_bands,
             "raising generic nozzle_tip_clearance_mm should reduce bands cleanly: tight={tight_bands}, tall={tall_bands}"
         );
+    }
+
+    #[test]
+    fn multi_band_handoff_has_minimal_radial_overlap_and_clean_planar_trim() {
+        let wave = build_sample_shape(SampleShape::WaveCrestTile).unwrap();
+        let mut cfg = PrintConfig::default();
+        cfg.machine.toolhead_clearance =
+            Some(layercraft_config::ToolheadClearanceConfig::prusa_core_one_nextruder());
+        cfg.non_planar.enabled = true;
+        cfg.non_planar.conformal_layers = 2;
+        cfg.non_planar.speed_mm_s = 45.0;
+
+        let mut planar_cfg = cfg.clone();
+        planar_cfg.non_planar.enabled = false;
+        let planar_plate = slice_single_mesh(&wave, &planar_cfg).unwrap();
+        let count_short_solid_infill = |layers: &[SlicedLayer]| -> usize {
+            layers
+                .iter()
+                .filter(|l| !l.paths.iter().any(|p| p.has_non_planar_z()) && l.z_top_mm >= 5.8)
+                .flat_map(|l| l.paths.iter())
+                .filter(|p| {
+                    p.role == ExtrusionRole::InternalSolidInfill
+                        && polyline_length_mm(&p.points, p.closed) < 2.0
+                })
+                .count()
+        };
+        let planar_short = count_short_solid_infill(&planar_plate.layers);
+
+        let plate = slice_single_mesh(&wave, &cfg).unwrap();
+        let np_short = count_short_solid_infill(&plate.layers);
+        assert!(
+            np_short <= planar_short,
+            "conformal planar trim must add 0 short (<2.0 mm) InternalSolidInfill stubs: planar={planar_short}, np={np_short}"
+        );
+        let mut bands: Vec<Vec<&SlicedLayer>> = Vec::new();
+        let mut cur_band: Vec<&SlicedLayer> = Vec::new();
+        for layer in &plate.layers {
+            if layer.paths.iter().any(|p| p.has_non_planar_z()) {
+                cur_band.push(layer);
+            } else if !cur_band.is_empty() {
+                bands.push(std::mem::take(&mut cur_band));
+            }
+        }
+        if !cur_band.is_empty() {
+            bands.push(cur_band);
+        }
+        assert_eq!(
+            bands.len(),
+            2,
+            "expected 2 conformal bands on COREONE WaveCrestTile"
+        );
+        assert_eq!(bands[0].len(), 2);
+        assert_eq!(bands[1].len(), 2);
+
+        let b1_top = bands[0][1];
+        let b2_lo = bands[1][0];
+        let b2_top = bands[1][1];
+        let overlap_area: f64 = intersection(&b1_top.slice_regions, &b2_top.slice_regions)
+            .unwrap()
+            .iter()
+            .map(ExPolygon::area_mm2)
+            .sum();
+        assert!(
+            overlap_area <= 15.0,
+            "Band 1 <-> Band 2 top-pass radial overlap should stay small, got {overlap_area:.2} mm^2"
+        );
+
+        let max_z = |l: &SlicedLayer| -> f64 {
+            l.paths
+                .iter()
+                .filter(|p| p.has_non_planar_z())
+                .flat_map(|p| p.point_z_mm.iter().copied())
+                .fold(f64::NEG_INFINITY, f64::max)
+        };
+        let min_z = |l: &SlicedLayer| -> f64 {
+            l.paths
+                .iter()
+                .filter(|p| p.has_non_planar_z())
+                .flat_map(|p| p.point_z_mm.iter().copied())
+                .fold(f64::INFINITY, f64::min)
+        };
+        let b1_top_max = max_z(b1_top);
+        assert!(
+            min_z(b2_top) >= b1_top_max - 0.02,
+            "Band 2 top pass must not plow below Band 1 top max_z={b1_top_max:.3}, got min={:.3}",
+            min_z(b2_top)
+        );
+        assert!(
+            min_z(b2_lo) <= b1_top_max + 0.02 && max_z(b2_lo) <= max_z(b2_top) - 0.15,
+            "Band 2 lower pass k=0 must start seamlessly below Band 1 top (b1_top_max={b1_top_max:.3}, b2_lo_min={:.3}, b2_lo_max={:.3}, b2_top_max={:.3})",
+            min_z(b2_lo),
+            max_z(b2_lo),
+            max_z(b2_top)
+        );
+
+        for band in &bands {
+            for p in &band[0].paths {
+                assert!(
+                    p.speed_mm_s <= 36.0 + 1e-6,
+                    "lower pass speed should be <= 36 mm/s, got {:.2}",
+                    p.speed_mm_s
+                );
+            }
+            for p in &band[1].paths {
+                assert!(
+                    p.speed_mm_s <= 45.0 + 1e-6,
+                    "top pass speed should be <= 45 mm/s, got {:.2}",
+                    p.speed_mm_s
+                );
+            }
+        }
     }
 }

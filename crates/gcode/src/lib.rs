@@ -1835,7 +1835,20 @@ fn emit_single_layer_path(
         travel_dist = (sx - *st.cur_x).hypot(sy - *st.cur_y);
     }
 
-    let combing_waypoints = if travel_dist > 1e-4 {
+    let direct_glide_z = round3((*st.cur_z).max(landing_z));
+    let short_unretracted_clear = !*st.retracted
+        && !*st.z_hopped
+        && travel_dist > 1e-4
+        && travel_dist <= config.machine.min_travel_for_retract_mm
+        && !st.heightfield.segment_hits_envelope(
+            (*st.cur_x, *st.cur_y, direct_glide_z),
+            (sx, sy, direct_glide_z),
+            st.travel_env,
+            0.05,
+            true,
+        );
+
+    let combing_waypoints = if travel_dist > 1e-4 && !short_unretracted_clear {
         st.combing.and_then(|c| {
             c.plan_travel(
                 (*st.cur_x, *st.cur_y),
@@ -1849,69 +1862,84 @@ fn emit_single_layer_path(
 
     let max_dep_z = st.heightfield.max_deposited_z();
     if travel_dist > 1e-4 {
-        let mut travel_pts = Vec::with_capacity(combing_waypoints.as_ref().map_or(0, Vec::len) + 2);
-        travel_pts.push((*st.cur_x, *st.cur_y));
-        if let Some(ref wps) = combing_waypoints {
-            for &(wx, wy) in wps {
-                travel_pts.push((round3(wx), round3(wy)));
-            }
-        }
-        travel_pts.push((sx, sy));
-
-        let z_min_end = (*st.cur_z).min(landing_z);
-        let z_hop = config.machine.z_hop_mm.max(0.0);
-        let hop_extra = if *st.retracted && !*st.z_hopped {
-            z_hop
-        } else {
-            0.0
-        };
-        let req_z_opt = if max_dep_z > z_min_end + 0.02 {
-            st.heightfield
-                .required_travel_z_along_polyline(&travel_pts, st.travel_env)
-        } else {
-            None
-        };
-        let req_safe_z = req_z_opt
-            .map(|rz| rz + TRAVEL_HEIGHTFIELD_CLEARANCE_MM + hop_extra)
-            .unwrap_or(0.0);
-        let higher_geometry_exists = max_dep_z > *st.cur_z + 0.02 || req_safe_z > *st.cur_z + 1e-4;
-
-        if higher_geometry_exists {
-            let hop_z = round3(
-                (*st.cur_z + hop_extra)
-                    .max(req_safe_z)
-                    .min(config.machine.bed_height_mm),
-            );
-            if hop_z > *st.cur_z + 1e-4 {
-                writeln!(st.out, "G0 Z{hop_z:.3} F{:.0}", st.zhop_f)
+        if short_unretracted_clear {
+            if direct_glide_z > *st.cur_z + 1e-4 {
+                writeln!(st.out, "G0 Z{direct_glide_z:.3} F{:.0}", st.zhop_f)
                     .map_err(|_| GcodeError::FormatError)?;
                 *st.total_time_s += estimate_trapezoid_move_time_s(
-                    hop_z - *st.cur_z,
+                    direct_glide_z - *st.cur_z,
                     config.machine.z_hop_speed_mm_s,
                     DEFAULT_Z_ACCEL_MM_S2,
                 );
-                *st.cur_z = hop_z;
-                *st.z_hopped = true;
+                *st.cur_z = direct_glide_z;
             }
-        } else if st.is_non_planar_layer {
-            let hop_z = round3(
-                ((*st.cur_z).max(landing_z) + TRAVEL_HEIGHTFIELD_CLEARANCE_MM + hop_extra)
-                    .min(config.machine.bed_height_mm),
-            );
-            if hop_z > *st.cur_z + 1e-4 {
-                writeln!(st.out, "G0 Z{hop_z:.3} F{:.0}", st.zhop_f)
-                    .map_err(|_| GcodeError::FormatError)?;
-                *st.total_time_s += estimate_trapezoid_move_time_s(
-                    hop_z - *st.cur_z,
-                    config.machine.z_hop_speed_mm_s,
-                    DEFAULT_Z_ACCEL_MM_S2,
+        } else {
+            let mut travel_pts =
+                Vec::with_capacity(combing_waypoints.as_ref().map_or(0, Vec::len) + 2);
+            travel_pts.push((*st.cur_x, *st.cur_y));
+            if let Some(ref wps) = combing_waypoints {
+                for &(wx, wy) in wps {
+                    travel_pts.push((round3(wx), round3(wy)));
+                }
+            }
+            travel_pts.push((sx, sy));
+
+            let z_min_end = (*st.cur_z).min(landing_z);
+            let z_hop = config.machine.z_hop_mm.max(0.0);
+            let hop_extra = if *st.retracted && !*st.z_hopped {
+                z_hop
+            } else {
+                0.0
+            };
+            let req_z_opt = if max_dep_z > z_min_end + 0.02 {
+                st.heightfield
+                    .required_travel_z_along_polyline(&travel_pts, st.travel_env)
+            } else {
+                None
+            };
+            let req_safe_z = req_z_opt
+                .map(|rz| rz + TRAVEL_HEIGHTFIELD_CLEARANCE_MM + hop_extra)
+                .unwrap_or(0.0);
+            let higher_geometry_exists =
+                max_dep_z > *st.cur_z + 0.02 || req_safe_z > *st.cur_z + 1e-4;
+
+            if higher_geometry_exists {
+                let hop_z = round3(
+                    (*st.cur_z + hop_extra)
+                        .max(req_safe_z)
+                        .min(config.machine.bed_height_mm),
                 );
-                *st.cur_z = hop_z;
-                *st.z_hopped = true;
+                if hop_z > *st.cur_z + 1e-4 {
+                    writeln!(st.out, "G0 Z{hop_z:.3} F{:.0}", st.zhop_f)
+                        .map_err(|_| GcodeError::FormatError)?;
+                    *st.total_time_s += estimate_trapezoid_move_time_s(
+                        hop_z - *st.cur_z,
+                        config.machine.z_hop_speed_mm_s,
+                        DEFAULT_Z_ACCEL_MM_S2,
+                    );
+                    *st.cur_z = hop_z;
+                    *st.z_hopped = true;
+                }
+            } else if st.is_non_planar_layer {
+                let hop_z = round3(
+                    ((*st.cur_z).max(landing_z) + TRAVEL_HEIGHTFIELD_CLEARANCE_MM + hop_extra)
+                        .min(config.machine.bed_height_mm),
+                );
+                if hop_z > *st.cur_z + 1e-4 {
+                    writeln!(st.out, "G0 Z{hop_z:.3} F{:.0}", st.zhop_f)
+                        .map_err(|_| GcodeError::FormatError)?;
+                    *st.total_time_s += estimate_trapezoid_move_time_s(
+                        hop_z - *st.cur_z,
+                        config.machine.z_hop_speed_mm_s,
+                        DEFAULT_Z_ACCEL_MM_S2,
+                    );
+                    *st.cur_z = hop_z;
+                    *st.z_hopped = true;
+                }
+            } else if *st.retracted && z_hop > 0.0 && !*st.z_hopped {
+                emit_z_hop_lift(st, sx, sy, combing_waypoints.as_deref())?;
+                travel_dist = (sx - *st.cur_x).hypot(sy - *st.cur_y);
             }
-        } else if *st.retracted && z_hop > 0.0 && !*st.z_hopped {
-            emit_z_hop_lift(st, sx, sy, combing_waypoints.as_deref())?;
-            travel_dist = (sx - *st.cur_x).hypot(sy - *st.cur_y);
         }
     } else if *st.retracted && config.machine.z_hop_mm > 0.0 && !*st.z_hopped {
         if st.is_non_planar_layer || max_dep_z > *st.cur_z + 0.02 {
@@ -7768,5 +7796,151 @@ M84
                 "model={printer_model:?} expected conformal segments"
             );
         }
+    }
+
+    #[test]
+    fn short_unretracted_conformal_step_skips_zhop_and_combing_with_zero_collisions() {
+        let mut cfg = PrintConfig::default();
+        cfg.machine.printer_model = Some("COREONE".to_owned());
+        cfg.machine.toolhead_clearance =
+            Some(layercraft_config::ToolheadClearanceConfig::prusa_core_one_nextruder());
+        cfg.machine.start_gcode = None;
+        cfg.machine.end_gcode = None;
+        cfg.machine.retraction_length_mm = 0.8;
+        cfg.machine.min_travel_for_retract_mm = 1.0;
+        cfg.machine.z_hop_mm = 0.4;
+        cfg.machine.wipe_on_retract = false;
+        cfg.process.avoid_crossing_perimeters = true;
+
+        let region = layercraft_geom::ExPolygon::new(
+            layercraft_geom::Polygon::new(vec![
+                Point2::from_mm(45.0, 35.0).unwrap(),
+                Point2::from_mm(60.0, 35.0).unwrap(),
+                Point2::from_mm(60.0, 50.0).unwrap(),
+                Point2::from_mm(45.0, 50.0).unwrap(),
+            ]),
+            Vec::new(),
+        );
+        let plate = SlicedPlate {
+            layers: vec![
+                SlicedLayer {
+                    index: 0,
+                    z_top_mm: 6.0,
+                    height_mm: 0.2,
+                    slice_regions: Vec::new(),
+                    paths: vec![ExtrusionPath {
+                        role: ExtrusionRole::OuterWall,
+                        width_mm: 0.45,
+                        point_widths_mm: Vec::new(),
+                        height_mm: 0.2,
+                        speed_mm_s: 40.0,
+                        flow_ratio: 1.0,
+                        points: vec![
+                            Point2::from_mm(90.0, 35.0).unwrap(),
+                            Point2::from_mm(90.0, 55.0).unwrap(),
+                        ],
+                        closed: false,
+                        object_id: None,
+                        fan_percent: None,
+                        point_z_mm: Vec::new(),
+                        point_heights_mm: Vec::new(),
+                        z_top_mm_override: None,
+                    }],
+                    fan_percent: 0,
+                    estimated_time_s: 1.0,
+                    object_id: None,
+                },
+                SlicedLayer {
+                    index: 1,
+                    z_top_mm: 3.12,
+                    height_mm: 0.2,
+                    slice_regions: vec![region],
+                    paths: vec![
+                        ExtrusionPath {
+                            role: ExtrusionRole::TopSurface,
+                            width_mm: 0.42,
+                            point_widths_mm: Vec::new(),
+                            height_mm: 0.2,
+                            speed_mm_s: 45.0,
+                            flow_ratio: 1.0,
+                            points: vec![
+                                Point2::from_mm(50.0, 40.0).unwrap(),
+                                Point2::from_mm(55.0, 45.0).unwrap(),
+                            ],
+                            closed: false,
+                            object_id: None,
+                            fan_percent: None,
+                            point_z_mm: vec![3.0, 3.1],
+                            point_heights_mm: vec![0.2, 0.2],
+                            z_top_mm_override: None,
+                        },
+                        ExtrusionPath {
+                            role: ExtrusionRole::TopSurface,
+                            width_mm: 0.42,
+                            point_widths_mm: Vec::new(),
+                            height_mm: 0.2,
+                            speed_mm_s: 45.0,
+                            flow_ratio: 1.0,
+                            points: vec![
+                                Point2::from_mm(55.41, 44.59).unwrap(),
+                                Point2::from_mm(50.41, 39.59).unwrap(),
+                            ],
+                            closed: false,
+                            object_id: None,
+                            fan_percent: None,
+                            point_z_mm: vec![3.12, 3.02],
+                            point_heights_mm: vec![0.2, 0.2],
+                            z_top_mm_override: None,
+                        },
+                    ],
+                    fan_percent: 0,
+                    estimated_time_s: 1.0,
+                    object_id: None,
+                },
+            ],
+            objects: Vec::new(),
+            print_sequence: PrintSequence::ByLayer,
+        };
+
+        let out = emit_gcode(&plate, &cfg).unwrap();
+        let np_part = out.gcode.split(";NONPLANAR_LAYER").nth(1).unwrap();
+        let step_between = np_part
+            .split("X55.410 Y44.590")
+            .next()
+            .unwrap()
+            .rsplit("X55.000 Y45.000")
+            .next()
+            .unwrap();
+        assert!(
+            !step_between.contains(";COMBING_START"),
+            "short 0.58 mm unretracted conformal step must skip combing:\n{step_between}"
+        );
+        for line in step_between.lines() {
+            let t = line.trim();
+            if t.starts_with("G0 ") && t.contains(" Z") {
+                for tok in t.split_whitespace() {
+                    if let Some(z_str) = tok.strip_prefix('Z') {
+                        let z_val: f64 = z_str.parse().unwrap();
+                        assert!(
+                            z_val <= 3.15,
+                            "short unretracted step must not Z-hop above landing_z (got Z{z_val}):\n{step_between}"
+                        );
+                    }
+                }
+            }
+        }
+
+        let env = cfg.effective_toolhead_envelope();
+        let (rep, _) = evaluate_gcode_with_envelope(
+            &out.gcode,
+            cfg.filament.diameter_mm,
+            cfg.machine.bed_width_mm,
+            cfg.machine.bed_depth_mm,
+            &env,
+        )
+        .unwrap();
+        assert!(rep.safety.is_clean(), "safety={:?}", rep.safety);
+        assert_eq!(rep.nozzle_cone_collisions, 0);
+        assert_eq!(rep.travel_toolhead_collisions, 0);
     }
 }

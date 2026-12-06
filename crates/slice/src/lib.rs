@@ -1902,287 +1902,450 @@ fn slice_raw_layers_internal(
             })
         })?;
 
-    // Stage 4B: Overhang splitting, internal bridges, solid/sparse hatching, and ironing (per-layer parallel).
-    let stage4b_paths = parallel_try_map_slice(layer_indices, progress, false, &|idx| -> Result<
-        Vec<ExtrusionPath>,
-        SliceError,
-    > {
-        let Some(raw) = comp_layers.get(idx) else {
-            return Ok(Vec::new());
-        };
-        let Some(prep) = stage4a.get(idx) else {
-            return Ok(Vec::new());
-        };
-        let Some(base_p) = per_layer_base_params.get(idx) else {
-            return Ok(Vec::new());
-        };
-        let effective_regions = effective_for(idx);
-        let h = raw.plane.height_mm;
-        let is_first = idx == 0;
-        let mut paths = Vec::new();
+    // Stage 4B-1: Overhang splitting, shell solid/sparse classification prep, and initial hatching (per-layer parallel).
+    struct Stage4bLayerOut {
+        solid_and_wall_paths: Vec<ExtrusionPath>,
+        internal_solid_rem_or_full: Vec<ExtrusionPath>,
+        sparse_paths: Vec<ExtrusionPath>,
+        has_ib_candidate: bool,
+        dominant_infill_pattern: InfillPattern,
+        dominant_infill_density: f64,
+    }
 
-        if let Some(spaths) = support_paths_per_layer.get(idx) {
-            paths.extend(spaths.iter().cloned());
-        }
+    let stage4b_prep =
+        parallel_try_map_slice(layer_indices.clone(), progress, false, &|idx| -> Result<
+            Stage4bLayerOut,
+            SliceError,
+        > {
+            let Some(raw) = comp_layers.get(idx) else {
+                return Ok(Stage4bLayerOut {
+                    solid_and_wall_paths: Vec::new(),
+                    internal_solid_rem_or_full: Vec::new(),
+                    sparse_paths: Vec::new(),
+                    has_ib_candidate: false,
+                    dominant_infill_pattern: config.process.sparse_infill_pattern,
+                    dominant_infill_density: config.process.sparse_infill_density,
+                });
+            };
+            let Some(prep) = stage4a.get(idx) else {
+                return Ok(Stage4bLayerOut {
+                    solid_and_wall_paths: Vec::new(),
+                    internal_solid_rem_or_full: Vec::new(),
+                    sparse_paths: Vec::new(),
+                    has_ib_candidate: false,
+                    dominant_infill_pattern: config.process.sparse_infill_pattern,
+                    dominant_infill_density: config.process.sparse_infill_density,
+                });
+            };
+            let Some(base_p) = per_layer_base_params.get(idx) else {
+                return Ok(Stage4bLayerOut {
+                    solid_and_wall_paths: Vec::new(),
+                    internal_solid_rem_or_full: Vec::new(),
+                    sparse_paths: Vec::new(),
+                    has_ib_candidate: false,
+                    dominant_infill_pattern: config.process.sparse_infill_pattern,
+                    dominant_infill_density: config.process.sparse_infill_density,
+                });
+            };
+            let effective_regions = effective_for(idx);
+            let h = raw.plane.height_mm;
+            let is_first = idx == 0;
+            let mut solid_and_wall_paths = Vec::new();
 
-        if let Some(wpaths) = per_layer_walls.get(idx) {
-            if idx > 0 && config.process.detect_overhangs {
-                let below = comp_layers
-                    .get(idx - 1)
+            if let Some(spaths) = support_paths_per_layer.get(idx) {
+                solid_and_wall_paths.extend(spaths.iter().cloned());
+            }
+
+            if let Some(wpaths) = per_layer_walls.get(idx) {
+                if idx > 0 && config.process.detect_overhangs {
+                    let below = comp_layers
+                        .get(idx - 1)
+                        .map(|l| l.regions.as_slice())
+                        .unwrap_or(&[]);
+                    let split_walls = split_overhang_wall_paths(wpaths, below, h, config)?;
+                    solid_and_wall_paths.extend(split_walls);
+                } else {
+                    solid_and_wall_paths.extend(wpaths.iter().cloned());
+                }
+            }
+
+            let solid_speed = if is_first {
+                config.process.effective_first_layer_infill_speed_mm_s()
+            } else {
+                config.process.effective_solid_infill_speed_mm_s()
+            };
+            let top_speed = if is_first {
+                config.process.effective_first_layer_infill_speed_mm_s()
+            } else {
+                config.process.effective_top_surface_speed_mm_s()
+            };
+            let solid_w = config.process.solid_infill_width_mm;
+            let solid_spacing = stadium_spacing_mm(solid_w, h);
+            let solid_angle = if idx % 2 == 0 { FRAC_PI_4 } else { -FRAC_PI_4 };
+
+            let has_ib_candidate =
+                idx > 0 && config.process.detect_bridges && !prep.internal_solid.is_empty();
+
+            let bottom_pat = config.process.effective_bottom_surface_pattern();
+            let top_pat = config.process.effective_top_surface_pattern();
+            for (region, role, speed, pat) in [
+                (
+                    prep.bottom_here.as_slice(),
+                    ExtrusionRole::BottomSurface,
+                    solid_speed,
+                    bottom_pat,
+                ),
+                (
+                    prep.top_here.as_slice(),
+                    ExtrusionRole::TopSurface,
+                    top_speed,
+                    top_pat,
+                ),
+            ] {
+                if !region.is_empty() {
+                    let fill_paths = match pat {
+                        SurfacePattern::Concentric => {
+                            generate_concentric_fill(region, role, solid_w, h, speed, 1.0)?
+                        }
+                        SurfacePattern::Monotonic => generate_rectilinear_hatch(
+                            region,
+                            solid_angle,
+                            solid_spacing,
+                            0.0,
+                            true,
+                            role,
+                            solid_w,
+                            h,
+                            speed,
+                            1.0,
+                        )?,
+                        SurfacePattern::Rectilinear => generate_rectilinear_hatch(
+                            region,
+                            solid_angle,
+                            solid_spacing,
+                            0.0,
+                            false,
+                            role,
+                            solid_w,
+                            h,
+                            speed,
+                            1.0,
+                        )?,
+                    };
+                    solid_and_wall_paths.extend(fill_paths);
+                }
+            }
+
+            let internal_solid_rem_or_full = if !has_ib_candidate && !prep.internal_solid.is_empty()
+            {
+                generate_rectilinear_hatch(
+                    &prep.internal_solid,
+                    solid_angle,
+                    solid_spacing,
+                    0.0,
+                    false,
+                    ExtrusionRole::InternalSolidInfill,
+                    solid_w,
+                    h,
+                    solid_speed,
+                    1.0,
+                )?
+            } else {
+                Vec::new()
+            };
+
+            solid_and_wall_paths.extend(prep.bridge_paths.iter().cloned());
+
+            let mut sparse_paths = Vec::new();
+            let mut dominant_infill_pattern = base_p.sparse_infill_pattern;
+            let mut dominant_infill_density = base_p.sparse_infill_density;
+            if let Some((_, first_bp)) = prep.sparse_buckets.first() {
+                dominant_infill_pattern = first_bp.sparse_infill_pattern;
+                dominant_infill_density = first_bp.sparse_infill_density;
+            }
+            if !has_ib_candidate && !prep.sparse_region.is_empty() {
+                let (bucket_solid, bucket_sparse) = emit_sparse_buckets_paths(
+                    &prep.sparse_buckets,
+                    &[],
+                    idx,
+                    raw.plane.z_top_mm,
+                    h,
+                    solid_angle,
+                    solid_spacing,
+                    solid_w,
+                    config.process.sparse_infill_width_mm,
+                    solid_speed,
+                    config,
+                )?;
+                solid_and_wall_paths.extend(bucket_solid);
+                sparse_paths.extend(bucket_sparse);
+            }
+
+            let iron = &config.process.ironing;
+            let active_iron = sliced_mods.active_param_mods(idx, |ov| ov.ironing_mode.is_some());
+            let any_iron = base_p.ironing_mode != IroningType::Off
+                || active_iron
+                    .iter()
+                    .any(|(_, ov)| ov.ironing_mode.is_some_and(|m| m != IroningType::Off));
+            if any_iron && !effective_regions.is_empty() {
+                let above = comp_layers
+                    .get(idx + 1)
                     .map(|l| l.regions.as_slice())
                     .unwrap_or(&[]);
-                let split_walls = split_overhang_wall_paths(wpaths, below, h, config)?;
-                paths.extend(split_walls);
-            } else {
-                paths.extend(wpaths.iter().cloned());
+                let exposed_top = difference(effective_regions, above)?;
+                if !exposed_top.is_empty() {
+                    let iron_regions = if iron.inset_mm > 1e-4 {
+                        offset(
+                            &exposed_top,
+                            -mm_to_nm(iron.inset_mm)?,
+                            JoinType::Miter { limit: 2.0 },
+                        )?
+                    } else {
+                        exposed_top
+                    };
+                    if !iron_regions.is_empty() {
+                        let iron_buckets = partition_regions(&iron_regions, base_p, &active_iron)?;
+                        let iron_angle = solid_angle + iron.angle_offset_deg.to_radians();
+                        let capsule_area =
+                            (solid_w - h).max(0.0) * h + std::f64::consts::FRAC_PI_4 * h * h;
+                        let target_area = iron.flow_ratio * iron.line_spacing_mm * h;
+                        let scaled_flow = if capsule_area > 1e-9 {
+                            (target_area / capsule_area).max(0.005)
+                        } else {
+                            (iron.flow_ratio * iron.line_spacing_mm / solid_w).max(0.005)
+                        };
+                        for (sub_iron, b_params) in iron_buckets {
+                            let iron_here = match b_params.ironing_mode {
+                                IroningType::Off => false,
+                                IroningType::TopmostSurface => idx + 1 == n,
+                                IroningType::AllTopSurfaces => true,
+                            };
+                            if iron_here && !sub_iron.is_empty() {
+                                let iron_paths = generate_rectilinear_hatch(
+                                    &sub_iron,
+                                    iron_angle,
+                                    iron.line_spacing_mm,
+                                    0.0,
+                                    true,
+                                    ExtrusionRole::Ironing,
+                                    solid_w,
+                                    h,
+                                    iron.speed_mm_s,
+                                    scaled_flow,
+                                )?;
+                                solid_and_wall_paths.extend(iron_paths);
+                            }
+                        }
+                    }
+                }
             }
-        }
 
-        let solid_speed = if is_first {
-            config.process.effective_first_layer_infill_speed_mm_s()
-        } else {
-            config.process.effective_solid_infill_speed_mm_s()
-        };
-        let top_speed = if is_first {
-            config.process.effective_first_layer_infill_speed_mm_s()
-        } else {
-            config.process.effective_top_surface_speed_mm_s()
-        };
-        let solid_w = config.process.solid_infill_width_mm;
-        let solid_spacing = stadium_spacing_mm(solid_w, h);
-        let solid_angle = if idx % 2 == 0 { FRAC_PI_4 } else { -FRAC_PI_4 };
+            if idx % 2 == 1
+                && let Some(p) = progress
+            {
+                p.inc_completed_layers();
+            }
+            Ok(Stage4bLayerOut {
+                solid_and_wall_paths,
+                internal_solid_rem_or_full,
+                sparse_paths,
+                has_ib_candidate,
+                dominant_infill_pattern,
+                dominant_infill_density,
+            })
+        })?;
 
-        let mut internal_solid_rem: Option<Vec<ExPolygon>> = None;
-        let mut internal_bridge_paths = Vec::new();
-        let prev_sparse_region: &[ExPolygon] = idx
-            .checked_sub(1)
-            .and_then(|j| stage4a.get(j))
-            .map(|p| p.next_prev_sparse.as_slice())
-            .unwrap_or(&[]);
-        if idx > 0
-            && config.process.detect_bridges
-            && !prep.internal_solid.is_empty()
-            && !prev_sparse_region.is_empty()
-        {
-            let raw_ib = intersection(&prep.internal_solid, prev_sparse_region)?;
-            if !raw_ib.is_empty() {
+    // Stage 4B-2: Sequential internal-bridge anchoring against actual L_{i-1} solid + sparse support.
+    let mut stage4b_paths: Vec<Vec<ExtrusionPath>> = Vec::with_capacity(n);
+    let mut prev_final_sparse_region: Vec<ExPolygon> = Vec::new();
+    let mut prev_final_sparse_paths: Vec<ExtrusionPath> = Vec::new();
+    for (idx, mut layer_out) in stage4b_prep.into_iter().enumerate() {
+        let Some(raw) = comp_layers.get(idx) else {
+            stage4b_paths.push(Vec::new());
+            prev_final_sparse_region = Vec::new();
+            prev_final_sparse_paths = Vec::new();
+            continue;
+        };
+        let Some(prep) = stage4a.get(idx) else {
+            stage4b_paths.push(layer_out.solid_and_wall_paths);
+            prev_final_sparse_region = Vec::new();
+            prev_final_sparse_paths = Vec::new();
+            continue;
+        };
+
+        let mut layer_final_sparse_region = prep.next_prev_sparse.clone();
+        let mut paths = layer_out.solid_and_wall_paths;
+
+        if layer_out.has_ib_candidate {
+            let h = raw.plane.height_mm;
+            let solid_w = config.process.solid_infill_width_mm;
+            let sparse_w = config.process.sparse_infill_width_mm;
+            let solid_spacing = stadium_spacing_mm(solid_w, h);
+            let solid_angle = if idx % 2 == 0 { FRAC_PI_4 } else { -FRAC_PI_4 };
+            let solid_speed = if idx == 0 {
+                config.process.effective_first_layer_infill_speed_mm_s()
+            } else {
+                config.process.effective_solid_infill_speed_mm_s()
+            };
+
+            let raw_ib = if prev_final_sparse_region.is_empty() {
+                Vec::new()
+            } else {
+                intersection(&prep.internal_solid, &prev_final_sparse_region)?
+            };
+
+            let mut extended_ib_mask: Vec<ExPolygon> = Vec::new();
+            if raw_ib.is_empty() {
+                if !prep.internal_solid.is_empty() {
+                    paths.extend(generate_rectilinear_hatch(
+                        &prep.internal_solid,
+                        solid_angle,
+                        solid_spacing,
+                        0.0,
+                        false,
+                        ExtrusionRole::InternalSolidInfill,
+                        solid_w,
+                        h,
+                        solid_speed,
+                        1.0,
+                    )?);
+                }
+            } else {
                 let anchor_mm = 2.0 * solid_w;
                 let expanded_ib = offset(
                     &raw_ib,
                     mm_to_nm(anchor_mm)?,
                     JoinType::Miter { limit: 2.0 },
                 )?;
-                let anchored_ib = intersection(&prep.internal_solid, &expanded_ib)?;
-                if !anchored_ib.is_empty() {
-                    internal_solid_rem = Some(difference(&prep.internal_solid, &anchored_ib)?);
-                    for ib_poly in &anchored_ib {
-                        let ib_angle = ib_poly
-                            .aabb()
-                            .map(|bb| {
-                                let (x0, y0) = bb.min.to_mm();
-                                let (x1, y1) = bb.max.to_mm();
-                                if (x1 - x0) <= (y1 - y0) {
-                                    0.0
-                                } else {
-                                    FRAC_PI_2
-                                }
-                            })
-                            .unwrap_or(0.0);
-                        let hatched = generate_rectilinear_hatch(
-                            std::slice::from_ref(ib_poly),
-                            ib_angle,
-                            solid_spacing,
-                            0.0,
-                            false,
-                            ExtrusionRole::InternalBridge,
-                            solid_w,
-                            h,
-                            config.process.bridge_speed_mm_s,
-                            config.process.bridge_flow_ratio,
-                        )?;
-                        internal_bridge_paths.extend(hatched);
+                let mut anchored_ib = intersection(&prep.internal_solid, &expanded_ib)?;
+                let infill_here = per_layer_infill_areas
+                    .get(idx)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+
+                let sparse_pitch =
+                    (sparse_w / layer_out.dominant_infill_density.max(0.05)).clamp(1.5, 8.0);
+                // Promote tiny trapped sparse pockets inside bridge rings so small roofs close solidly.
+                let mut small_holes: Vec<ExPolygon> = Vec::new();
+                for ex in &anchored_ib {
+                    for hole in &ex.holes {
+                        let hole_area = hole.area_mm2().abs();
+                        if hole_area < 45.0 {
+                            let mut ccw = hole.clone();
+                            ccw.ensure_ccw();
+                            small_holes.push(ExPolygon::new(ccw, Vec::new()));
+                        } else {
+                            let mut ccw = hole.clone();
+                            ccw.ensure_ccw();
+                            let h_ex = ExPolygon::new(ccw, Vec::new());
+                            if let Ok(shrunk) = offset(
+                                std::slice::from_ref(&h_ex),
+                                -mm_to_nm(1.5 * sparse_pitch)?,
+                                JoinType::Miter { limit: 2.0 },
+                            ) && shrunk.is_empty()
+                            {
+                                small_holes.push(h_ex);
+                            }
+                        }
                     }
                 }
-            }
-        }
-        let effective_internal_solid = internal_solid_rem
-            .as_deref()
-            .unwrap_or(prep.internal_solid.as_slice());
-
-        let bottom_pat = config.process.effective_bottom_surface_pattern();
-        let top_pat = config.process.effective_top_surface_pattern();
-        for (region, role, speed, pat) in [
-            (
-                prep.bottom_here.as_slice(),
-                ExtrusionRole::BottomSurface,
-                solid_speed,
-                bottom_pat,
-            ),
-            (
-                prep.top_here.as_slice(),
-                ExtrusionRole::TopSurface,
-                top_speed,
-                top_pat,
-            ),
-            (
-                effective_internal_solid,
-                ExtrusionRole::InternalSolidInfill,
-                solid_speed,
-                SurfacePattern::Rectilinear,
-            ),
-        ] {
-            if !region.is_empty() {
-                let fill_paths = match pat {
-                    SurfacePattern::Concentric => {
-                        generate_concentric_fill(region, role, solid_w, h, speed, 1.0)?
+                if !small_holes.is_empty() && !infill_here.is_empty() {
+                    let clipped_holes = intersection(&union(&small_holes)?, infill_here)?;
+                    if !clipped_holes.is_empty() {
+                        anchored_ib =
+                            union(&[anchored_ib.as_slice(), clipped_holes.as_slice()].concat())?;
                     }
-                    SurfacePattern::Monotonic => generate_rectilinear_hatch(
-                        region,
-                        solid_angle,
-                        solid_spacing,
-                        0.0,
-                        true,
-                        role,
-                        solid_w,
-                        h,
-                        speed,
-                        1.0,
-                    )?,
-                    SurfacePattern::Rectilinear => generate_rectilinear_hatch(
-                        region,
+                }
+
+                let internal_solid_rem = difference(&prep.internal_solid, &anchored_ib)?;
+                if !internal_solid_rem.is_empty() {
+                    paths.extend(generate_rectilinear_hatch(
+                        &internal_solid_rem,
                         solid_angle,
                         solid_spacing,
                         0.0,
                         false,
-                        role,
-                        solid_w,
-                        h,
-                        speed,
-                        1.0,
-                    )?,
-                };
-                paths.extend(fill_paths);
-            }
-        }
-        paths.extend(prep.bridge_paths.iter().cloned());
-        paths.extend(internal_bridge_paths);
-
-        if !prep.sparse_region.is_empty() {
-            let sparse_w = config.process.sparse_infill_width_mm;
-            for (sub_sparse, b_params) in &prep.sparse_buckets {
-                if sub_sparse.is_empty() || b_params.sparse_infill_density <= 1e-6 {
-                    continue;
-                }
-                let has_custom_infill_speed =
-                    (b_params.infill_speed_mm_s - config.process.infill_speed_mm_s).abs() >= 1e-9;
-                if b_params.sparse_infill_density >= 0.999 {
-                    let solid_infill_speed = if is_first && !has_custom_infill_speed {
-                        config.process.effective_first_layer_infill_speed_mm_s()
-                    } else if has_custom_infill_speed {
-                        b_params.infill_speed_mm_s
-                    } else {
-                        solid_speed
-                    };
-                    let hatched = generate_rectilinear_hatch(
-                        sub_sparse,
-                        solid_angle,
-                        solid_spacing,
-                        0.0,
-                        config.process.monotonic_solid_infill,
                         ExtrusionRole::InternalSolidInfill,
                         solid_w,
                         h,
-                        solid_infill_speed,
+                        solid_speed,
                         1.0,
-                    )?;
-                    paths.extend(hatched);
-                } else {
-                    let speed = if is_first && !has_custom_infill_speed {
-                        config.process.effective_first_layer_infill_speed_mm_s()
+                    )?);
+                }
+
+                if !anchored_ib.is_empty() {
+                    let prev_raw_regions = idx
+                        .checked_sub(1)
+                        .and_then(|j| comp_layers.get(j))
+                        .map(|l| l.regions.as_slice())
+                        .unwrap_or(&[]);
+                    let prev_solid_support = if prev_final_sparse_region.is_empty() {
+                        prev_raw_regions.to_vec()
                     } else {
-                        b_params.infill_speed_mm_s
+                        difference(prev_raw_regions, &prev_final_sparse_region)?
                     };
-                    let hatched = generate_sparse_infill_for_region(
-                        sub_sparse,
+
+                    let (ib_paths, ext_mask) = generate_anchored_internal_bridges(
                         idx,
-                        raw.plane.z_top_mm,
-                        h,
-                        b_params.sparse_infill_density,
-                        b_params.sparse_infill_pattern,
+                        &anchored_ib,
+                        infill_here,
+                        &prev_solid_support,
+                        &prev_final_sparse_paths,
+                        layer_out.dominant_infill_pattern,
+                        sparse_pitch,
+                        solid_w,
                         sparse_w,
-                        speed,
+                        solid_spacing,
+                        h,
+                        config.process.bridge_speed_mm_s,
+                        config.process.bridge_flow_ratio,
                     )?;
-                    paths.extend(hatched);
+                    paths.extend(ib_paths);
+                    extended_ib_mask = ext_mask;
                 }
             }
-        }
 
-        let iron = &config.process.ironing;
-        let active_iron = sliced_mods.active_param_mods(idx, |ov| ov.ironing_mode.is_some());
-        let any_iron = base_p.ironing_mode != IroningType::Off
-            || active_iron
-                .iter()
-                .any(|(_, ov)| ov.ironing_mode.is_some_and(|m| m != IroningType::Off));
-        if any_iron && !effective_regions.is_empty() {
-            let above = comp_layers
-                .get(idx + 1)
-                .map(|l| l.regions.as_slice())
-                .unwrap_or(&[]);
-            let exposed_top = difference(effective_regions, above)?;
-            if !exposed_top.is_empty() {
-                let iron_regions = if iron.inset_mm > 1e-4 {
-                    offset(
-                        &exposed_top,
-                        -mm_to_nm(iron.inset_mm)?,
-                        JoinType::Miter { limit: 2.0 },
-                    )?
+            if !extended_ib_mask.is_empty() {
+                layer_final_sparse_region =
+                    difference(&layer_final_sparse_region, &extended_ib_mask)?;
+            }
+            if !prep.sparse_region.is_empty() {
+                let clip_mask = if extended_ib_mask.is_empty() {
+                    Vec::new()
                 } else {
-                    exposed_top
+                    offset(
+                        &extended_ib_mask,
+                        mm_to_nm(-0.20 * solid_w)?,
+                        JoinType::Miter { limit: 2.0 },
+                    )
+                    .unwrap_or_default()
                 };
-                if !iron_regions.is_empty() {
-                    let iron_buckets = partition_regions(&iron_regions, base_p, &active_iron)?;
-                    let iron_angle = solid_angle + iron.angle_offset_deg.to_radians();
-                    let capsule_area =
-                        (solid_w - h).max(0.0) * h + std::f64::consts::FRAC_PI_4 * h * h;
-                    let target_area = iron.flow_ratio * iron.line_spacing_mm * h;
-                    let scaled_flow = if capsule_area > 1e-9 {
-                        (target_area / capsule_area).max(0.005)
-                    } else {
-                        (iron.flow_ratio * iron.line_spacing_mm / solid_w).max(0.005)
-                    };
-                    for (sub_iron, b_params) in iron_buckets {
-                        let iron_here = match b_params.ironing_mode {
-                            IroningType::Off => false,
-                            IroningType::TopmostSurface => idx + 1 == n,
-                            IroningType::AllTopSurfaces => true,
-                        };
-                        if iron_here && !sub_iron.is_empty() {
-                            let iron_paths = generate_rectilinear_hatch(
-                                &sub_iron,
-                                iron_angle,
-                                iron.line_spacing_mm,
-                                0.0,
-                                true,
-                                ExtrusionRole::Ironing,
-                                solid_w,
-                                h,
-                                iron.speed_mm_s,
-                                scaled_flow,
-                            )?;
-                            paths.extend(iron_paths);
-                        }
-                    }
-                }
+                let (bucket_solid, bucket_sparse) = emit_sparse_buckets_paths(
+                    &prep.sparse_buckets,
+                    &clip_mask,
+                    idx,
+                    raw.plane.z_top_mm,
+                    h,
+                    solid_angle,
+                    solid_spacing,
+                    solid_w,
+                    sparse_w,
+                    solid_speed,
+                    config,
+                )?;
+                paths.extend(bucket_solid);
+                layer_out.sparse_paths = bucket_sparse;
             }
+        } else {
+            paths.extend(layer_out.internal_solid_rem_or_full);
         }
 
-        if idx % 2 == 1
-            && let Some(p) = progress
-        {
-            p.inc_completed_layers();
-        }
-        Ok(paths)
-    })?;
+        paths.extend(layer_out.sparse_paths.iter().cloned());
+        stage4b_paths.push(paths);
+
+        prev_final_sparse_region = layer_final_sparse_region;
+        prev_final_sparse_paths = layer_out.sparse_paths;
+    }
 
     // Stage 4C: Deterministic sequential island travel ordering & cooling flow/speed calculation.
     if progress.is_some_and(SliceProgress::is_cancelled) {
@@ -7036,53 +7199,33 @@ fn scanline_intersect_ring(
     }
 }
 
+struct HatchSegmentsGrid {
+    cos_a: f64,
+    sin_a: f64,
+    k_start: i64,
+    count: usize,
+    segs: Vec<HatchSeg>,
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn generate_rectilinear_hatch(
+fn extract_rectilinear_hatch_segments(
     region: &[ExPolygon],
     angle_rad: f64,
     spacing_mm: f64,
     phase_offset_mm: f64,
-    monotonic: bool,
-    role: ExtrusionRole,
-    width_mm: f64,
-    height_mm: f64,
-    speed_mm_s: f64,
-    flow_ratio: f64,
-) -> Result<Vec<ExtrusionPath>, SliceError> {
+    min_seg_mm: f64,
+) -> Result<Option<HatchSegmentsGrid>, SliceError> {
     if region.is_empty() || spacing_mm <= 0.0 {
-        return Ok(Vec::new());
+        return Ok(None);
     }
-    if region.len() > 1 {
-        let mut combined = Vec::new();
-        for ex in region {
-            combined.extend(generate_rectilinear_hatch(
-                std::slice::from_ref(ex),
-                angle_rad,
-                spacing_mm,
-                phase_offset_mm,
-                monotonic,
-                role,
-                width_mm,
-                height_mm,
-                speed_mm_s,
-                flow_ratio,
-            )?);
-        }
-        return Ok(combined);
-    }
-
     let Some(aabb) = region_aabb(region) else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
-
     let (min_x, min_y) = aabb.min.to_mm();
     let (max_x, max_y) = aabb.max.to_mm();
     let cos_a = angle_rad.cos();
     let sin_a = angle_rad.sin();
 
-    // Project AABB corners into rotated hatch space:
-    // u =  x * cos + y * sin
-    // v = -x * sin + y * cos
     let mut v_min = f64::INFINITY;
     let mut v_max = f64::NEG_INFINITY;
     for (cx, cy) in [
@@ -7124,7 +7267,6 @@ pub(crate) fn generate_rectilinear_hatch(
         }
     }
 
-    let min_seg_mm = (0.2 * width_mm).min(0.08);
     let mut segs: Vec<HatchSeg> = Vec::new();
     for (row_off, mut hits) in row_hits.into_iter().enumerate() {
         let k = k_start + (row_off as i64);
@@ -7154,6 +7296,671 @@ pub(crate) fn generate_rectilinear_hatch(
             });
         }
     }
+    Ok(Some(HatchSegmentsGrid {
+        cos_a,
+        sin_a,
+        k_start,
+        count,
+        segs,
+    }))
+}
+
+struct SparseSegGrid {
+    segs: Vec<(f64, f64, f64, f64)>,
+    cells: std::collections::HashMap<(i32, i32), Vec<usize>>,
+}
+
+impl SparseSegGrid {
+    fn from_paths(paths: &[ExtrusionPath]) -> Self {
+        let mut segs = Vec::new();
+        let mut cells: std::collections::HashMap<(i32, i32), Vec<usize>> =
+            std::collections::HashMap::new();
+        for p in paths {
+            let n = p.points.len();
+            if n < 2 {
+                continue;
+            }
+            let edges = if p.closed { n } else { n - 1 };
+            for i in 0..edges {
+                let (Some(&a), Some(&b)) = (p.points.get(i), p.points.get((i + 1) % n)) else {
+                    continue;
+                };
+                let (ax, ay) = a.to_mm();
+                let (bx, by) = b.to_mm();
+                if (bx - ax).hypot(by - ay) <= 1e-4 {
+                    continue;
+                }
+                let s_idx = segs.len();
+                segs.push((ax, ay, bx, by));
+                let gx0 = ax.min(bx).floor() as i32;
+                let gx1 = ax.max(bx).floor() as i32;
+                let gy0 = ay.min(by).floor() as i32;
+                let gy1 = ay.max(by).floor() as i32;
+                for gx in gx0..=gx1 {
+                    for gy in gy0..=gy1 {
+                        cells.entry((gx, gy)).or_default().push(s_idx);
+                    }
+                }
+            }
+        }
+        Self { segs, cells }
+    }
+
+    fn min_dist_to_pt(&self, px: f64, py: f64) -> f64 {
+        let cx = px.floor() as i32;
+        let cy = py.floor() as i32;
+        let mut best2 = f64::INFINITY;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                let Some(list) = self.cells.get(&(cx + dx, cy + dy)) else {
+                    continue;
+                };
+                for &s_idx in list {
+                    let Some(&(ax, ay, bx, by)) = self.segs.get(s_idx) else {
+                        continue;
+                    };
+                    let abx = bx - ax;
+                    let aby = by - ay;
+                    let ab2 = abx * abx + aby * aby;
+                    let t = if ab2 > 1e-12 {
+                        (((px - ax) * abx + (py - ay) * aby) / ab2).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let qx = ax + t * abx;
+                    let qy = ay + t * aby;
+                    best2 = best2.min((px - qx) * (px - qx) + (py - qy) * (py - qy));
+                }
+            }
+        }
+        best2.sqrt()
+    }
+
+    fn scanline_hits_in_u_range(
+        &self,
+        vk: f64,
+        cos_a: f64,
+        sin_a: f64,
+        u_lo: f64,
+        u_hi: f64,
+    ) -> Vec<f64> {
+        let mut hits = Vec::new();
+        if u_hi <= u_lo + 1e-6 || self.segs.is_empty() {
+            return hits;
+        }
+        let x0 = u_lo * cos_a - vk * sin_a;
+        let y0 = u_lo * sin_a + vk * cos_a;
+        let x1 = u_hi * cos_a - vk * sin_a;
+        let y1 = u_hi * sin_a + vk * cos_a;
+        let gx0 = x0.min(x1).floor() as i32 - 1;
+        let gx1 = x0.max(x1).floor() as i32 + 1;
+        let gy0 = y0.min(y1).floor() as i32 - 1;
+        let gy1 = y0.max(y1).floor() as i32 + 1;
+
+        let mut seen: Vec<usize> = Vec::new();
+        for gx in gx0..=gx1 {
+            for gy in gy0..=gy1 {
+                let Some(list) = self.cells.get(&(gx, gy)) else {
+                    continue;
+                };
+                seen.extend(list.iter().copied());
+            }
+        }
+        seen.sort_unstable();
+        seen.dedup();
+
+        for s_idx in seen {
+            let Some(&(ax, ay, bx, by)) = self.segs.get(s_idx) else {
+                continue;
+            };
+            let ua = ax * cos_a + ay * sin_a;
+            let va = -ax * sin_a + ay * cos_a;
+            let ub = bx * cos_a + by * sin_a;
+            let vb = -bx * sin_a + by * cos_a;
+            let da = va - vk;
+            let db = vb - vk;
+            let u_cand = if da * db <= 0.0 {
+                let dv = vb - va;
+                if dv.abs() <= 1e-9 {
+                    0.5 * (ua + ub)
+                } else {
+                    let t = ((vk - va) / dv).clamp(0.0, 1.0);
+                    ua + t * (ub - ua)
+                }
+            } else if da.abs() <= 0.18 || db.abs() <= 0.18 {
+                if da.abs() <= db.abs() { ua } else { ub }
+            } else {
+                continue;
+            };
+            if u_cand >= u_lo - 1e-4 && u_cand <= u_hi + 1e-4 {
+                hits.push(u_cand);
+            }
+        }
+        hits.sort_by(f64::total_cmp);
+        hits
+    }
+}
+
+fn build_scanline_row_hits(
+    region: &[ExPolygon],
+    cos_a: f64,
+    sin_a: f64,
+    spacing_mm: f64,
+    k_start: i64,
+    count: usize,
+) -> Vec<Vec<f64>> {
+    let mut row_hits: Vec<Vec<f64>> = (0..=count).map(|_| Vec::new()).collect();
+    for ex in region {
+        scanline_intersect_ring(
+            &ex.outer.points,
+            cos_a,
+            sin_a,
+            spacing_mm,
+            0.0,
+            k_start,
+            &mut row_hits,
+        );
+        for hole in &ex.holes {
+            scanline_intersect_ring(
+                &hole.points,
+                cos_a,
+                sin_a,
+                spacing_mm,
+                0.0,
+                k_start,
+                &mut row_hits,
+            );
+        }
+    }
+    for bucket in &mut row_hits {
+        bucket.sort_by(f64::total_cmp);
+    }
+    row_hits
+}
+
+fn containing_chord_in_row(
+    hits: &[f64],
+    u_mid: f64,
+    fallback_lo: f64,
+    fallback_hi: f64,
+) -> (f64, f64) {
+    for &[c_lo, c_hi] in hits.as_chunks::<2>().0 {
+        if u_mid >= c_lo - 0.15 && u_mid <= c_hi + 0.15 {
+            return (c_lo.min(fallback_lo), c_hi.max(fallback_hi));
+        }
+    }
+    (fallback_lo, fallback_hi)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_sparse_buckets_paths(
+    buckets: &[(Vec<ExPolygon>, EffectiveLayerParams)],
+    clip_mask: &[ExPolygon],
+    layer_idx: usize,
+    z_top_mm: f64,
+    height_mm: f64,
+    solid_angle: f64,
+    solid_spacing: f64,
+    solid_w: f64,
+    sparse_w: f64,
+    solid_speed: f64,
+    config: &PrintConfig,
+) -> Result<(Vec<ExtrusionPath>, Vec<ExtrusionPath>), SliceError> {
+    let is_first = layer_idx == 0;
+    let mut solid_out = Vec::new();
+    let mut sparse_out = Vec::new();
+    for (sub_sparse, b_params) in buckets {
+        if sub_sparse.is_empty() || b_params.sparse_infill_density <= 1e-6 {
+            continue;
+        }
+        let mut rem_sparse = if clip_mask.is_empty() {
+            sub_sparse.clone()
+        } else {
+            difference(sub_sparse, clip_mask)?
+        };
+        if !clip_mask.is_empty() {
+            rem_sparse.retain(|ex| ex.area_mm2() >= 1.5);
+        }
+        if rem_sparse.is_empty() {
+            continue;
+        }
+        let has_custom_infill_speed =
+            (b_params.infill_speed_mm_s - config.process.infill_speed_mm_s).abs() >= 1e-9;
+        if b_params.sparse_infill_density >= 0.999 {
+            let solid_infill_speed = if is_first && !has_custom_infill_speed {
+                config.process.effective_first_layer_infill_speed_mm_s()
+            } else if has_custom_infill_speed {
+                b_params.infill_speed_mm_s
+            } else {
+                solid_speed
+            };
+            let hatched = generate_rectilinear_hatch(
+                &rem_sparse,
+                solid_angle,
+                solid_spacing,
+                0.0,
+                config.process.monotonic_solid_infill,
+                ExtrusionRole::InternalSolidInfill,
+                solid_w,
+                height_mm,
+                solid_infill_speed,
+                1.0,
+            )?;
+            solid_out.extend(hatched);
+        } else {
+            let speed = if is_first && !has_custom_infill_speed {
+                config.process.effective_first_layer_infill_speed_mm_s()
+            } else {
+                b_params.infill_speed_mm_s
+            };
+            let mut hatched = generate_sparse_infill_for_region(
+                &rem_sparse,
+                layer_idx,
+                z_top_mm,
+                height_mm,
+                b_params.sparse_infill_density,
+                b_params.sparse_infill_pattern,
+                sparse_w,
+                speed,
+            )?;
+            if !clip_mask.is_empty() {
+                let min_sparse_len = (2.0 * sparse_w).max(0.8);
+                hatched.retain(|p| {
+                    non_planar::polyline_length_mm(&p.points, p.closed) >= min_sparse_len
+                });
+            }
+            sparse_out.extend(hatched);
+        }
+    }
+    Ok((solid_out, sparse_out))
+}
+
+fn smooth_bridge_mask(
+    polys: &[ExPolygon],
+    infill_here: &[ExPolygon],
+) -> Result<Vec<ExPolygon>, SliceError> {
+    if polys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let smooth_join = JoinType::Round {
+        arc_tolerance_nm: mm_to_nm(0.03)?,
+    };
+    let closed = match offset(polys, mm_to_nm(0.55)?, smooth_join) {
+        Ok(dilated) if !dilated.is_empty() => offset(&dilated, mm_to_nm(-0.50)?, smooth_join)
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| polys.to_vec()),
+        _ => polys.to_vec(),
+    };
+    if infill_here.is_empty() {
+        Ok(closed)
+    } else {
+        Ok(intersection(&closed, infill_here)?)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate_anchored_internal_bridges(
+    layer_idx: usize,
+    anchored_ib: &[ExPolygon],
+    infill_here: &[ExPolygon],
+    prev_solid_support: &[ExPolygon],
+    prev_sparse_paths: &[ExtrusionPath],
+    infill_pattern: InfillPattern,
+    sparse_pitch_mm: f64,
+    solid_w: f64,
+    sparse_w: f64,
+    solid_spacing: f64,
+    height_mm: f64,
+    bridge_speed_mm_s: f64,
+    bridge_flow_ratio: f64,
+) -> Result<(Vec<ExtrusionPath>, Vec<ExPolygon>), SliceError> {
+    if anchored_ib.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let infill_clip = if infill_here.is_empty() {
+        Vec::new()
+    } else {
+        offset(
+            infill_here,
+            mm_to_nm(-0.20 * solid_w)?,
+            JoinType::Miter { limit: 2.0 },
+        )
+        .unwrap_or_else(|_| infill_here.to_vec())
+    };
+    let prev_solid_mask = MaskClipIndex::from_regions(prev_solid_support);
+    let sparse_grid = SparseSegGrid::from_paths(prev_sparse_paths);
+    let snap_tol = 0.50 * solid_w;
+    let max_ext = (2.5 * sparse_pitch_mm).clamp(4.0, 14.0);
+    let min_seg_mm = (0.2 * solid_w).min(0.08);
+    let half_w = 0.5 * solid_w;
+
+    let mut all_paths = Vec::new();
+    let mut extension_strips: Vec<ExPolygon> = Vec::new();
+
+    for ib_poly in anchored_ib {
+        let ib_angle = if !prev_sparse_paths.is_empty()
+            && matches!(infill_pattern, InfillPattern::Gyroid | InfillPattern::Cubic)
+        {
+            if layer_idx.is_multiple_of(2) {
+                FRAC_PI_4
+            } else {
+                -FRAC_PI_4
+            }
+        } else if !ib_poly.holes.is_empty() {
+            if layer_idx.is_multiple_of(2) {
+                0.0
+            } else {
+                FRAC_PI_2
+            }
+        } else {
+            ib_poly
+                .aabb()
+                .map(|bb| {
+                    let (x0, y0) = bb.min.to_mm();
+                    let (x1, y1) = bb.max.to_mm();
+                    if (x1 - x0) <= (y1 - y0) {
+                        0.0
+                    } else {
+                        FRAC_PI_2
+                    }
+                })
+                .unwrap_or(0.0)
+        };
+
+        let Some(HatchSegmentsGrid {
+            cos_a,
+            sin_a,
+            k_start,
+            count,
+            segs: raw_segs,
+        }) = extract_rectilinear_hatch_segments(
+            std::slice::from_ref(ib_poly),
+            ib_angle,
+            solid_spacing,
+            0.0,
+            min_seg_mm,
+        )?
+        else {
+            continue;
+        };
+        if raw_segs.is_empty() {
+            continue;
+        }
+
+        let infill_row_hits = if infill_clip.is_empty() {
+            Vec::new()
+        } else {
+            build_scanline_row_hits(&infill_clip, cos_a, sin_a, solid_spacing, k_start, count)
+        };
+        let solid_row_hits = if prev_solid_support.is_empty() {
+            Vec::new()
+        } else {
+            build_scanline_row_hits(
+                prev_solid_support,
+                cos_a,
+                sin_a,
+                solid_spacing,
+                k_start,
+                count,
+            )
+        };
+
+        let mut per_row: std::collections::BTreeMap<i64, Vec<(f64, f64, f64)>> =
+            std::collections::BTreeMap::new();
+        let mut poly_extended_strips: Vec<ExPolygon> = Vec::new();
+
+        for seg in raw_segs {
+            let row_off = (seg.row - k_start).max(0) as usize;
+            let row_infill = infill_row_hits
+                .get(row_off)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let row_solid = solid_row_hits
+                .get(row_off)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let (c_lo, c_hi) = containing_chord_in_row(row_infill, seg.u_mid, seg.u0, seg.u1);
+
+            let pt_is_anchored = |u_val: f64, pt: Point2| -> bool {
+                if row_solid
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .any(|&[s0, s1]| u_val >= s0 - 0.5 * solid_w && u_val <= s1 + 0.5 * solid_w)
+                {
+                    return true;
+                }
+                if prev_solid_mask.contains_point(pt) {
+                    return true;
+                }
+                let (px, py) = pt.to_mm();
+                sparse_grid.min_dist_to_pt(px, py) <= snap_tol
+            };
+
+            let mut new_u0 = seg.u0;
+            if !pt_is_anchored(seg.u0, seg.pa) {
+                let search_lo = c_lo.max(seg.u0 - max_ext);
+                let mut best_u: Option<f64> = None;
+                for &[s0, s1] in row_solid.as_chunks::<2>().0 {
+                    if s1 <= seg.u0 + 1e-4 && s1 >= search_lo - 0.5 {
+                        let anchor_u = (s1 - solid_w).max(s0).max(c_lo);
+                        best_u = Some(best_u.map_or(anchor_u, |b| b.max(anchor_u)));
+                    }
+                }
+                let sp_hits = sparse_grid
+                    .scanline_hits_in_u_range(seg.v_mid, cos_a, sin_a, search_lo, seg.u0);
+                if let Some(&nearest_sp) = sp_hits.last() {
+                    let anchor_u = (nearest_sp - 0.5 * sparse_w).max(c_lo);
+                    best_u = Some(best_u.map_or(anchor_u, |b| b.max(anchor_u)));
+                }
+                if let Some(bu) = best_u {
+                    new_u0 = bu.min(seg.u0).max(c_lo);
+                } else if seg.u0 - c_lo <= max_ext * 1.25 {
+                    new_u0 = c_lo;
+                }
+            }
+
+            let mut new_u1 = seg.u1;
+            if !pt_is_anchored(seg.u1, seg.pb) {
+                let search_hi = c_hi.min(seg.u1 + max_ext);
+                let mut best_u: Option<f64> = None;
+                for &[s0, s1] in row_solid.as_chunks::<2>().0 {
+                    if s0 >= seg.u1 - 1e-4 && s0 <= search_hi + 0.5 {
+                        let anchor_u = (s0 + solid_w).min(s1).min(c_hi);
+                        best_u = Some(best_u.map_or(anchor_u, |b| b.min(anchor_u)));
+                    }
+                }
+                let sp_hits = sparse_grid
+                    .scanline_hits_in_u_range(seg.v_mid, cos_a, sin_a, seg.u1, search_hi);
+                if let Some(&nearest_sp) = sp_hits.first() {
+                    let anchor_u = (nearest_sp + 0.5 * sparse_w).min(c_hi);
+                    best_u = Some(best_u.map_or(anchor_u, |b| b.min(anchor_u)));
+                }
+                if let Some(bu) = best_u {
+                    new_u1 = bu.max(seg.u1).min(c_hi);
+                } else if c_hi - seg.u1 <= max_ext * 1.25 {
+                    new_u1 = c_hi;
+                }
+            }
+
+            if new_u1 - new_u0 >= 0.6 * solid_w {
+                if new_u0 < seg.u0 - 0.05 || new_u1 > seg.u1 + 0.05 {
+                    let v0 = seg.v_mid - half_w;
+                    let v1 = seg.v_mid + half_w;
+                    let corners = [(new_u0, v0), (new_u1, v0), (new_u1, v1), (new_u0, v1)];
+                    let mut pts = Vec::with_capacity(4);
+                    for (uu, vv) in corners {
+                        pts.push(Point2::from_mm(
+                            uu * cos_a - vv * sin_a,
+                            uu * sin_a + vv * cos_a,
+                        )?);
+                    }
+                    let mut strip_poly = Polygon::new(pts);
+                    strip_poly.ensure_ccw();
+                    poly_extended_strips.push(ExPolygon::new(strip_poly, Vec::new()));
+                }
+                per_row
+                    .entry(seg.row)
+                    .or_default()
+                    .push((seg.v_mid, new_u0, new_u1));
+            }
+        }
+
+        let mut merged_segs: Vec<HatchSeg> = Vec::new();
+        for (row, mut ivs) in per_row {
+            ivs.sort_by(|a, b| a.1.total_cmp(&b.1));
+            let mut merged: Vec<(f64, f64, f64)> = Vec::new();
+            for (vk, u0, u1) in ivs {
+                if let Some(last) = merged.last_mut()
+                    && u0 <= last.2 + 0.25 * solid_w
+                {
+                    last.2 = last.2.max(u1);
+                } else {
+                    merged.push((vk, u0, u1));
+                }
+            }
+            for (vk, u0, u1) in merged {
+                let ax = u0 * cos_a - vk * sin_a;
+                let ay = u0 * sin_a + vk * cos_a;
+                let bx = u1 * cos_a - vk * sin_a;
+                let by = u1 * sin_a + vk * cos_a;
+                merged_segs.push(HatchSeg {
+                    row,
+                    u0,
+                    u1,
+                    u_mid: 0.5 * (u0 + u1),
+                    v_mid: vk,
+                    pa: Point2::from_mm(ax, ay)?,
+                    pb: Point2::from_mm(bx, by)?,
+                });
+            }
+        }
+        if merged_segs.is_empty() {
+            continue;
+        }
+        merged_segs.sort_by(|a, b| a.row.cmp(&b.row).then_with(|| a.u_mid.total_cmp(&b.u_mid)));
+
+        let n_m = merged_segs.len();
+        let mut row_runs: Vec<(i64, usize, usize)> = Vec::new();
+        let mut seg_run_idx: Vec<usize> = vec![0; n_m];
+        let mut s_i = 0usize;
+        while let Some(first_seg) = merged_segs.get(s_i) {
+            let row = first_seg.row;
+            let start = s_i;
+            let run_i = row_runs.len();
+            while let Some(cur) = merged_segs.get(s_i)
+                && cur.row == row
+            {
+                if let Some(slot) = seg_run_idx.get_mut(s_i) {
+                    *slot = run_i;
+                }
+                s_i += 1;
+            }
+            row_runs.push((row, start, s_i));
+        }
+
+        let mut chain_polys = vec![ib_poly.clone()];
+        if !poly_extended_strips.is_empty() {
+            let u_strips = union(&poly_extended_strips)?;
+            extension_strips.extend(u_strips.iter().cloned());
+            chain_polys.extend(u_strips);
+        }
+        let chain_union = union(&chain_polys)?;
+        let chain_smoothed = smooth_bridge_mask(&chain_union, infill_here)?;
+        let chain_expanded = offset(
+            &chain_smoothed,
+            mm_to_nm(0.02)?,
+            JoinType::Miter { limit: 2.0 },
+        )
+        .unwrap_or(chain_smoothed);
+        let chain_mask = MaskClipIndex::from_regions(&chain_expanded);
+        let max_link_mm = (4.5 * solid_spacing).max(2.0);
+
+        all_paths.extend(chain_hatch_strip(
+            &merged_segs,
+            &row_runs,
+            &seg_run_idx,
+            max_link_mm,
+            &chain_mask,
+            true,
+            ExtrusionRole::InternalBridge,
+            solid_w,
+            height_mm,
+            bridge_speed_mm_s,
+            bridge_flow_ratio,
+        ));
+    }
+
+    all_paths.retain(|p| non_planar::polyline_length_mm(&p.points, p.closed) >= 1.0);
+
+    let extended_mask = if extension_strips.is_empty() {
+        anchored_ib.to_vec()
+    } else {
+        let strip_u = union(&extension_strips)?;
+        let raw_mask = union(&[anchored_ib, strip_u.as_slice()].concat())?;
+        if infill_here.is_empty() {
+            raw_mask
+        } else {
+            let clipped = intersection(&raw_mask, infill_here)?;
+            union(&[anchored_ib, clipped.as_slice()].concat())?
+        }
+    };
+
+    Ok((all_paths, extended_mask))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn generate_rectilinear_hatch(
+    region: &[ExPolygon],
+    angle_rad: f64,
+    spacing_mm: f64,
+    phase_offset_mm: f64,
+    monotonic: bool,
+    role: ExtrusionRole,
+    width_mm: f64,
+    height_mm: f64,
+    speed_mm_s: f64,
+    flow_ratio: f64,
+) -> Result<Vec<ExtrusionPath>, SliceError> {
+    if region.is_empty() || spacing_mm <= 0.0 {
+        return Ok(Vec::new());
+    }
+    if region.len() > 1 {
+        let mut combined = Vec::new();
+        for ex in region {
+            combined.extend(generate_rectilinear_hatch(
+                std::slice::from_ref(ex),
+                angle_rad,
+                spacing_mm,
+                phase_offset_mm,
+                monotonic,
+                role,
+                width_mm,
+                height_mm,
+                speed_mm_s,
+                flow_ratio,
+            )?);
+        }
+        return Ok(combined);
+    }
+
+    let min_seg_mm = (0.2 * width_mm).min(0.08);
+    let Some(HatchSegmentsGrid {
+        cos_a,
+        sin_a,
+        mut segs,
+        ..
+    }) = extract_rectilinear_hatch_segments(
+        region,
+        angle_rad,
+        spacing_mm,
+        phase_offset_mm,
+        min_seg_mm,
+    )?
+    else {
+        return Ok(Vec::new());
+    };
     if segs.is_empty() {
         return Ok(Vec::new());
     }
@@ -9502,6 +10309,79 @@ mod tests {
             })
             .count();
         assert_eq!(solid_ib, 0);
+    }
+
+    #[test]
+    fn internal_bridge_anchors_endpoints_onto_sparse_infill_on_sloped_top() {
+        let wave = layercraft_mesh::build_sample_shape(layercraft_mesh::SampleShape::WaveCrestTile)
+            .unwrap();
+        let mut cfg = PrintConfig::default();
+        cfg.process.sparse_infill_pattern = InfillPattern::Gyroid;
+        cfg.process.sparse_infill_density = 0.20;
+        cfg.process.detect_bridges = true;
+        cfg.non_planar.enabled = false;
+
+        let plate = slice_single_mesh(&wave, &cfg).unwrap();
+        let mut total_ends = 0usize;
+        let mut anchored_ends = 0usize;
+
+        let seg_min_dist = |px: f64, py: f64, layer: &SlicedLayer| -> f64 {
+            let mut best = f64::INFINITY;
+            for p in &layer.paths {
+                let n = p.points.len();
+                if n < 2 {
+                    continue;
+                }
+                let edges = if p.closed { n } else { n - 1 };
+                for i in 0..edges {
+                    let (ax, ay) = p.points[i].to_mm();
+                    let (bx, by) = p.points[(i + 1) % n].to_mm();
+                    let abx = bx - ax;
+                    let aby = by - ay;
+                    let ab2 = abx * abx + aby * aby;
+                    let t = if ab2 > 1e-12 {
+                        (((px - ax) * abx + (py - ay) * aby) / ab2).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let qx = ax + t * abx;
+                    let qy = ay + t * aby;
+                    best = best.min((px - qx).hypot(py - qy));
+                }
+            }
+            best
+        };
+
+        for idx in 25..plate.layers.len().min(36) {
+            let cur = &plate.layers[idx];
+            let prev = &plate.layers[idx - 1];
+            for p in &cur.paths {
+                if p.role != ExtrusionRole::InternalBridge || p.points.len() < 2 {
+                    continue;
+                }
+                for w in p.points.windows(2) {
+                    let (ax, ay) = w[0].to_mm();
+                    let (bx, by) = w[1].to_mm();
+                    if (bx - ax).hypot(by - ay) <= 0.80 {
+                        continue;
+                    }
+                    total_ends += 2;
+                    if seg_min_dist(ax, ay, prev) <= 0.60 {
+                        anchored_ends += 1;
+                    }
+                    if seg_min_dist(bx, by, prev) <= 0.60 {
+                        anchored_ends += 1;
+                    }
+                }
+            }
+        }
+        assert!(total_ends >= 20, "expected sloped InternalBridge segments");
+        let frac = (anchored_ends as f64) / (total_ends as f64);
+        assert!(
+            frac >= 0.95,
+            "expected >= 95% anchored InternalBridge endpoints on L25..35, got {anchored_ends}/{total_ends} ({:.1}%)",
+            frac * 100.0
+        );
     }
 
     #[test]

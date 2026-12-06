@@ -3124,6 +3124,12 @@ fn apply_process_settings_pass1(
         cfg.non_planar.chord_length_mm = parse_f64_val(k, v)?;
         ctx.mark_applied(k);
     }
+    if let Some((k, v)) = ctx.get_primary(s, &["non_planar_speed_mm_s"])
+        && !is_nil_value(v)
+    {
+        cfg.non_planar.speed_mm_s = parse_f64_val(k, v)?;
+        ctx.mark_applied(k);
+    }
     if let Some((k, v)) = ctx.get_primary(s, &["non_planar_min_region_area_mm2"])
         && !is_nil_value(v)
     {
@@ -4156,6 +4162,11 @@ fn populate_process_profile_settings(
         settings,
         "non_planar_chord_length_mm",
         fmt_profile_f64(np.chord_length_mm),
+    );
+    insert_str(
+        settings,
+        "non_planar_speed_mm_s",
+        fmt_profile_f64(np.speed_mm_s),
     );
     insert_str(
         settings,
