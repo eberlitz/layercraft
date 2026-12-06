@@ -1,84 +1,76 @@
 # Conformal Non-Planar Top Surfaces
 
-LayerCraft can print smooth curved top surfaces as **continuous 3D toolpaths** that follow the true surface normal (`X, Y, Z` varying along every segment), replacing visible planar staircase rings with smooth layered passes while strictly guaranteeing nozzle, fan-duct, and gantry clearance.
+LayerCraft replaces visible horizontal stair-stepping on gentle curved surfaces with **continuous 3D sloped passes** (`X`, `Y`, `Z` varying smoothly along each move) while checking nozzle, fan-duct, and gantry clearance in 3D so the toolhead never hits already-printed peaks.
 
-![Layer-by-layer non-planar build on WaveCrestTile](images/non-planar-printing.gif)
-
----
-
-## Planar vs. Conformal Non-Planar Top Surface
-
-![Planar stair-stepping vs smooth conformal 3D top surface](images/non-planar-vs-planar.png)
-
-Standard planar slicing approximates shallow curves with discrete flat terraces (`0.20 mm` steps). Enabling **Conformal Top** trims those planar top terraces downward by the conformal shell thickness (`conformal_layers × layer_height`) and prints continuous 3D sloped shells on top with:
-
-- **Per-segment variable layer height** (`local_h = nominal_h × cos(slope)`) and **Cavalieri transverse-slope width compensation** so extrusion cross-sections match the tilted surface smoothly without over-extruding on flat areas or under-extruding on slopes.
-- **Unbroken global `-45° / +45°` hatching & outer contours** across Z-bands so linked Z-stripes meet continuously at shared collinear endpoints instead of pinching into interior islands or pinholes.
+![How conformal Z-bands, planar core trimming, and collinear hatching work together](images/non-planar-cross-section.gif)
 
 ---
 
-## How the Algorithm Works
+## Which Values Should I Use? (Quick-Start Presets)
 
-```mermaid
-flowchart TD
-    A["Mesh Top-Surface Heightfield"] --> B["8-Connected Smooth-Surface BFS"]
-    B -->|"Flat blocks & vertical steps stay planar"| P["Standard Planar Layers"]
-    B -->|"Continuous curved components (including flat rims)"| C["Geometry-Aware Z-Band Partitioning"]
-    C --> D["2.5D Machine Toolhead Envelope / Fallback Cone"]
-    D -->|"Collapsing safe spans into fewest Z-bands"| E["Smooth Marching-Squares Planar Bulk Trimming"]
-    E --> F["Global Crossed Paths (-45 deg / +45 deg) + Band Clipping"]
-    F --> G["Interleaved Planar + Conformal Bands & Heightfield Audit"]
-```
+Start with the matching row for your hardware, slice, and inspect the preview. You only need to tune further if slopes still show flat steps or you want fewer linked Z-bands.
 
-1. **Unified Smooth-Component Detection:** An 8-connected breadth-first search groups adjacent mesh samples whose local slope is within `max_slope_deg` and whose height jumps stay continuous (`|ΔZ| ≤ d_xy × tan(slope_cap) + 0.08 mm`). Any component with non-trivial overall relief (`> 0.05 mm`) qualifies **as one unified top surface**, so gentle tangent-blended corners and flat crests stay continuous instead of splitting into planar corner lips, while genuinely flat boxes (`Cube20`) and stepped terraces (`SteppedBlock`) remain planar.
-2. **Profile-Driven 2.5D Toolhead Envelope:** Collision checks evaluate the full 2.5D toolhead geometry defined in the active **Machine Profile** (`machine.toolhead_clearance` — tip radius, nozzle cone angle, tip clearance height, gantry ceiling, and rectangular keepout boxes for fan horns, heater socks, or probes), falling back to an isotropic two-slope cone (`non_planar.nozzle_clearance_deg` + `non_planar.nozzle_tip_clearance_mm`) when no machine envelope is set. Nothing is hardcoded to a printer model name.
-3. **Geometry-Aware Z-Band Partitioning (Minimum Linked Stripes):** When moving down to a lower valley after printing a higher crest, low-hanging fan ducts or shrouds could collide with taller peaks. LayerCraft tests progressively taller band ceilings directly against the active toolhead envelope and picks the **fewest physically collision-free Z-bands**. If your nozzle clears the full wave span in one pass, only 1 band is used; when a low fan duct requires splitting (like the Prusa CORE One+ Nextruder's `1.5 mm` fan horns on tall waves), adjacent Z-bands are interleaved after their supporting planar layers and welded cleanly across band seams.
-4. **Planar Bulk Trimming & Endpoint Bisection:** Planar layers underneath each qualifying band are trimmed away via smooth Marching Squares fields, leaving exact pocket depth for `conformal_layers` passes. Any endpoint near a slope or obstacle edge is bisected against exact triangle samples, then audited in 3D against every deposited bead and travel move.
+| Printer / Hotend Setup | Where to Set Clearance | `Max slope` | `Conformal layers` | `Chord length` | Fallback `Nozzle clearance` | Fallback `Tip clearance` |
+|---|---|---|---|---|---|---|
+| **Prusa CORE One+ / MK4S (Nextruder preset)** | **Printer → 2.5D envelope ON** *(pre-configured)* | **25°–30°** | **2** | **0.60 mm** | *(disabled)* | *(disabled)* |
+| **Standard brass V6 / MK8 / Bambu / Ender** | **Printer → 2.5D OFF** *(fallback cone)* | **18°–22°** | **2** | **0.60 mm** | **20°–25°** | **2.0–2.5 mm** |
+| **Volcano / CHT / Long needle nozzle (high ducts)** | **Printer → 2.5D ON** *(high `zones`)* or **OFF** | **30°–38°** | **2** | **0.60 mm** | **35°–45°** | **3.5–6.0 mm** |
+| **Small miniatures / tight organic waves** | Either *(match your hotend)* | **25°–30°** | **2–3** | **0.30–0.40 mm** | *(match hotend)* | *(match hotend)* |
+
+> **Rule of thumb:** If you don't have calipers handy and aren't using the **CORE One+** preset, leave **2.5D envelope OFF** and start with **`Max slope = 20°`**, **`Nozzle clearance = 22°`**, **`Tip clearance = 2.0 mm`**, **`Conformal layers = 2`**, **`Chord length = 0.60 mm`**. Almost all stock fan ducts clear a `2.0 mm` drop easily.
 
 ---
 
-## Interactive Visual Guide to Settings
+## Process Settings Explained (`Finish → Non-Planar Top Surface`)
 
-![Visual comparison of every non-planar setting](images/non-planar-settings.gif)
+![Animated parameter sweep showing Max slope, Conformal layers, Chord length, and Z-band merging](images/non-planar-settings-explainer.gif)
 
-![2x2 comparison grid of Max slope, Conformal layers, Chord length, and Toolhead Clearance](images/non-planar-settings-grid.png)
+![2x2 Visual parameter reference sheet for Process non-planar settings](images/non-planar-process-diagram.png)
+
+Each Process setting lives under **Finish → Non-Planar Top Surface** (`non_planar.*`) and can be saved per Process preset or overridden per plate:
+
+| UI Label | Config Key | Start Here | Safe Range | What Happens If Too Low | What Happens If Too High |
+|---|---|---|---|---|---|
+| **Enable conformal top** | `non_planar.enabled` | `true` (per-part/preset) | `false` / `true` | Standard horizontal top surfaces. | Prints 3D curved passes on qualifying gentle relief (`> 0.05 mm`). |
+| **Max slope** | `non_planar.max_slope_deg` | **20°** *(V6)* / **30°** *(Nextruder)* | `15°–35°` *(UI `1°–60°`)* | Curved domes revert early to flat stair-steps around the rim. | Automatically clamped to `toolhead_cone_deg − 0.25°`; pushing near hardware limits can rub angled nozzle walls against steep beads. |
+| **Conformal layers** | `non_planar.conformal_layers` | **2** | `2–3` *(UI `1–20`)* | At **`1`**, thin single pass can show sparse-infill gaps on domes or weak band handoffs. | Deep trim pocket (`N × layer_height`), slower print, longer ramps into planar walls. |
+| **Chord length** | `non_planar.chord_length_mm` | **0.60 mm** | `0.30–1.0 mm` *(UI `0.05–10 mm`)* | Micro-segments bloat G-code size and stutter older 8-bit firmware (`< 0.25 mm` rarely helps). | Straight chords cut corners across tight wave crests leaving visible flat facets (`≥ 1.5 mm`). |
+| **Nozzle clearance** *(fallback)* | `non_planar.nozzle_clearance_deg` | **20°–25°** | `15°–45°` *(UI `1°–85°`)* | Forces tiny steps and caps **`Max slope`** unnecessarily low. **Disabled when Printer 2.5D is ON.** | Over-optimistic clearance lets the toolhead cone brush taller surrounding peaks! Measure first. |
+| **Tip clearance** *(fallback)* | `non_planar.nozzle_tip_clearance_mm` | **2.0–2.5 mm** | `1.5–6.0 mm` *(UI `0.1–50 mm`)* | Forces extra **linked Z-band splits** even on shallow curves. **Disabled when Printer 2.5D is ON.** | Shroud/duct could hit earlier Z-band peaks when dropping back down to lower areas. |
+
+### How Flow & Line Width Stay Uniform on Slopes
+LayerCraft adjusts every 3D segment automatically so you don't need manual extrusion multipliers:
+- **Variable local layer height:** $h_{\text{local}} = h_{\text{nominal}} \cdot \cos(\text{slope})$
+- **Cavalieri slope-width compensation:** transverse line spacing and volumetric flow follow the exact true tilted cross-section between flat crests (`0°`) and tilted flanks (`30°`).
 
 ---
 
-## Process Settings (`Finish → Non-Planar Top Surface`)
+## Printer Toolhead Clearance & Caliper Guide (`Printer → Toolhead Clearance`)
 
-Saved in Process presets (`non_planar.*`) and overridable per plate:
+Why doesn't changing **Finish → Nozzle clearance** or **Finish → Tip clearance** reduce linked stripes on a **CORE One+**?
+Because physical fan ducts and heater socks are **hardware geometry**, not print-profile settings. When a Printer profile enables **2.5D toolhead envelope** (`machine.toolhead_clearance`), it overrides those two generic cone fields (which become disabled in the **Finish** tab so you always see what's actually driving clearance).
 
-| UI Label | Config Key | Default | Range | What It Controls |
-|---|---|---|---|---|
-| **Enable conformal top** | `non_planar.enabled` | `false` | `bool` | Turns 3D conformal top-surface generation on/off. |
-| **Max slope** | `non_planar.max_slope_deg` | `30.0°` | `1°–60°` | Steepest surface angle (from horizontal) printed non-planar. Internally clamped to `toolhead_cone_deg - 0.25°` so beads never exceed physical nozzle geometry. |
-| **Nozzle clearance** | `non_planar.nozzle_clearance_deg` | `20.0°` | `1°–85°` | **Fallback** tip cone angle (from horizontal) when the Printer profile does **not** define `machine.toolhead_clearance`. Shroud angle above tip clearance is `0.5 × nozzle_clearance_deg`. **Disabled in UI when overridden by Printer 2.5D clearance.** |
-| **Tip clearance** | `non_planar.nozzle_tip_clearance_mm` | `2.5 mm` | `0.1–50.0 mm` | **Fallback** vertical height of the primary cone before widening to the shallower shroud slope (also controls max single-band Z span on generic printers). Increasing this reduces linked stripes on gentle slopes. **Disabled in UI when overridden by Printer 2.5D clearance.** |
-| **Conformal layers** | `non_planar.conformal_layers` | `2` | `1–20` | Number of stacked 3D top passes (`-45° / +45°`), each `layer_height` thick. Higher counts increase top-shell thickness and planar trim depth (`2` recommended for watertight seam backing). |
-| **Chord length** | `non_planar.chord_length_mm` | `0.60 mm` | `0.05–10.0 mm` | Maximum XY segment length between Z samples on 3D curves (smaller = smoother crest fidelity and more segments). |
+![Caliper blueprint showing where to measure tip_radius_mm, cone_deg, tip_clearance_mm, zones, and gantry_z_mm](images/non-planar-toolhead-diagram.png)
 
----
+### How to Measure Your Printhead in 5 Minutes
 
-## Printer Profile Settings (`Printer → Toolhead Clearance`)
+All numbers are measured relative to the nozzle orifice tip **`(0, 0, 0)`**, where **`-X` = Left**, **`+X` = Right**, **`-Y` = Front**, and **`+Y` = Rear**. Subtract a **0.3–0.5 mm** safety margin from every measured height.
 
-Toolhead geometry is hardware-specific and belongs in **Machine Profiles** (`machine.toolhead_clearance`) rather than hardcoded printer checks. Editing any of these fields marks the active Printer preset modified so you can save it as a custom Printer preset:
+1. **`tip_radius_mm` (Flat Tip Land):** Half the width of the tiny flat tip around the orifice hole (not the whole hex!). Usually **`0.4 mm`** for standard V6/MK8 nozzles or **`0.5 mm`** for Nextruder brass nozzles.
+2. **`cone_deg` (Nozzle Cone Angle FROM HORIZONTAL):** Hold your nozzle edge-on: measure the slope angle of the tapered brass cone **from the flat horizontal XY plane**, *not* from the vertical centerline.
+   - Standard blunt V6 / MK8 brass cone ≈ **`25°–35°`**
+   - Sharp / Nextruder HF tapered cone ≈ **`55°–60°`** (`57.0°` in CORE One+)
+   - Easy formula from nozzle tip diameter $d_{\text{tip}}$, upper cone diameter $d_{\text{top}}$, and cone length $L$:
+     $$\text{cone\_deg} = \arctan\!\left(\frac{L}{(d_{\text{top}} - d_{\text{tip}}) / 2}\right)$$
+3. **`tip_clearance_mm` (Vertical Cone Height):** Measure straight down along `Z` from where the tapered brass cone meets the wider hex/sock down to the orifice tip (typically **`1.4–2.5 mm`**).
+4. **`gantry_z_mm` (X-Carriage / Gantry Ceiling):** Vertical height from the nozzle tip up to the bottom of the gantry extrusion, X-rods, or linear rail carriage block that spans across the bed (e.g., **`16.5 mm`** on CORE One+).
+5. **`zones` (Rectangular Keepout Boxes — ducts, silicone sock, ABL probe):** Add one box per protruding object below the carriage:
+   - `[min_dx_mm, max_dx_mm]`, `[min_dy_mm, max_dy_mm]`: XY edges relative to the nozzle tip center `(0, 0)`.
+   - `z_min_mm`: vertical gap from the nozzle tip up to the lowest bottom face of that duct/sock/probe (subtract `0.3–0.5 mm` safety margin!).
+   - `chamfer_mm`: optional 45° bottom bevel if your fan shroud edges slope upward cleanly (`0.0` for flat blocks).
 
-| UI Label | Config Key | Description |
-|---|---|---|
-| **2.5D toolhead envelope** | `machine.toolhead_clearance` | Enables the explicit 2.5D toolhead envelope for this printer. When **off**, non-planar slicing falls back to `Finish → Nozzle clearance` & `Tip clearance`. When **on**, those two fallback Process inputs are disabled in the Finish tab to prevent confusion. |
-| **Nozzle tip radius** | `machine.toolhead_clearance.tip_radius_mm` | Flat orifice land radius around `(0, 0)` where vertical clearance is `0 mm`. |
-| **Nozzle cone angle** | `machine.toolhead_clearance.cone_deg` | Primary nozzle tip cone angle from horizontal (e.g. `57°` on Prusa CORE One+ HF Nextruder). |
-| **Tip clearance** | `machine.toolhead_clearance.tip_clearance_mm` | Vertical transition height of the primary tip cone (mm). |
-| **Gantry ceiling** | `machine.toolhead_clearance.gantry_z_mm` | Maximum Z drop below any previously printed peak before the X-carriage / gantry hits (`16.5 mm` on CORE One+). |
-| **Obstruction zones** | `machine.toolhead_clearance.zones` | Rectangular 2.5D exclusion boxes relative to nozzle tip `(0, 0, 0)` (`min_dx..max_dx`, `min_dy..max_dy`, `z_min_mm`, optional 45° `chamfer_mm`) representing fan horns, heater socks, ducts, and probes. |
-
-### Reducing Linked Stripes on Your Hardware
-
-- **If your printer uses an explicit `2.5D toolhead envelope`:** Adjust **Z** / **zones** under **Printer → Toolhead Clearance** (for instance, if you swap to an elongated nozzle or remove/raise a low fan duct, or raise `z_min_mm` on zones that clear your print) and save your Printer preset. Geometry-aware Z-band partitioning automatically merges linked bands down to 1 single pass whenever the updated envelope clears the part.
-- **If your printer uses the fallback cone** (2.5D envelope toggled off): Increase **Finish → Tip clearance** and/or **Finish → Nozzle clearance** — both directly expand the collision-free band ceiling on gentle slopes.
-
-### Profile JSON Format (`toolhead_clearance`)
+<details>
+<summary>Example: Built-in Prusa CORE One+ Nextruder <code>toolhead_clearance</code> JSON</summary>
 
 ```json
 {
@@ -88,10 +80,40 @@ Toolhead geometry is hardware-specific and belongs in **Machine Profiles** (`mac
     "tip_clearance_mm": 1.4,
     "gantry_z_mm": 16.5,
     "zones": [
-      { "min_dx_mm": -3.0, "max_dx_mm": 3.0, "min_dy_mm": -3.0, "max_dy_mm": 3.0, "z_min_mm": 1.4, "chamfer_mm": 0.0 },
-      { "min_dx_mm": -18.5, "max_dx_mm": -12.5, "min_dy_mm": -8.0, "max_dy_mm": 6.0, "z_min_mm": 1.5, "chamfer_mm": 0.5 },
-      { "min_dx_mm": 12.0, "max_dx_mm": 22.0, "min_dy_mm": -8.0, "max_dy_mm": 6.0, "z_min_mm": 1.5, "chamfer_mm": 0.5 }
+      { "min_dx_mm": -3.0,  "max_dx_mm": 3.0,   "min_dy_mm": -3.0,  "max_dy_mm": 3.0,  "z_min_mm": 1.4,  "chamfer_mm": 0.0 },
+      { "min_dx_mm": -8.7,  "max_dx_mm": 6.6,   "min_dy_mm": -10.3, "max_dy_mm": 5.4,  "z_min_mm": 2.0,  "chamfer_mm": 1.2 },
+      { "min_dx_mm": -18.5, "max_dx_mm": -12.5, "min_dy_mm": -8.0,  "max_dy_mm": 6.0,  "z_min_mm": 1.5,  "chamfer_mm": 0.5 },
+      { "min_dx_mm": 12.0,  "max_dx_mm": 22.0,  "min_dy_mm": -8.0,  "max_dy_mm": 6.0,  "z_min_mm": 1.5,  "chamfer_mm": 0.5 },
+      { "min_dx_mm": -18.5, "max_dx_mm": 22.0,  "min_dy_mm": 2.5,   "max_dy_mm": 12.0, "z_min_mm": 3.8,  "chamfer_mm": 0.0 },
+      { "min_dx_mm": -18.5, "max_dx_mm": 22.0,  "min_dy_mm": 5.4,   "max_dy_mm": 16.5, "z_min_mm": 4.5,  "chamfer_mm": 0.0 },
+      { "min_dx_mm": -25.0, "max_dx_mm": 25.0,  "min_dy_mm": 16.5,  "max_dy_mm": 45.0, "z_min_mm": 16.5, "chamfer_mm": 0.0 }
     ]
   }
 }
 ```
+
+</details>
+
+---
+
+## Troubleshooting & Reducing Linked Stripes
+
+| What You See | Why It Happens | Exact Fix |
+|---|---|---|
+| **Too many linked Z-bands** on a wave or dome | A low fan shroud (`1.5 mm` `z_min_mm`) or low fallback **`Tip clearance`** would hit upper peaks while printing lower valleys, so LayerCraft splits bands safely. | **Hardware-backed:** If you installed a longer nozzle or raised your duct, raise **`zones[].z_min_mm`** / **`tip_clearance_mm`** under **Printer → Toolhead Clearance** (if 2.5D ON) or **`Finish → Tip clearance`** (if 2.5D OFF). Never fake clearances your ducts don't actually have. |
+| **Gaps / stair-steps left on curved flanks** | Local surface angle exceeds **`Max slope`** or `toolhead_cone_deg`. | Raise **`Max slope`** (up to `~28°–30°` on tapered Nextruder nozzles, `~20°–22°` on V6 cones). Check that **`cone_deg`** in Printer profile matches your actual nozzle. |
+| **Tiny pinholes over sparse infill** on crests | Single conformal pass (`1` layer) bridges directly over sparse infill pockets. | Set **`Conformal layers = 2`** (recommended default) so the `-45°` lower pass forms a solid crossed foundation underneath `+45°`. |
+| **Visible flat facets** along tight wave ridges | **`Chord length`** is too coarse (`≥ 1.5 mm`). | Lower **`Chord length`** to **`0.50–0.60 mm`** (or **`0.30 mm`** for miniatures). |
+| **`Nozzle clearance` / `Tip clearance` are greyed out** | Active Printer profile defines a **2.5D toolhead envelope** (`machine.toolhead_clearance`). | Expected! Edit your toolhead dimensions under **Printer → Toolhead Clearance** (or toggle off 2.5D envelope there to use the simple fallback cone). |
+
+---
+
+## Real Slicer Output & Collision-Safety Pipeline
+
+![Planar staircase layers compared against smooth conformal 3D toolpaths on WaveCrestTile](images/non-planar-vs-planar.png)
+
+Under the hood, LayerCraft runs four deterministic stages before emitting any G-code:
+1. **8-Connected Surface Component Detection:** Groups smooth slopes (`≤ max_slope_deg`) together with tangent-blended flat rims as one continuous region while keeping sharp stepped terraces and flat boxes planar.
+2. **Geometry-Aware Z-Band Partitioning:** Tests progressively taller Z spans directly against the active 2.5D toolhead envelope (or fallback cone) and selects the **fewest collision-free Z-bands**.
+3. **Smooth Marching-Squares Trimming:** Subtracts `conformal_layers × layer_height` cleanly from underlying planar layers right beneath each band.
+4. **Collinear Global Hatching & 3D Heightfield Audit:** Intersects global `-45° / +45°` passes across band boundaries at shared handoff coordinates (`zero seam walls`), then audits every extruded bead and travel move against the toolhead envelope.
